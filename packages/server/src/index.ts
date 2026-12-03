@@ -71,7 +71,8 @@ function computeNodeTitle(
       .replace(/\s+/g, ' ')
       .trim();
     if (rendered) {
-      return rendered.length > 42 ? `${rendered.slice(0, 42)}…` : rendered;
+      const maxLen = manifest.titleTemplate.includes('basename:') ? 120 : 42;
+      return rendered.length > maxLen ? `${rendered.slice(0, maxLen)}…` : rendered;
     }
   }
   return manifest.name;

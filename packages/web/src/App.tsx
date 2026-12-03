@@ -65,6 +65,7 @@ const WorkspaceCanvas: React.FC = () => {
   const [showNewWorkflowModal, setShowNewWorkflowModal] = useState(false);
   const [newWorkflowName, setNewWorkflowName] = useState('');
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>('');
+  const [fontsReady, setFontsReady] = useState(false);
 
   const activeWorkflowIdRef = useRef<string | null>(null);
   activeWorkflowIdRef.current = activeWorkflow?.id ?? null;
@@ -116,6 +117,17 @@ const WorkspaceCanvas: React.FC = () => {
   useEffect(() => {
     void loadInitial();
   }, [loadInitial]);
+
+  useEffect(() => {
+    if (typeof document === 'undefined' || !document.fonts) return;
+    let cancelled = false;
+    void document.fonts.ready.then(() => {
+      if (!cancelled) setFontsReady(true);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   // WebSocket live updates
   useEffect(() => {
@@ -202,13 +214,14 @@ const WorkspaceCanvas: React.FC = () => {
 
   const graph = useMemo(() => {
     if (!activeWorkflow) return { nodes: [], edges: [] };
+    void fontsReady;
     return buildMindmapGraph(activeWorkflow, toolsById, states, {
       onOpenMenu: handleOpenMenu,
       onRun: (id) => void handleRunNode(id),
       onStop: (id) => void handleStopNode(id),
       onDelete: (id) => void handleDeleteNode(id),
     });
-  }, [activeWorkflow, toolsById, states, handleOpenMenu, handleRunNode, handleStopNode, handleDeleteNode]);
+  }, [activeWorkflow, toolsById, states, fontsReady, handleOpenMenu, handleRunNode, handleStopNode, handleDeleteNode]);
 
   const flowNodes = useMemo(
     () =>

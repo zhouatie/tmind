@@ -174,7 +174,7 @@ button {
   align-items: center;
   gap: 8px;
   min-width: 128px;
-  max-width: 224px;
+  width: max-content;
   padding: 8px 12px;
   border-radius: 12px;
   background: var(--bg-surface);
@@ -214,13 +214,10 @@ button {
 
 .mind-node-title {
   flex: 1;
-  min-width: 0;
   font-size: 14px;
   font-weight: 500;
   color: var(--text-primary);
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .status-dot {

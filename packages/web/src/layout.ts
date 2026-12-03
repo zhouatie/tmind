@@ -17,6 +17,39 @@ interface TreeItem {
   children: TreeItem[];
 }
 
+const HORIZONTAL_GAP = 64;
+const MIN_NODE_WIDTH = 128;
+
+let measureCtx: CanvasRenderingContext2D | null | undefined;
+
+function measureTitleWidth(title: string, isRoot: boolean): number {
+  if (typeof document !== 'undefined') {
+    if (measureCtx === undefined) {
+      const canvas = document.createElement('canvas');
+      measureCtx = canvas.getContext('2d');
+    }
+    if (measureCtx) {
+      measureCtx.font = isRoot
+        ? "600 15px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif"
+        : "500 14px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif";
+      return Math.ceil(measureCtx.measureText(title).width);
+    }
+  }
+  let width = 0;
+  for (const ch of title) {
+    width += /[\u2E80-\u9FFF\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFFEF]/.test(ch) ? 15 : 8.5;
+  }
+  return Math.ceil(width);
+}
+
+function estimateNodeWidth(node: WorkflowNode): number {
+  const isRoot = node.kind === 'root';
+  const textWidth = measureTitleWidth(node.title, isRoot);
+  // padding (24) + border (2) + icon (24) + gap (8) + reserved status-dot space (16 for non-root)
+  const chromeWidth = isRoot ? 58 : 74;
+  return Math.max(MIN_NODE_WIDTH, chromeWidth + textWidth);
+}
+
 export function buildMindmapGraph(
   doc: WorkflowDocument,
   toolsById: Map<string, InstalledTool['manifest']>,
@@ -47,12 +80,25 @@ export function buildMindmapGraph(
 
   const rootHierarchy = hierarchy<TreeItem>(buildItem(rootNode), (d) => d.children);
 
-  // Horizontal mindmap layout: x = vertical slot, y = horizontal depth
+  // Horizontal mindmap layout: x = vertical slot; horizontal x is computed from measured node widths
   const layout = tree<TreeItem>()
     .nodeSize([64, 240])
     .separation((a, b) => (a.parent === b.parent ? 1 : 1.2));
 
   const laidOut = layout(rootHierarchy);
+
+  const nodeX = new Map<string, number>();
+  laidOut.eachBefore((hNode) => {
+    const wfNode = hNode.data.node;
+    if (!hNode.parent) {
+      nodeX.set(wfNode.id, 0);
+      return;
+    }
+    const parentNode = hNode.parent.data.node;
+    const parentX = nodeX.get(parentNode.id) ?? 0;
+    const rawX = parentX + estimateNodeWidth(parentNode) + HORIZONTAL_GAP;
+    nodeX.set(wfNode.id, Math.ceil(rawX / 4) * 4);
+  });
 
   const flowNodes: Node<MindNodeData>[] = [];
   const flowEdges: Edge[] = [];
@@ -63,7 +109,7 @@ export function buildMindmapGraph(
       id: wfNode.id,
       type: 'mindNode',
       position: {
-        x: Math.round(hNode.y / 4) * 4,
+        x: nodeX.get(wfNode.id) ?? 0,
         y: Math.round(hNode.x / 4) * 4,
       },
       data: {

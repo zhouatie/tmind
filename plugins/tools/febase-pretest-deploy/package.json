@@ -1,0 +1,15 @@
+{
+  "name": "febase-pretest-deploy",
+  "version": "0.1.0",
+  "description": "Standalone deterministic CLI to deploy a Febase frontend/RN project to PRETEST environment via mws.",
+  "type": "module",
+  "bin": {
+    "febase-pretest-deploy": "./bin/febase-pretest-deploy.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
