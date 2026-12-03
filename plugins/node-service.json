@@ -1,0 +1,23 @@
+{
+  "id": "node-service",
+  "name": "Node 服务",
+  "category": "开发",
+  "icon": "server",
+  "mode": "daemon",
+  "applicableParents": ["capability:cwd", "*"],
+  "titleTemplate": "{{params.script}}",
+  "params": [
+    {
+      "key": "script",
+      "label": "启动命令",
+      "type": "text",
+      "required": true,
+      "default": "npm run dev",
+      "placeholder": "npm run dev"
+    }
+  ],
+  "command": "{{params.script}}",
+  "readyPattern": "listening|ready|local:|http://",
+  "readyTimeoutMs": 2000,
+  "checkCommand": "which node"
+}

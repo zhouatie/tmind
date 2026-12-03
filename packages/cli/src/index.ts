@@ -1,0 +1,253 @@
+#!/usr/bin/env node
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { execFile } from 'node:child_process';
+import { Command } from 'commander';
+import {
+  ExecutionEngine,
+  TemplateStore,
+  ToolRegistry,
+  WorkflowStore,
+  type NodeLogEvent,
+  type NodeRuntimeState,
+} from '@tmind/core';
+import { startServer } from '@tmind/server';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+function resolveWebDistDir(): string | undefined {
+  const candidates = [
+    path.resolve(__dirname, '../../web/dist'),
+    path.resolve(__dirname, '../web-dist'),
+  ];
+  return candidates.find((p) => fs.existsSync(path.join(p, 'index.html')));
+}
+
+function openBrowser(url: string): void {
+  if (process.platform === 'darwin') {
+    execFile('open', [url], () => {});
+  } else if (process.platform === 'win32') {
+    execFile('cmd', ['/c', 'start', '', url], () => {});
+  } else {
+    execFile('xdg-open', [url], () => {});
+  }
+}
+
+function parseSetOverrides(entries: string[]): Record<string, Record<string, unknown>> {
+  const result: Record<string, Record<string, unknown>> = {};
+  for (const item of entries) {
+    const eqIndex = item.indexOf('=');
+    if (eqIndex <= 0) continue;
+    const lhs = item.slice(0, eqIndex).trim();
+    const rhs = item.slice(eqIndex + 1);
+    const dotIndex = lhs.indexOf('.');
+    if (dotIndex <= 0) continue;
+    const nodeId = lhs.slice(0, dotIndex).trim();
+    const paramKey = lhs.slice(dotIndex + 1).trim();
+    if (!result[nodeId]) result[nodeId] = {};
+    result[nodeId][paramKey] = rhs;
+  }
+  return result;
+}
+
+const program = new Command();
+
+program
+  .name('tmind')
+  .description('Mindmap-driven local CLI workflow orchestrator')
+  .version('0.1.0')
+  .option('-p, --port <port>', 'Web server port', '3456')
+  .option('--host <host>', 'Web server host', '127.0.0.1')
+  .option('--no-open', 'Do not open browser automatically')
+  .action(async (opts: { port: string; host: string; open: boolean }) => {
+    const port = Number.parseInt(opts.port, 10) || 3456;
+    const webDistDir = resolveWebDistDir();
+    const running = await startServer({
+      port,
+      host: opts.host,
+      webDistDir,
+      workspaceCwd: process.cwd(),
+    });
+
+    console.log(`tmind running at ${running.url}`);
+    if (opts.open) {
+      openBrowser(running.url);
+    }
+
+    const shutdown = async () => {
+      await running.close();
+      process.exit(0);
+    };
+    process.on('SIGINT', () => void shutdown());
+    process.on('SIGTERM', () => void shutdown());
+  });
+
+program
+  .command('run <workflow>')
+  .description('Execute a saved workflow headlessly in the terminal')
+  .option('--from <nodeId>', 'Start execution from a specific node ID')
+  .option('--set <node.param=value>', 'Override a node parameter', (v, prev: string[]) => [...prev, v], [] as string[])
+  .option('--keep-alive', 'Keep daemon processes alive until Ctrl+C', false)
+  .action(
+    async (
+      workflowRef: string,
+      opts: { from?: string; set: string[]; keepAlive: boolean }
+    ) => {
+      const store = new WorkflowStore();
+      const doc = store.load(workflowRef);
+      if (!doc) {
+        console.error(`Workflow not found: ${workflowRef}`);
+        process.exit(1);
+      }
+
+      const registry = new ToolRegistry(process.cwd());
+      const engine = new ExecutionEngine(registry);
+      const nodeTitleById = new Map(doc.nodes.map((n) => [n.id, n.title]));
+
+      const cleanup = async () => {
+        await engine.stopAll();
+        process.exit(130);
+      };
+      process.on('SIGINT', () => void cleanup());
+      process.on('SIGTERM', () => void cleanup());
+
+      const startedNodes = new Set<string>();
+      engine.on('node:state', (state: NodeRuntimeState) => {
+        const title = nodeTitleById.get(state.nodeId) || state.nodeId;
+        if (state.status === 'running' && !startedNodes.has(state.nodeId)) {
+          startedNodes.add(state.nodeId);
+          console.log(`[${title}] start: ${state.command || ''}`);
+        } else if (state.status === 'ready') {
+          console.log(`[${title}] ready (pid=${state.pid})`);
+        } else if (state.status === 'success') {
+          console.log(`[${title}] success`);
+        } else if (state.status === 'failed') {
+          console.error(`[${title}] failed (exit=${state.exitCode ?? 1})${state.error ? ` ${state.error}` : ''}`);
+        }
+      });
+
+      engine.on('node:log', (log: NodeLogEvent) => {
+        const title = nodeTitleById.get(log.nodeId) || log.nodeId;
+        const lines = log.chunk.replace(/\r\n/g, '\n').split('\n');
+        for (const line of lines) {
+          if (!line) continue;
+          const out = log.stream === 'stderr' ? process.stderr : process.stdout;
+          out.write(`[${title}] ${line}\n`);
+        }
+      });
+
+      const overrides = parseSetOverrides(opts.set);
+      const result = await engine.runWorkflow(doc, {
+        fromNodeId: opts.from,
+        paramOverridesByNode: overrides,
+        keepDaemons: opts.keepAlive,
+      });
+
+      if (opts.keepAlive) {
+        console.log('Workflow finished. Daemons remain active (Ctrl+C to stop).');
+        return;
+      }
+
+      process.exit(result.ok ? 0 : 1);
+    }
+  );
+
+program
+  .command('workflows')
+  .description('List saved workflows')
+  .action(() => {
+    const store = new WorkflowStore();
+    const list = store.list();
+    if (list.length === 0) {
+      console.log('No workflows saved.');
+      return;
+    }
+    for (const wf of list) {
+      console.log(`${wf.id}\t${wf.name}\t(${wf.nodes.length} nodes)`);
+    }
+  });
+
+program
+  .command('templates')
+  .description('List saved workflow templates')
+  .action(() => {
+    const store = new TemplateStore();
+    const list = store.list();
+    if (list.length === 0) {
+      console.log('No templates saved.');
+      return;
+    }
+    for (const tpl of list) {
+      console.log(`${tpl.id}\t${tpl.name}\t(${tpl.nodes.length} nodes)`);
+    }
+  });
+
+const toolCmd = program.command('tool').description('Manage external CLI tool plugins');
+
+toolCmd
+  .command('install <path>')
+  .description('Install a tool manifest file or directory of manifests')
+  .action(async (targetPath: string) => {
+    const registry = new ToolRegistry(process.cwd());
+    try {
+      const installed = await registry.installFromPath(targetPath);
+      for (const item of installed) {
+        console.log(`installed ${item.manifest.id} (${item.manifest.category} / ${item.manifest.name})`);
+      }
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+  });
+
+toolCmd
+  .command('list')
+  .description('List installed CLI tool plugins')
+  .option('--check', 'Verify whether underlying CLIs are installed', false)
+  .action(async (opts: { check: boolean }) => {
+    const registry = new ToolRegistry(process.cwd());
+    const list = await registry.listTools({ checkAvailability: opts.check });
+    if (list.length === 0) {
+      console.log('No tools installed. Run: tmind tool install <manifest-path-or-dir>');
+      return;
+    }
+    for (const item of list) {
+      const status =
+        opts.check ? (item.available ? 'ready' : 'missing') : item.manifest.mode;
+      console.log(
+        `${item.manifest.id}\t${item.manifest.category}\t${item.manifest.name}\t[${status}]`
+      );
+    }
+  });
+
+toolCmd
+  .command('remove <id>')
+  .description('Remove an installed CLI tool plugin')
+  .action((id: string) => {
+    const registry = new ToolRegistry(process.cwd());
+    const removed = registry.removeTool(id);
+    if (!removed) {
+      console.error(`Tool not found: ${id}`);
+      process.exit(1);
+    }
+    console.log(`removed ${id}`);
+  });
+
+toolCmd
+  .command('install-cli <id>')
+  .description('Run the underlying CLI installCommand declared by an installed tool')
+  .action(async (id: string) => {
+    const registry = new ToolRegistry(process.cwd());
+    const tool = await registry.getTool(id);
+    if (!tool) {
+      console.error(`Tool not found: ${id}`);
+      process.exit(1);
+    }
+    const res = await registry.installToolCli(tool.manifest, (chunk) => {
+      process.stdout.write(chunk);
+    });
+    process.exit(res.ok ? 0 : 1);
+  });
+
+program.parseAsync(process.argv);

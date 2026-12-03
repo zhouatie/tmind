@@ -1,0 +1,179 @@
+import type {
+  InstalledTool,
+  NodeRuntimeState,
+  TemplateDocument,
+  WorkflowDocument,
+  WorkflowNode,
+} from './types';
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    ...init,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string }).error || `Request failed: ${res.status}`);
+  }
+  return data as T;
+}
+
+export const api = {
+  listTools(check = false): Promise<{ tools: InstalledTool[] }> {
+    return request(`/api/tools${check ? '?check=1' : ''}`);
+  },
+  installToolsFromPath(path: string): Promise<{ installed: InstalledTool[] }> {
+    return request('/api/tools/install', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
+    });
+  },
+  installToolCli(id: string): Promise<{ ok: boolean; output: string }> {
+    return request(`/api/tools/${encodeURIComponent(id)}/install-cli`, {
+      method: 'POST',
+    });
+  },
+  removeTool(id: string): Promise<{ ok: boolean }> {
+    return request(`/api/tools/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  listWorkflows(): Promise<{ workflows: WorkflowDocument[] }> {
+    return request('/api/workflows');
+  },
+  createWorkflow(name: string): Promise<{ workflow: WorkflowDocument }> {
+    return request('/api/workflows', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    });
+  },
+  getWorkflow(id: string): Promise<{
+    workflow: WorkflowDocument;
+    states: Record<string, NodeRuntimeState>;
+  }> {
+    return request(`/api/workflows/${encodeURIComponent(id)}`);
+  },
+  updateWorkflow(
+    id: string,
+    payload: { name?: string; nodes?: WorkflowNode[] }
+  ): Promise<{ workflow: WorkflowDocument }> {
+    return request(`/api/workflows/${encodeURIComponent(id)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+  deleteWorkflow(id: string): Promise<{ ok: boolean }> {
+    return request(`/api/workflows/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+  saveWorkflowAs(id: string, name: string): Promise<{ workflow: WorkflowDocument }> {
+    return request(`/api/workflows/${encodeURIComponent(id)}/save-as`, {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    });
+  },
+
+  listTemplates(): Promise<{ templates: TemplateDocument[] }> {
+    return request('/api/templates');
+  },
+  saveAsTemplate(payload: {
+    fromWorkflowId: string;
+    name: string;
+    clearParams?: boolean;
+  }): Promise<{ template: TemplateDocument }> {
+    return request('/api/templates', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  useTemplate(id: string, name?: string): Promise<{ workflow: WorkflowDocument }> {
+    return request(`/api/templates/${encodeURIComponent(id)}/use`, {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    });
+  },
+  deleteTemplate(id: string): Promise<{ ok: boolean }> {
+    return request(`/api/templates/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  createNode(
+    workflowId: string,
+    payload: {
+      parentId: string;
+      toolId: string;
+      title?: string;
+      params?: Record<string, unknown>;
+      autoRun?: boolean;
+    }
+  ): Promise<{ workflow: WorkflowDocument; node: WorkflowNode }> {
+    return request(`/api/workflows/${encodeURIComponent(workflowId)}/nodes`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  updateNode(
+    workflowId: string,
+    nodeId: string,
+    payload: { title?: string; params?: Record<string, unknown>; autoRun?: boolean }
+  ): Promise<{ workflow: WorkflowDocument }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/nodes/${encodeURIComponent(nodeId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+  deleteNode(workflowId: string, nodeId: string): Promise<{ workflow: WorkflowDocument }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/nodes/${encodeURIComponent(nodeId)}`,
+      { method: 'DELETE' }
+    );
+  },
+  runNode(workflowId: string, nodeId: string): Promise<{ ok: boolean }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/nodes/${encodeURIComponent(nodeId)}/run`,
+      { method: 'POST' }
+    );
+  },
+  stopNode(workflowId: string, nodeId: string): Promise<{ ok: boolean }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/nodes/${encodeURIComponent(nodeId)}/stop`,
+      { method: 'POST' }
+    );
+  },
+  runWorkflow(workflowId: string, fromNodeId?: string): Promise<{ ok: boolean }> {
+    return request(`/api/workflows/${encodeURIComponent(workflowId)}/run`, {
+      method: 'POST',
+      body: JSON.stringify({ fromNodeId }),
+    });
+  },
+  stopWorkflow(workflowId: string): Promise<{ ok: boolean }> {
+    return request(`/api/workflows/${encodeURIComponent(workflowId)}/stop`, {
+      method: 'POST',
+    });
+  },
+
+  pickDirectory(initialPath?: string): Promise<{
+    cancelled: boolean;
+    path?: string;
+    unsupported?: boolean;
+  }> {
+    return request('/api/system/pick-directory', {
+      method: 'POST',
+      body: JSON.stringify({ initialPath }),
+    });
+  },
+  listDirs(path?: string): Promise<{
+    currentPath: string;
+    parentPath: string | null;
+    entries: Array<{ name: string; path: string }>;
+  }> {
+    const query = path ? `?path=${encodeURIComponent(path)}` : '';
+    return request(`/api/system/fs-list${query}`);
+  },
+};

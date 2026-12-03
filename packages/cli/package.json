@@ -1,0 +1,21 @@
+{
+  "name": "tmind",
+  "version": "0.1.0",
+  "type": "module",
+  "bin": {
+    "tmind": "./dist/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@tmind/core": "workspace:*",
+    "@tmind/server": "workspace:*",
+    "commander": "^13.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.7.2"
+  }
+}

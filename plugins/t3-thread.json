@@ -1,0 +1,27 @@
+{
+  "id": "t3-thread",
+  "name": "T3 开发任务",
+  "category": "AI",
+  "icon": "sparkles",
+  "mode": "oneshot",
+  "applicableParents": ["capability:cwd", "*"],
+  "titleTemplate": "{{params.prompt}}",
+  "params": [
+    {
+      "key": "prompt",
+      "label": "开发指令",
+      "type": "textarea",
+      "required": true,
+      "placeholder": "描述要开发的功能或修改需求"
+    },
+    {
+      "key": "worktree",
+      "label": "Worktree 基准分支",
+      "type": "text",
+      "required": false,
+      "placeholder": "留空则在当前目录开发，如 main"
+    }
+  ],
+  "command": "TARGET_DIR={{shell:context.cwd}}; [ -n \"$TARGET_DIR\" ] || TARGET_DIR=\"$PWD\"; t3 project add \"$TARGET_DIR\" >/dev/null 2>&1 || true; set -- --wait; if [ -n {{shell:params.worktree}} ]; then set -- \"$@\" --worktree {{shell:params.worktree}}; fi; if [ -s {{shell:parent.outputFile}} ]; then { printf '%s\\n\\n---\\n上游节点输出：\\n' {{shell:params.prompt}}; cat {{shell:parent.outputFile}}; } | t3 thread start \"$@\" \"$TARGET_DIR\" -; else printf '%s' {{shell:params.prompt}} | t3 thread start \"$@\" \"$TARGET_DIR\" -; fi",
+  "checkCommand": "which t3"
+}

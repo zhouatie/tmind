@@ -1,0 +1,180 @@
+import React, { useState } from 'react';
+import { api } from '../api';
+import type { InstalledTool, ToolParamField } from '../types';
+import { Icon } from './Icon';
+
+export interface ParamModalProps {
+  tool: InstalledTool;
+  initialValues?: Record<string, unknown>;
+  submitLabel?: string;
+  onCancel: () => void;
+  onSubmit: (params: Record<string, unknown>) => Promise<void>;
+}
+
+export const ParamModal: React.FC<ParamModalProps> = ({
+  tool,
+  initialValues,
+  submitLabel = '执行',
+  onCancel,
+  onSubmit,
+}) => {
+  const fields = tool.manifest.params || [];
+  const [values, setValues] = useState<Record<string, unknown>>(() => {
+    const initial: Record<string, unknown> = {};
+    for (const f of fields) {
+      if (initialValues && initialValues[f.key] !== undefined) {
+        initial[f.key] = initialValues[f.key];
+      } else if (f.default !== undefined) {
+        initial[f.key] = f.default;
+      } else if (f.type === 'boolean') {
+        initial[f.key] = false;
+      } else {
+        initial[f.key] = '';
+      }
+    }
+    return initial;
+  });
+
+  const [submitting, setSubmitting] = useState(false);
+  const [pickingKey, setPickingKey] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const setField = (key: string, val: unknown) => {
+    setValues((prev) => ({ ...prev, [key]: val }));
+  };
+
+  const handlePickDirectory = async (field: ToolParamField) => {
+    setPickingKey(field.key);
+    setError(null);
+    try {
+      const current = typeof values[field.key] === 'string' ? (values[field.key] as string) : undefined;
+      const res = await api.pickDirectory(current || undefined);
+      if (!res.cancelled && res.path) {
+        setField(field.key, res.path);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPickingKey(null);
+    }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    for (const f of fields) {
+      if (f.required) {
+        const val = values[f.key];
+        if (val === undefined || val === null || String(val).trim() === '') {
+          setError(`请填写 ${f.label}`);
+          return;
+        }
+      }
+    }
+    setSubmitting(true);
+    setError(null);
+    try {
+      await onSubmit(values);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop" onMouseDown={onCancel}>
+      <div className="modal-panel" onMouseDown={(e) => e.stopPropagation()}>
+        <div className="modal-header">
+          <h2 className="modal-title">{tool.manifest.name}</h2>
+          <button type="button" className="node-action-btn" onClick={onCancel}>
+            <Icon name="close" />
+          </button>
+        </div>
+
+        <form onSubmit={handleSubmit}>
+          <div className="form-stack">
+            {fields.map((field) => (
+              <div key={field.key} className="field-group">
+                <label className="field-label" htmlFor={`field-${field.key}`}>
+                  {field.label}
+                </label>
+
+                {field.type === 'directory' ? (
+                  <div className="field-row">
+                    <input
+                      id={`field-${field.key}`}
+                      type="text"
+                      className="text-input"
+                      value={String(values[field.key] ?? '')}
+                      placeholder={field.placeholder || ''}
+                      onChange={(e) => setField(field.key, e.target.value)}
+                      autoFocus
+                    />
+                    <button
+                      type="button"
+                      className="icon-btn"
+                      onClick={() => handlePickDirectory(field)}
+                      disabled={pickingKey === field.key}
+                    >
+                      <Icon name="folder" />
+                      <span>选择</span>
+                    </button>
+                  </div>
+                ) : field.type === 'textarea' ? (
+                  <textarea
+                    id={`field-${field.key}`}
+                    className="textarea-input"
+                    value={String(values[field.key] ?? '')}
+                    placeholder={field.placeholder || ''}
+                    onChange={(e) => setField(field.key, e.target.value)}
+                    autoFocus
+                  />
+                ) : field.type === 'select' ? (
+                  <select
+                    id={`field-${field.key}`}
+                    className="select-input"
+                    value={String(values[field.key] ?? '')}
+                    onChange={(e) => setField(field.key, e.target.value)}
+                  >
+                    {(field.options || []).map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                ) : field.type === 'boolean' ? (
+                  <input
+                    id={`field-${field.key}`}
+                    type="checkbox"
+                    checked={Boolean(values[field.key])}
+                    onChange={(e) => setField(field.key, e.target.checked)}
+                  />
+                ) : (
+                  <input
+                    id={`field-${field.key}`}
+                    type={field.type === 'number' ? 'number' : 'text'}
+                    className="text-input"
+                    value={String(values[field.key] ?? '')}
+                    placeholder={field.placeholder || ''}
+                    onChange={(e) => setField(field.key, e.target.value)}
+                    autoFocus
+                  />
+                )}
+              </div>
+            ))}
+          </div>
+
+          {error && <p className="error-text">{error}</p>}
+
+          <div className="modal-footer">
+            <button type="button" className="icon-btn" onClick={onCancel}>
+              取消
+            </button>
+            <button type="submit" className="primary-btn" disabled={submitting}>
+              {submitLabel}
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+};

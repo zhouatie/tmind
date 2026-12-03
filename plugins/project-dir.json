@@ -1,0 +1,22 @@
+{
+  "id": "project-dir",
+  "name": "项目目录",
+  "category": "工作区",
+  "icon": "folder",
+  "mode": "oneshot",
+  "applicableParents": ["root", "*"],
+  "provides": {
+    "cwd": "{{params.path}}"
+  },
+  "titleTemplate": "{{basename:params.path}}",
+  "params": [
+    {
+      "key": "path",
+      "label": "目录路径",
+      "type": "directory",
+      "required": true,
+      "placeholder": "/path/to/project"
+    }
+  ],
+  "command": "test -d {{shell:params.path}} && cd {{shell:params.path}} && pwd && ls -la | head -n 20"
+}

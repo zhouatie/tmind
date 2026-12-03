@@ -1,0 +1,21 @@
+{
+  "id": "agent-claude",
+  "name": "Agent",
+  "category": "AI",
+  "icon": "sparkles",
+  "mode": "oneshot",
+  "applicableParents": ["*"],
+  "titleTemplate": "{{params.prompt}}",
+  "params": [
+    {
+      "key": "prompt",
+      "label": "Prompt",
+      "type": "textarea",
+      "required": true,
+      "placeholder": "输入任务指令"
+    }
+  ],
+  "command": "if [ -s {{shell:parent.outputFile}} ]; then claude -p {{shell:params.prompt}} < {{shell:parent.outputFile}}; else claude -p {{shell:params.prompt}}; fi",
+  "checkCommand": "which claude",
+  "installCommand": "npm install -g @anthropic-ai/claude-code"
+}

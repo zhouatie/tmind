@@ -1,0 +1,16 @@
+{
+  "name": "tmind-monorepo",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "pnpm -r --workspace-concurrency=1 build",
+    "dev": "pnpm --filter @tmind/web dev",
+    "dev:server": "pnpm --filter @tmind/cli dev",
+    "typecheck": "pnpm -r typecheck",
+    "tmind": "node packages/cli/dist/index.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

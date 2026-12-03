@@ -1,0 +1,19 @@
+{
+  "id": "shell-command",
+  "name": "Shell 命令",
+  "category": "开发",
+  "icon": "terminal",
+  "mode": "oneshot",
+  "applicableParents": ["*"],
+  "titleTemplate": "{{params.cmd}}",
+  "params": [
+    {
+      "key": "cmd",
+      "label": "命令",
+      "type": "textarea",
+      "required": true,
+      "placeholder": "echo hello"
+    }
+  ],
+  "command": "{{params.cmd}}"
+}

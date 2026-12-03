@@ -1,0 +1,19 @@
+{
+  "id": "popo-doc",
+  "name": "POPO 文档",
+  "category": "文档",
+  "icon": "document",
+  "mode": "oneshot",
+  "applicableParents": ["*"],
+  "params": [
+    {
+      "key": "url",
+      "label": "文档链接",
+      "type": "text",
+      "required": true,
+      "placeholder": "https://docs.popo.netease.com/..."
+    }
+  ],
+  "command": "popo-cli popo doc_get_doc_detail docIdOrUrl={{shell:params.url}}",
+  "checkCommand": "which popo-cli"
+}

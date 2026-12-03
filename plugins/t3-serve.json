@@ -1,0 +1,21 @@
+{
+  "id": "t3-serve",
+  "name": "T3 服务",
+  "category": "AI",
+  "icon": "code",
+  "mode": "daemon",
+  "applicableParents": ["capability:cwd", "*"],
+  "params": [
+    {
+      "key": "port",
+      "label": "端口",
+      "type": "text",
+      "required": false,
+      "placeholder": "留空默认"
+    }
+  ],
+  "command": "if [ -n {{shell:params.port}} ]; then t3 serve --port {{shell:params.port}} {{shell:context.cwd}}; else t3 serve {{shell:context.cwd}}; fi",
+  "readyPattern": "listening|http://",
+  "readyTimeoutMs": 2000,
+  "checkCommand": "which t3"
+}
