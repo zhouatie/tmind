@@ -1,5 +1,10 @@
 import path from 'node:path';
 
+export interface TemplateOutputScope {
+  raw: string;
+  json?: unknown;
+}
+
 export interface TemplateScope {
   params: Record<string, unknown>;
   context: Record<string, string>;
@@ -11,6 +16,7 @@ export interface TemplateScope {
     id: string;
     title: string;
   };
+  output?: TemplateOutputScope;
 }
 
 export function shellEscape(value: string): string {
@@ -18,6 +24,85 @@ export function shellEscape(value: string): string {
     return "''";
   }
   return `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
+export function parseOutputJson(raw: string): unknown {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+
+  try {
+    return JSON.parse(trimmed);
+  } catch {
+    // Fall through to line/tail extraction
+  }
+
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const line = lines[i];
+    if (line.startsWith('{') || line.startsWith('[')) {
+      try {
+        return JSON.parse(line);
+      } catch {
+        // continue searching earlier lines
+      }
+    }
+  }
+
+  // Handle pretty-printed JSON block at the end of stdout
+  if (trimmed.endsWith('}')) {
+    let idx = trimmed.lastIndexOf('\n{');
+    while (idx >= 0) {
+      try {
+        return JSON.parse(trimmed.slice(idx + 1));
+      } catch {
+        idx = trimmed.lastIndexOf('\n{', idx - 1);
+      }
+    }
+  }
+
+  return undefined;
+}
+
+export function hasOutputPlaceholder(template: string): boolean {
+  return /\{\{[^}]*(?:^|[\s:|])output\./.test(template);
+}
+
+export function hasDynamicTemplatePlaceholder(template: string): boolean {
+  return /\{\{[^}]*(?:^|[\s:|])(?:output|context)\./.test(template);
+}
+
+function lookupJsonPath(root: unknown, dotPath: string): unknown {
+  if (root === undefined || root === null) {
+    return undefined;
+  }
+  if (!dotPath) {
+    return root;
+  }
+  const segments = dotPath.split('.');
+  let current: unknown = root;
+  for (const segment of segments) {
+    if (current === undefined || current === null) {
+      return undefined;
+    }
+    if (Array.isArray(current)) {
+      const idx = Number.parseInt(segment, 10);
+      if (Number.isNaN(idx) || idx < 0 || idx >= current.length) {
+        return undefined;
+      }
+      current = current[idx];
+    } else if (typeof current === 'object') {
+      current = (current as Record<string, unknown>)[segment];
+    } else {
+      return undefined;
+    }
+  }
+  return current;
 }
 
 function lookupValue(expr: string, scope: TemplateScope): string {
@@ -36,38 +121,93 @@ function lookupValue(expr: string, scope: TemplateScope): string {
   } else if (rootKey === 'node') {
     if (restKey === 'id') raw = scope.node.id;
     else if (restKey === 'title') raw = scope.node.title;
+  } else if (rootKey === 'output') {
+    const out = scope.output;
+    if (!out) {
+      raw = '';
+    } else if (restKey === 'raw') {
+      raw = out.raw;
+    } else if (restKey === 'trim') {
+      raw = out.raw.trim();
+    } else if (restKey === 'lastLine') {
+      const lines = out.raw
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      raw = lines.length > 0 ? lines[lines.length - 1] : '';
+    } else if (restKey === 'json') {
+      raw = out.json;
+    } else if (restKey.startsWith('json.')) {
+      raw = lookupJsonPath(out.json, restKey.slice('json.'.length));
+    }
   }
 
   if (raw === undefined || raw === null) {
     return '';
   }
+  if (typeof raw === 'object') {
+    return JSON.stringify(raw);
+  }
   return String(raw);
+}
+
+function evaluateSingleExpr(
+  rawCandidate: string,
+  scope: TemplateScope
+): { hasValue: boolean; rendered: string } {
+  const trimmed = rawCandidate.trim();
+  if (
+    (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+    (trimmed.startsWith('"') && trimmed.endsWith('"'))
+  ) {
+    const literal = trimmed.slice(1, -1);
+    return { hasValue: literal.length > 0, rendered: literal };
+  }
+
+  const colonIndex = trimmed.indexOf(':');
+  let filter: string | null = null;
+  let keyExpr = trimmed;
+
+  if (colonIndex > 0) {
+    filter = trimmed.slice(0, colonIndex).trim();
+    keyExpr = trimmed.slice(colonIndex + 1).trim();
+  }
+
+  const value = lookupValue(keyExpr, scope);
+  const hasValue = value.trim().length > 0;
+
+  if (filter === 'shell') {
+    return { hasValue, rendered: shellEscape(value) };
+  }
+  if (filter === 'basename') {
+    const normalized = value.replace(/\/+$/, '');
+    const base = normalized ? path.basename(normalized) : value;
+    return { hasValue: base.trim().length > 0, rendered: base };
+  }
+  if (filter === 'trim') {
+    const out = value.trim();
+    return { hasValue: out.length > 0, rendered: out };
+  }
+
+  return { hasValue, rendered: value };
 }
 
 export function renderTemplate(template: string, scope: TemplateScope): string {
   return template.replace(/\{\{\s*([^}]+?)\s*\}\}/g, (_match, rawExpr: string) => {
-    const colonIndex = rawExpr.indexOf(':');
-    let filter: string | null = null;
-    let keyExpr = rawExpr.trim();
-
-    if (colonIndex > 0) {
-      filter = rawExpr.slice(0, colonIndex).trim();
-      keyExpr = rawExpr.slice(colonIndex + 1).trim();
+    const candidates = rawExpr.split('||');
+    if (candidates.length === 1) {
+      return evaluateSingleExpr(candidates[0], scope).rendered;
     }
 
-    const value = lookupValue(keyExpr, scope);
-
-    if (filter === 'shell') {
-      return shellEscape(value);
-    }
-    if (filter === 'basename') {
-      const normalized = value.replace(/\/+$/, '');
-      return normalized ? path.basename(normalized) : value;
-    }
-    if (filter === 'trim') {
-      return value.trim();
+    let lastRendered = '';
+    for (const candidate of candidates) {
+      const evaluated = evaluateSingleExpr(candidate, scope);
+      lastRendered = evaluated.rendered;
+      if (evaluated.hasValue) {
+        return evaluated.rendered;
+      }
     }
 
-    return value;
+    return lastRendered;
   });
 }

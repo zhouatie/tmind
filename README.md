@@ -97,9 +97,10 @@ node packages/cli/dist/index.js
 
 模板占位符：
 
-- `{{params.<key>}}`、`{{context.<key>}}`、`{{node.id}}`：原样替换。
+- `{{params.<key>}}`、`{{context.<key>}}`、`{{node.id}}`：原样替换；支持 `||` 兜底（如 `{{basename:context.cwd || params.target}}`）。
 - `{{shell:...}}`：按 POSIX 单引号做安全转义，含空格、引号、换行的 prompt 或路径不会破坏命令。
 - `{{parent.output}}`：父节点最近一次 stdout；`{{parent.outputFile}}` 为其落盘文件路径，适合传递超长文本。
+- `{{output.json.<path>}}`、`{{output.trim}}`、`{{output.lastLine}}`：在 `provides` 中提取节点运行期 stdout 产出（解析自纯 stdout，不与 stderr 日志混淆），节点成功后自动持久化并向下继承上下文。
 
 ### 内置示例插件
 
@@ -108,6 +109,9 @@ node packages/cli/dist/index.js
 | 插件 | 分类 | 模式 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `project-dir` | 工作区 | oneshot | 选择项目目录，向下提供 `cwd` |
+| `raven-workspace` | 工作区 | oneshot | 通过独立 CLI + `raven` 幂等创建或复用工作空间，运行期动态提供 `cwd`、`issueKey`、`branch` |
+| `raven-add-repo` | 工作区 | oneshot | 在工作空间内按仓库短名或 URL 追加仓库 |
+| `raven-ws-archive` | 工作区 | oneshot | 手动归档当前 Raven 工作空间 |
 | `shell-command` | 开发 | oneshot | 执行任意 Shell 命令 |
 | `node-service` | 开发 | daemon | 在 `cwd` 中启动 Node 服务 |
 | `agent-claude` | AI | oneshot | 调用 `claude -p`，可读取上游输出 |

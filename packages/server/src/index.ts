@@ -12,10 +12,13 @@ import {
   WorkflowStore,
   collectSubtreeIds,
   createId,
+  hasDynamicTemplatePlaceholder,
+  parseOutputJson,
   renderTemplate,
   resolveNodeContext,
   type NodeLogEvent,
   type NodeRuntimeState,
+  type TemplateOutputScope,
   type ToolManifest,
   type WorkflowNode,
 } from '@tmind/core';
@@ -52,11 +55,24 @@ const MIME_TYPES: Record<string, string> = {
   '.ttf': 'font/ttf',
 };
 
+function shallowRecordEqual(
+  a?: Record<string, string>,
+  b?: Record<string, string>
+): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  const keysA = Object.keys(a);
+  const keysB = Object.keys(b);
+  if (keysA.length !== keysB.length) return false;
+  return keysA.every((k) => a[k] === b[k]);
+}
+
 function computeNodeTitle(
   manifest: ToolManifest,
   params: Record<string, unknown>,
   context: Record<string, string>,
-  explicitTitle?: string
+  explicitTitle?: string,
+  output?: TemplateOutputScope
 ): string {
   if (explicitTitle?.trim()) {
     return explicitTitle.trim();
@@ -67,6 +83,7 @@ function computeNodeTitle(
       context,
       parent: { output: '', outputFile: '' },
       node: { id: '', title: manifest.name },
+      output,
     })
       .replace(/\s+/g, ' ')
       .trim();
@@ -99,8 +116,69 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     }
   };
 
+  const persistNodeRuntimeContext = async (state: NodeRuntimeState): Promise<void> => {
+    if (state.status !== 'success' && state.status !== 'ready') {
+      return;
+    }
+    const resolved = state.resolvedContext;
+    if (!resolved || Object.keys(resolved).length === 0) {
+      return;
+    }
+
+    const doc = store.load(state.workflowId);
+    if (!doc) return;
+    const target = doc.nodes.find((n) => n.id === state.nodeId);
+    if (!target || target.kind !== 'tool' || !target.toolId) return;
+
+    const allTools = await registry.listTools();
+    const toolsById = new Map(allTools.map((t) => [t.manifest.id, t.manifest]));
+    const manifest = toolsById.get(target.toolId);
+
+    const contextChanged = !shallowRecordEqual(target.resolvedContext, resolved);
+    let nextTitle = target.title;
+
+    if (manifest?.titleTemplate && hasDynamicTemplatePlaceholder(manifest.titleTemplate)) {
+      const parentContext = target.parentId
+        ? resolveNodeContext(doc, target.parentId, toolsById, true, engine.getWorkflowStates(doc.id))
+        : {};
+      let outputScope: TemplateOutputScope | undefined;
+      if (state.outputFile && fs.existsSync(state.outputFile)) {
+        try {
+          const rawStdout = fs.readFileSync(state.outputFile, 'utf-8');
+          outputScope = { raw: rawStdout, json: parseOutputJson(rawStdout) };
+        } catch {
+          // ignore output file read error
+        }
+      }
+      const computed = computeNodeTitle(
+        manifest,
+        target.params,
+        { ...parentContext, ...resolved },
+        undefined,
+        outputScope
+      );
+      if (computed) {
+        nextTitle = computed;
+      }
+    }
+
+    const titleChanged = nextTitle !== target.title;
+    if (!contextChanged && !titleChanged) {
+      return;
+    }
+
+    const updatedNodes = doc.nodes.map((n) =>
+      n.id === target.id
+        ? { ...n, title: nextTitle, resolvedContext: { ...resolved } }
+        : n
+    );
+    const saved = store.save({ ...doc, nodes: updatedNodes });
+    broadcast({ type: 'workflow:updated', payload: { workflowId: saved.id } });
+  };
+
   engine.on('node:state', (state: NodeRuntimeState) => {
     broadcast({ type: 'node:state', payload: state });
+    void persistNodeRuntimeContext(state).catch(() => {});
   });
 
   engine.on('node:log', (log: NodeLogEvent) => {
@@ -300,7 +378,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
 
     const allTools = await registry.listTools();
     const toolsById = new Map(allTools.map((t) => [t.manifest.id, t.manifest]));
-    const parentContext = resolveNodeContext(doc, parent.id, toolsById, true);
+    const parentContext = resolveNodeContext(
+      doc,
+      parent.id,
+      toolsById,
+      true,
+      engine.getWorkflowStates(doc.id)
+    );
 
     const params = body.params || {};
     const title = computeNodeTitle(installed.manifest, params, parentContext, body.title);
@@ -363,7 +447,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     }
 
     const updatedNodes = doc.nodes.map((n) =>
-      n.id === nodeId ? { ...n, title: nextTitle, params: nextParams } : n
+      n.id === nodeId
+        ? {
+            ...n,
+            title: nextTitle,
+            params: nextParams,
+            ...(body.params ? { resolvedContext: undefined } : {}),
+          }
+        : n
     );
 
     const saved = store.save({

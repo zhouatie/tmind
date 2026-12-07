@@ -57,6 +57,7 @@ export interface WorkflowNode {
   toolId?: string;
   title: string;
   params: Record<string, unknown>;
+  resolvedContext?: Record<string, string>;
   createdAt: string;
 }
 
@@ -96,6 +97,7 @@ export interface NodeRuntimeState {
   exitCode?: number | null;
   output: string;
   outputFile?: string;
+  resolvedContext?: Record<string, string>;
   error?: string;
 }
 

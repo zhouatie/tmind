@@ -230,7 +230,8 @@ export class ToolRegistry {
 export function isToolApplicableToParent(
   manifest: ToolManifest,
   parentNode: WorkflowNode,
-  parentContext: Record<string, string>
+  parentContext: Record<string, string>,
+  parentCapabilities?: Set<string>
 ): boolean {
   const rules = manifest.applicableParents;
   if (!rules || rules.length === 0) {
@@ -251,7 +252,7 @@ export function isToolApplicableToParent(
     }
     if (rule.startsWith('capability:')) {
       const cap = rule.slice('capability:'.length);
-      if (Boolean(parentContext[cap])) {
+      if (Boolean(parentContext[cap]) || Boolean(parentCapabilities?.has(cap))) {
         return true;
       }
     }

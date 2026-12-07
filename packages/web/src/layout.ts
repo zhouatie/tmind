@@ -145,8 +145,9 @@ export function buildMindmapGraph(
 export function resolveClientNodeContext(
   doc: WorkflowDocument,
   targetNodeId: string,
-  toolsById: Map<string, InstalledTool['manifest']>
-): Record<string, string> {
+  toolsById: Map<string, InstalledTool['manifest']>,
+  states?: Record<string, NodeRuntimeState>
+): { context: Record<string, string>; capabilities: Set<string> } {
   const byId = new Map(doc.nodes.map((n) => [n.id, n]));
   const chain: WorkflowNode[] = [];
   let cursor = byId.get(targetNodeId);
@@ -156,27 +157,57 @@ export function resolveClientNodeContext(
   }
 
   const context: Record<string, string> = {};
+  const capabilities = new Set<string>();
+
   for (const node of chain) {
     if (node.kind !== 'tool' || !node.toolId) continue;
+
+    if (node.resolvedContext) {
+      for (const [k, v] of Object.entries(node.resolvedContext)) {
+        if (typeof v === 'string' && v.trim()) {
+          context[k] = v.trim();
+          capabilities.add(k);
+        }
+      }
+    }
+
+    const liveResolved = states?.[node.id]?.resolvedContext;
+    if (liveResolved) {
+      for (const [k, v] of Object.entries(liveResolved)) {
+        if (typeof v === 'string' && v.trim()) {
+          context[k] = v.trim();
+          capabilities.add(k);
+        }
+      }
+    }
+
     const manifest = toolsById.get(node.toolId);
     if (!manifest?.provides) continue;
     for (const [key, tpl] of Object.entries(manifest.provides)) {
-      const rendered = tpl.replace(/\{\{\s*params\.([^}]+?)\s*\}\}/g, (_m, pKey: string) => {
-        const val = node.params[pKey.trim()];
-        return val === undefined || val === null ? '' : String(val);
-      }).trim();
+      if (/\{\{[^}]*(?:^|[\s:|])output\./.test(tpl)) {
+        capabilities.add(key);
+        continue;
+      }
+      const rendered = tpl
+        .replace(/\{\{\s*params\.([^}]+?)\s*\}\}/g, (_m, pKey: string) => {
+          const val = node.params[pKey.trim()];
+          return val === undefined || val === null ? '' : String(val);
+        })
+        .trim();
       if (rendered) {
         context[key] = rendered;
+        capabilities.add(key);
       }
     }
   }
-  return context;
+  return { context, capabilities };
 }
 
 export function isToolApplicableClient(
   manifest: InstalledTool['manifest'],
   parentNode: WorkflowNode,
-  parentContext: Record<string, string>
+  parentContext: Record<string, string>,
+  parentCapabilities?: Set<string>
 ): boolean {
   const rules = manifest.applicableParents;
   if (!rules || rules.length === 0) return true;
@@ -187,7 +218,8 @@ export function isToolApplicableClient(
       if (parentNode.toolId === rule.slice('tool:'.length)) return true;
     }
     if (rule.startsWith('capability:')) {
-      if (Boolean(parentContext[rule.slice('capability:'.length)])) return true;
+      const cap = rule.slice('capability:'.length);
+      if (Boolean(parentContext[cap]) || Boolean(parentCapabilities?.has(cap))) return true;
     }
   }
   return false;

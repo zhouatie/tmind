@@ -376,15 +376,16 @@ const WorkspaceCanvas: React.FC = () => {
 
   const applicableToolsForMenu = useMemo(() => {
     if (!contextMenu || !activeWorkflow) return [];
-    const parentCtx = resolveClientNodeContext(
+    const { context: parentCtx, capabilities } = resolveClientNodeContext(
       activeWorkflow,
       contextMenu.node.id,
-      toolsById
+      toolsById,
+      states
     );
     return tools.filter((t) =>
-      isToolApplicableClient(t.manifest, contextMenu.node, parentCtx)
+      isToolApplicableClient(t.manifest, contextMenu.node, parentCtx, capabilities)
     );
-  }, [contextMenu, activeWorkflow, tools, toolsById]);
+  }, [contextMenu, activeWorkflow, tools, toolsById, states]);
 
   return (
     <div className="app-shell">

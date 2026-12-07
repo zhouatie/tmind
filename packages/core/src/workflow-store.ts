@@ -2,8 +2,14 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { ensureDir, getTemplatesDir, getWorkflowsDir } from './paths.js';
-import { renderTemplate } from './template.js';
-import type { TemplateDocument, ToolManifest, WorkflowDocument, WorkflowNode } from './types.js';
+import { hasOutputPlaceholder, parseOutputJson, renderTemplate } from './template.js';
+import type {
+  NodeRuntimeState,
+  TemplateDocument,
+  ToolManifest,
+  WorkflowDocument,
+  WorkflowNode,
+} from './types.js';
 
 export function createId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(4).toString('hex')}`;
@@ -29,11 +35,23 @@ export function createEmptyWorkflow(name: string, id?: string): WorkflowDocument
   };
 }
 
+function getRuntimeStateForNode(
+  runtimeStates: Record<string, NodeRuntimeState> | Map<string, NodeRuntimeState> | undefined,
+  nodeId: string
+): NodeRuntimeState | undefined {
+  if (!runtimeStates) return undefined;
+  if (runtimeStates instanceof Map) {
+    return runtimeStates.get(nodeId);
+  }
+  return runtimeStates[nodeId];
+}
+
 export function resolveNodeContext(
   doc: WorkflowDocument,
   targetNodeId: string,
   toolsById: Map<string, ToolManifest>,
-  includeSelf: boolean = true
+  includeSelf: boolean = true,
+  runtimeStates?: Record<string, NodeRuntimeState> | Map<string, NodeRuntimeState>
 ): Record<string, string> {
   const byId = new Map(doc.nodes.map((n) => [n.id, n]));
   const chain: WorkflowNode[] = [];
@@ -51,6 +69,24 @@ export function resolveNodeContext(
     if (node.kind !== 'tool' || !node.toolId) {
       continue;
     }
+
+    if (node.resolvedContext) {
+      for (const [k, v] of Object.entries(node.resolvedContext)) {
+        if (typeof v === 'string' && v.trim()) {
+          context[k] = v.trim();
+        }
+      }
+    }
+
+    const liveState = getRuntimeStateForNode(runtimeStates, node.id);
+    if (liveState?.resolvedContext) {
+      for (const [k, v] of Object.entries(liveState.resolvedContext)) {
+        if (typeof v === 'string' && v.trim()) {
+          context[k] = v.trim();
+        }
+      }
+    }
+
     const manifest = toolsById.get(node.toolId);
     if (!manifest?.provides) {
       continue;
@@ -69,6 +105,71 @@ export function resolveNodeContext(
   }
 
   return context;
+}
+
+export function resolveNodeCapabilities(
+  doc: WorkflowDocument,
+  targetNodeId: string,
+  toolsById: Map<string, ToolManifest>,
+  runtimeStates?: Record<string, NodeRuntimeState> | Map<string, NodeRuntimeState>
+): Set<string> {
+  const context = resolveNodeContext(doc, targetNodeId, toolsById, true, runtimeStates);
+  const caps = new Set<string>(
+    Object.entries(context)
+      .filter(([, v]) => Boolean(v))
+      .map(([k]) => k)
+  );
+
+  const byId = new Map(doc.nodes.map((n) => [n.id, n]));
+  let cursor = byId.get(targetNodeId);
+  while (cursor) {
+    if (cursor.kind === 'tool' && cursor.toolId) {
+      const manifest = toolsById.get(cursor.toolId);
+      if (manifest?.provides) {
+        for (const [key, tpl] of Object.entries(manifest.provides)) {
+          if (hasOutputPlaceholder(tpl)) {
+            caps.add(key);
+          }
+        }
+      }
+    }
+    cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined;
+  }
+
+  return caps;
+}
+
+export function extractRuntimeProvides(
+  manifest: ToolManifest,
+  node: WorkflowNode,
+  params: Record<string, unknown>,
+  baseContext: Record<string, string>,
+  rawStdout: string
+): Record<string, string> {
+  if (!manifest.provides || Object.keys(manifest.provides).length === 0) {
+    return {};
+  }
+
+  const parsedJson = parseOutputJson(rawStdout);
+  const workingContext: Record<string, string> = { ...baseContext };
+  const resolved: Record<string, string> = {};
+
+  for (const [key, tpl] of Object.entries(manifest.provides)) {
+    const rendered = renderTemplate(tpl, {
+      params,
+      context: workingContext,
+      parent: { output: '', outputFile: '' },
+      node: { id: node.id, title: node.title },
+      output: { raw: rawStdout, json: parsedJson },
+    }).trim();
+
+    if (rendered) {
+      resolved[key] = rendered;
+      workingContext[key] = rendered;
+    }
+  }
+
+  return resolved;
 }
 
 export function collectSubtreeIds(doc: WorkflowDocument, rootId: string): Set<string> {
@@ -153,7 +254,7 @@ export class WorkflowStore {
   clone(source: WorkflowDocument, newName: string): WorkflowDocument {
     const name = newName.trim() || source.name;
     const now = new Date().toISOString();
-    const clonedNodes = cloneNodesWithFreshIds(source.nodes, name, false);
+    const clonedNodes = cloneNodesWithFreshIds(source.nodes, name, false, false);
     return this.save({
       version: 1,
       id: createId('wf'),
@@ -176,7 +277,8 @@ export class WorkflowStore {
 function cloneNodesWithFreshIds(
   nodes: WorkflowNode[],
   rootTitle: string,
-  clearParams: boolean
+  clearParams: boolean,
+  clearRuntimeContext: boolean = true
 ): WorkflowNode[] {
   const now = new Date().toISOString();
   const idMap = new Map<string, string>();
@@ -191,6 +293,9 @@ function cloneNodesWithFreshIds(
     toolId: n.toolId,
     title: n.kind === 'root' ? rootTitle : n.title,
     params: n.kind === 'root' || clearParams ? {} : { ...n.params },
+    ...(clearRuntimeContext || clearParams || !n.resolvedContext
+      ? {}
+      : { resolvedContext: { ...n.resolvedContext } }),
     createdAt: now,
   }));
 }

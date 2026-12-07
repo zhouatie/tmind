@@ -5,7 +5,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { ensureDir, getRunsDir } from './paths.js';
 import { renderTemplate } from './template.js';
 import { ToolRegistry } from './tool-registry.js';
-import { resolveNodeContext } from './workflow-store.js';
+import { extractRuntimeProvides, resolveNodeContext } from './workflow-store.js';
 import type {
   NodeLogEvent,
   NodeRuntimeState,
@@ -196,7 +196,8 @@ export class ExecutionEngine extends EventEmitter {
       nodes: doc.nodes.map((n) => (n.id === node.id ? { ...n, params: rawMergedParams } : n)),
     };
 
-    const context = resolveNodeContext(effectiveDoc, node.id, toolsById, true);
+    const liveStates = this.getWorkflowStates(doc.id);
+    const context = resolveNodeContext(effectiveDoc, node.id, toolsById, true, liveStates);
     const parentState = node.parentId ? this.getNodeState(doc.id, node.parentId) : undefined;
     const parentScope = {
       output: parentState?.output || '',
@@ -267,7 +268,16 @@ export class ExecutionEngine extends EventEmitter {
 
       let settled = false;
       let readyTimer: NodeJS.Timeout | undefined;
+      let stdoutText = '';
+      const MAX_STDOUT_CHARS = 512_000;
       const readyRegex = manifest.readyPattern ? new RegExp(manifest.readyPattern, 'i') : null;
+
+      const applyRuntimeProvides = () => {
+        const resolved = extractRuntimeProvides(manifest, node, mergedParams, context, stdoutText);
+        if (Object.keys(resolved).length > 0) {
+          state.resolvedContext = resolved;
+        }
+      };
 
       const settle = (finalState: NodeRuntimeState) => {
         if (settled) return;
@@ -278,6 +288,7 @@ export class ExecutionEngine extends EventEmitter {
 
       const markDaemonReady = () => {
         if (state.status !== 'running') return;
+        applyRuntimeProvides();
         state.status = 'ready';
         this.emitState({ ...state });
         settle({ ...state });
@@ -296,6 +307,7 @@ export class ExecutionEngine extends EventEmitter {
         const chunk = buf.toString('utf-8');
         if (stream === 'stdout') {
           fs.appendFileSync(outputFile, chunk, 'utf-8');
+          stdoutText = (stdoutText + chunk).slice(-MAX_STDOUT_CHARS);
         }
         state.output = (state.output + chunk).slice(-MAX_OUTPUT_CHARS);
         this.emitLog({
@@ -336,6 +348,9 @@ export class ExecutionEngine extends EventEmitter {
 
         if (state.status !== 'stopped') {
           state.status = code === 0 ? 'success' : 'failed';
+          if (state.status === 'success') {
+            applyRuntimeProvides();
+          }
         }
         this.emitState({ ...state });
         settle({ ...state });

@@ -39,7 +39,7 @@
       ]
     }
   ],
-  "command": "TARGET_DIR={{shell:context.cwd}}; [ -n \"$TARGET_DIR\" ] || TARGET_DIR=\"$PWD\"; set -- --cwd \"$TARGET_DIR\"; if [ -n {{shell:params.issueKey}} ]; then set -- \"$@\" --issue-key {{shell:params.issueKey}}; fi; if [ -n {{shell:params.envName}} ]; then set -- \"$@\" --env-name {{shell:params.envName}}; fi; if [ -n {{shell:params.branch}} ]; then set -- \"$@\" --branch {{shell:params.branch}}; fi; if [ -n {{shell:params.onConflict}} ]; then set -- \"$@\" --on-conflict {{shell:params.onConflict}}; fi; febase-pretest-deploy \"$@\"",
+  "command": "TARGET_DIR={{shell:context.cwd}}; [ -n \"$TARGET_DIR\" ] || TARGET_DIR=\"$PWD\"; ISSUE_KEY={{shell:params.issueKey || shell:context.issueKey}}; set -- --cwd \"$TARGET_DIR\"; if [ -n \"$ISSUE_KEY\" ]; then set -- \"$@\" --issue-key \"$ISSUE_KEY\"; fi; if [ -n {{shell:params.envName}} ]; then set -- \"$@\" --env-name {{shell:params.envName}}; fi; if [ -n {{shell:params.branch}} ]; then set -- \"$@\" --branch {{shell:params.branch}}; fi; if [ -n {{shell:params.onConflict}} ]; then set -- \"$@\" --on-conflict {{shell:params.onConflict}}; fi; febase-pretest-deploy \"$@\"",
   "checkCommand": "which febase-pretest-deploy && which mws",
   "installCommand": "if [ -d ./plugins/tools/febase-pretest-deploy ]; then npm install -g ./plugins/tools/febase-pretest-deploy; else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/febase-pretest-deploy' >&2; exit 1; fi && (which mws >/dev/null 2>&1 || npm install -g @music/mws --registry=https://rnpm.hz.netease.com/)"
 }
