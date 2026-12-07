@@ -1,0 +1,56 @@
+{
+  "id": "raven-workspace",
+  "name": "Raven 工作区",
+  "category": "工作区",
+  "icon": "folder",
+  "mode": "oneshot",
+  "applicableParents": ["root", "*"],
+  "provides": {
+    "cwd": "{{output.json.cwd}}",
+    "issueKey": "{{output.json.issueKey}}",
+    "branch": "{{output.json.branch}}",
+    "iteration": "{{output.json.iteration}}"
+  },
+  "titleTemplate": "{{basename:context.cwd || params.target}}",
+  "params": [
+    {
+      "key": "target",
+      "label": "工单号 / 空间名",
+      "type": "text",
+      "required": true,
+      "placeholder": "如 OMMUSIC-4041588、Overmind 链接或自定义空间名"
+    },
+    {
+      "key": "platform",
+      "label": "平台",
+      "type": "text",
+      "required": false,
+      "default": "febase",
+      "placeholder": "默认 febase，多平台逗号分隔如 febase,ios,android"
+    },
+    {
+      "key": "repos",
+      "label": "仓库",
+      "type": "text",
+      "required": false,
+      "placeholder": "仓库短名或 git URL，逗号分隔（留空走轻建区）"
+    },
+    {
+      "key": "branch",
+      "label": "分支名",
+      "type": "text",
+      "required": false,
+      "placeholder": "留空默认 feat/<issueKey>"
+    },
+    {
+      "key": "baseBranch",
+      "label": "Base 分支",
+      "type": "text",
+      "required": false,
+      "placeholder": "留空自动推断"
+    }
+  ],
+  "command": "set -- ensure --target {{shell:params.target}}; if [ -n {{shell:params.platform}} ]; then set -- \"$@\" --platform {{shell:params.platform}}; fi; if [ -n {{shell:params.repos}} ]; then set -- \"$@\" --repos {{shell:params.repos}}; fi; if [ -n {{shell:params.branch}} ]; then set -- \"$@\" --branch {{shell:params.branch}}; fi; if [ -n {{shell:params.baseBranch}} ]; then set -- \"$@\" --base-branch {{shell:params.baseBranch}}; fi; raven-workspace \"$@\"",
+  "checkCommand": "which raven-workspace && which raven",
+  "installCommand": "if [ -d ./plugins/tools/raven-workspace ]; then npm install -g ./plugins/tools/raven-workspace; else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/raven-workspace' >&2; exit 1; fi"
+}
