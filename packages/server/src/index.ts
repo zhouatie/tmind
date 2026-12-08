@@ -772,6 +772,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     const body = (await c.req.json().catch(() => ({}))) as {
       name?: string;
       inputs?: Record<string, unknown>;
+      paramOverridesByNode?: Record<string, Record<string, unknown>>;
       fromNodeId?: string;
       start?: boolean;
     };
@@ -779,6 +780,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     const run = runs.create(doc, {
       name: body.name,
       inputs: body.inputs,
+      paramOverridesByNode: body.paramOverridesByNode,
     });
     activeRuns.set(runCacheKey(doc.id, run.id), run);
     broadcast({
@@ -791,6 +793,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         .runWorkflow(doc, {
           runId: run.id,
           inputs: run.inputs,
+          paramOverridesByNode: run.paramOverridesByNode,
           fromNodeId: body.fromNodeId,
           keepDaemons: true,
         })
@@ -860,7 +863,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       return c.json({ error: `Run not found: ${runId}` }, 404);
     }
     void engine
-      .runNode(doc, nodeId, { runId: run.id, inputs: run.inputs })
+      .runNode(doc, nodeId, {
+        runId: run.id,
+        inputs: run.inputs,
+        paramOverrides: run.paramOverridesByNode?.[nodeId],
+      })
       .catch(() => {});
     return c.json({ ok: true });
   });
@@ -885,6 +892,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       .continueFromNode(doc, nodeId, {
         runId: run.id,
         inputs: run.inputs,
+        paramOverridesByNode: run.paramOverridesByNode,
         keepDaemons: true,
       })
       .catch(() => {});
@@ -939,6 +947,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       .followUpNode(doc, nodeId, input, {
         runId: run.id,
         inputs: run.inputs,
+        paramOverrides: run.paramOverridesByNode?.[nodeId],
+        paramOverridesByNode: run.paramOverridesByNode,
         continueOnSuccess: true,
         keepDaemons: true,
       })

@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { api } from '../api';
 import { formatToolMeta, renderCommandPreview } from '../preview';
 import type { InstalledTool, ToolParamField } from '../types';
+import { extractReferencedInputKeys, suggestInputKey } from '../workflow-inputs';
 import { Dropdown } from './Dropdown';
 import { Icon } from './Icon';
 
@@ -17,7 +18,8 @@ export interface ParamModalProps {
   onSave: (
     params: Record<string, unknown>,
     pauseAfter: boolean,
-    autoRun: boolean
+    autoRun: boolean,
+    newWorkflowInputs?: ToolParamField[]
   ) => Promise<void>;
 }
 
@@ -50,9 +52,15 @@ export const ParamModal: React.FC<ParamModalProps> = ({
   });
 
   const [pauseAfter, setPauseAfter] = useState<boolean>(initialPauseAfter);
+  const [pendingInputs, setPendingInputs] = useState<ToolParamField[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [pickingKey, setPickingKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const allWorkflowInputs = useMemo(
+    () => [...workflowInputs, ...pendingInputs],
+    [workflowInputs, pendingInputs]
+  );
 
   const previewMeta = useMemo(
     () => formatToolMeta(tool.manifest, parentContext),
@@ -65,10 +73,10 @@ export const ParamModal: React.FC<ParamModalProps> = ({
         tool.manifest,
         parentContext,
         values,
-        workflowInputs,
+        allWorkflowInputs,
         inputValues
       ),
-    [tool.manifest, parentContext, values, workflowInputs, inputValues]
+    [tool.manifest, parentContext, values, allWorkflowInputs, inputValues]
   );
 
   const usesInputTemplate = useMemo(
@@ -94,6 +102,26 @@ export const ParamModal: React.FC<ParamModalProps> = ({
     }
     if (current.includes(token)) return;
     setField(fieldKey, `${current}${current.endsWith(' ') ? '' : ' '}${token}`);
+  };
+
+  const promoteFieldToInput = (field: ToolParamField) => {
+    const key = suggestInputKey(
+      field.key,
+      allWorkflowInputs.map((i) => i.key)
+    );
+    const currentText = String(values[field.key] ?? '').trim();
+    const hasLiteralDefault =
+      currentText.length > 0 && !/\{\{\s*inputs\./.test(currentText);
+    const nextInput: ToolParamField = {
+      key,
+      label: field.label || key,
+      type: field.type,
+      required: field.required ?? true,
+      ...(field.placeholder ? { placeholder: field.placeholder } : {}),
+      ...(hasLiteralDefault ? { default: currentText } : {}),
+    };
+    setPendingInputs((prev) => [...prev, nextInput]);
+    setField(field.key, `{{inputs.${key}}}`);
   };
 
   const handlePickDirectory = async (field: ToolParamField) => {
@@ -126,7 +154,21 @@ export const ParamModal: React.FC<ParamModalProps> = ({
     setSubmitting(true);
     setError(null);
     try {
-      await onSave(values, pauseAfter, autoRun);
+      const referencedKeys = new Set<string>();
+      for (const v of Object.values(values)) {
+        if (typeof v === 'string') {
+          for (const k of extractReferencedInputKeys(v)) {
+            referencedKeys.add(k);
+          }
+        }
+      }
+      const createdInputs = pendingInputs.filter((inp) => referencedKeys.has(inp.key));
+      await onSave(
+        values,
+        pauseAfter,
+        autoRun,
+        createdInputs.length > 0 ? createdInputs : undefined
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setSubmitting(false);
@@ -151,12 +193,13 @@ export const ParamModal: React.FC<ParamModalProps> = ({
         <form onSubmit={handleFormSubmit}>
           <div className="form-stack">
             {fields.map((field, idx) => {
-              const canInsertInput =
-                workflowInputs.length > 0 &&
-                (field.type === 'text' ||
-                  field.type === 'textarea' ||
-                  field.type === 'directory' ||
-                  field.type === 'file');
+              const supportsInputTemplate =
+                field.type === 'text' ||
+                field.type === 'textarea' ||
+                field.type === 'directory' ||
+                field.type === 'file';
+              const fieldValStr = String(values[field.key] ?? '');
+              const alreadyUsesInput = /\{\{\s*inputs\./.test(fieldValStr);
 
               return (
                 <div key={field.key} className="field-group">
@@ -164,9 +207,9 @@ export const ParamModal: React.FC<ParamModalProps> = ({
                     <label className="field-label" htmlFor={`field-${field.key}`}>
                       {field.label}
                     </label>
-                    {canInsertInput && (
+                    {supportsInputTemplate && (
                       <div className="input-chip-list">
-                        {workflowInputs.map((inp) => (
+                        {allWorkflowInputs.map((inp) => (
                           <button
                             key={inp.key}
                             type="button"
@@ -177,6 +220,16 @@ export const ParamModal: React.FC<ParamModalProps> = ({
                             {inp.label || inp.key}
                           </button>
                         ))}
+                        {!alreadyUsesInput && (
+                          <button
+                            type="button"
+                            className="input-chip input-chip--accent"
+                            title="设为工作流执行时的入口输入"
+                            onClick={() => promoteFieldToInput(field)}
+                          >
+                            + 设为输入
+                          </button>
+                        )}
                       </div>
                     )}
                   </div>

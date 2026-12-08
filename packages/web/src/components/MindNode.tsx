@@ -10,6 +10,8 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     hasChildren,
     tool,
     runtime,
+    rootParams,
+    isRunMode,
     onOpenMenu,
     onRun,
     onContinue,
@@ -18,8 +20,12 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     onOpenExternal,
     onEditInputs,
     onStartRun,
+    onSelectRoot,
   } = data;
   const isRoot = node.kind === 'root';
+  const visibleRootParams = isRoot && rootParams ? rootParams.slice(0, 5) : [];
+  const hiddenRootParamCount =
+    isRoot && rootParams && rootParams.length > 5 ? rootParams.length - 5 : 0;
   const status = runtime?.status || 'idle';
   const isActive = status === 'running' || status === 'ready';
   const isRunning = status === 'running';
@@ -53,7 +59,7 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     onOpenMenu(node, rect.right + 8, rect.top);
   };
 
-  return (
+  const nodePill = (
     <div
       className={`mind-node ${isRoot ? 'is-root' : ''} ${selected ? 'is-selected' : ''} ${isWaiting ? 'is-waiting' : ''}`}
       data-node-id={node.id}
@@ -187,4 +193,39 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
       <Handle type="source" position={Position.Right} />
     </div>
   );
+
+  if (isRoot && visibleRootParams.length > 0) {
+    return (
+      <div className="mind-node-root-wrap">
+        <div
+          className="root-inputs-anchor"
+          onClick={(e) => {
+            e.stopPropagation();
+            onSelectRoot?.();
+          }}
+        >
+          <div className="root-inputs-list">
+            {visibleRootParams.map((item) => (
+              <div
+                key={item.id}
+                className={`root-input-item ${isRunMode ? 'is-run' : ''}`}
+                title={item.value ? `${item.label}: ${item.value}` : item.label}
+              >
+                {!isRunMode && item.required && <span className="root-input-dot" />}
+                <span className="root-input-label">{item.label}</span>
+                {item.value && <span className="root-input-value">{item.value}</span>}
+              </div>
+            ))}
+            {hiddenRootParamCount > 0 && (
+              <div className="root-input-item root-input-more">+{hiddenRootParamCount}</div>
+            )}
+          </div>
+          <span className="root-inputs-connector" aria-hidden="true" />
+        </div>
+        {nodePill}
+      </div>
+    );
+  }
+
+  return nodePill;
 };

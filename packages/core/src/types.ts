@@ -144,6 +144,7 @@ export interface WorkflowRun {
   name: string;
   status: RunStatus;
   inputs: Record<string, unknown>;
+  paramOverridesByNode?: Record<string, Record<string, unknown>>;
   createdAt: string;
   updatedAt: string;
   startedAt: string;
@@ -157,6 +158,7 @@ export interface WorkflowRunSummary {
   name: string;
   status: RunStatus;
   inputs: Record<string, unknown>;
+  paramOverridesByNode?: Record<string, Record<string, unknown>>;
   createdAt: string;
   updatedAt: string;
   startedAt: string;

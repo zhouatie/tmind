@@ -1,0 +1,314 @@
+import React, { useState } from 'react';
+import type {
+  ToolManifest,
+  ToolParamField,
+  WorkflowDocument,
+  WorkflowNode,
+  WorkflowRun,
+} from '../types';
+import {
+  formatParamValue,
+  type MissingNodeParamItem,
+  type WorkflowRequiredInputs,
+} from '../workflow-inputs';
+import { Icon } from './Icon';
+
+export interface WorkflowInputsDrawerProps {
+  workflow: WorkflowDocument;
+  toolsById: Map<string, ToolManifest>;
+  requiredInputs: WorkflowRequiredInputs;
+  activeRun: WorkflowRun | null;
+  runActionLabel: string;
+  onEditInputs: () => void;
+  onStartRun: () => void;
+  onEditNode: (node: WorkflowNode) => void;
+  onPromoteMissingParam: (item: MissingNodeParamItem) => Promise<void>;
+  onDeclareInferredInput: (field: ToolParamField) => Promise<void>;
+  onClose: () => void;
+}
+
+export const WorkflowInputsDrawer: React.FC<WorkflowInputsDrawerProps> = ({
+  workflow,
+  toolsById,
+  requiredInputs,
+  activeRun,
+  runActionLabel,
+  onEditInputs,
+  onStartRun,
+  onEditNode,
+  onPromoteMissingParam,
+  onDeclareInferredInput,
+  onClose,
+}) => {
+  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  const nodeById = new Map(workflow.nodes.map((n) => [n.id, n]));
+
+  const handlePromote = async (item: MissingNodeParamItem) => {
+    const id = `${item.nodeId}:${item.field.key}`;
+    setBusyKey(id);
+    setError(null);
+    try {
+      await onPromoteMissingParam(item);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  const handleDeclare = async (field: ToolParamField) => {
+    const id = `declare:${field.key}`;
+    setBusyKey(id);
+    setError(null);
+    try {
+      await onDeclareInferredInput(field);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyKey(null);
+    }
+  };
+
+  // Build run-mode entries when viewing an execution round
+  const runEntries: Array<{
+    id: string;
+    label: string;
+    meta?: string;
+    value: string;
+  }> = [];
+
+  if (activeRun) {
+    const seenKeys = new Set<string>();
+    const fieldByKey = new Map(
+      requiredInputs.inputs.map((item) => [item.field.key, item.field])
+    );
+
+    for (const item of requiredInputs.inputs) {
+      const key = item.field.key;
+      seenKeys.add(key);
+      const val = activeRun.inputs?.[key];
+      if (val === undefined || val === null) continue;
+      if (typeof val === 'boolean' && !val && item.field.default === undefined) continue;
+      const formatted = formatParamValue(val, item.field);
+      if (!formatted) continue;
+      runEntries.push({
+        id: `in:${key}`,
+        label: item.field.label || key,
+        value: formatted,
+      });
+    }
+
+    for (const [key, val] of Object.entries(activeRun.inputs || {})) {
+      if (seenKeys.has(key)) continue;
+      const formatted = formatParamValue(val, fieldByKey.get(key));
+      if (!formatted) continue;
+      runEntries.push({
+        id: `extra:${key}`,
+        label: key,
+        value: formatted,
+      });
+    }
+
+    if (activeRun.paramOverridesByNode) {
+      for (const [nodeId, overrides] of Object.entries(activeRun.paramOverridesByNode)) {
+        const node = nodeById.get(nodeId);
+        const manifest = node?.toolId ? toolsById.get(node.toolId) : undefined;
+        const paramByKey = new Map((manifest?.params || []).map((f) => [f.key, f]));
+        for (const [paramKey, val] of Object.entries(overrides || {})) {
+          const field = paramByKey.get(paramKey);
+          const formatted = formatParamValue(val, field);
+          if (!formatted) continue;
+          runEntries.push({
+            id: `ov:${nodeId}:${paramKey}`,
+            label: field?.label || paramKey,
+            meta: node?.title || manifest?.name,
+            value: formatted,
+          });
+        }
+      }
+    }
+  }
+
+  return (
+    <aside className="output-drawer">
+      <div className="drawer-header">
+        <h2 className="drawer-title">{activeRun ? activeRun.name : workflow.name}</h2>
+        <div className="drawer-actions">
+          <button
+            type="button"
+            className="node-action-btn"
+            title="配置输入"
+            onClick={onEditInputs}
+          >
+            <Icon name="settings" />
+          </button>
+          <button
+            type="button"
+            className="node-action-btn accent"
+            title={runActionLabel}
+            onClick={onStartRun}
+          >
+            <Icon name="play" color="#0071E3" />
+          </button>
+          <button type="button" className="node-action-btn" title="关闭" onClick={onClose}>
+            <Icon name="close" />
+          </button>
+        </div>
+      </div>
+
+      <div className="drawer-body">
+        {activeRun ? (
+          runEntries.length > 0 ? (
+            <div className="root-drawer-list">
+              {runEntries.map((entry) => (
+                <div key={entry.id} className="root-drawer-item">
+                  <div className="root-drawer-item-head">
+                    <span className="root-drawer-label">{entry.label}</span>
+                    {entry.meta && <span className="root-drawer-meta">{entry.meta}</span>}
+                  </div>
+                  <div className="root-drawer-value">{entry.value}</div>
+                </div>
+              ))}
+            </div>
+          ) : (
+            <div className="drawer-empty">无输入参数</div>
+          )
+        ) : requiredInputs.totalCount > 0 ? (
+          <div className="root-drawer-list">
+            {requiredInputs.inputs.map((item) => {
+              const hasDefault =
+                item.field.default !== undefined &&
+                item.field.type !== 'boolean' &&
+                String(item.field.default).trim().length > 0;
+              const isRequiredEmpty = Boolean(item.field.required) && !hasDefault;
+              const defaultText = hasDefault
+                ? formatParamValue(item.field.default, item.field)
+                : item.field.type === 'boolean' && item.field.default === true
+                  ? '开启'
+                  : undefined;
+
+              return (
+                <div
+                  key={`input:${item.field.key}`}
+                  className="root-drawer-item root-drawer-item--interactive"
+                  onClick={() => {
+                    if (item.source === 'declared') {
+                      onEditInputs();
+                    }
+                  }}
+                >
+                  <div className="root-drawer-item-head">
+                    <span className="root-drawer-name">
+                      {isRequiredEmpty && <span className="root-input-dot" />}
+                      <span>{item.field.label || item.field.key}</span>
+                    </span>
+                    <div className="root-drawer-item-actions">
+                      {item.source === 'inferred' ? (
+                        <button
+                          type="button"
+                          className="input-chip"
+                          disabled={busyKey === `declare:${item.field.key}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleDeclare(item.field);
+                          }}
+                        >
+                          加入入口
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="node-action-btn"
+                          title="编辑输入"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onEditInputs();
+                          }}
+                        >
+                          <Icon name="edit" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="root-drawer-sub">
+                    <span className="input-mono">{item.field.key}</span>
+                    {defaultText && <span>{defaultText}</span>}
+                  </div>
+                </div>
+              );
+            })}
+
+            {requiredInputs.missingNodeParams.map((item) => {
+              const rowKey = `${item.nodeId}:${item.field.key}`;
+              const targetNode = nodeById.get(item.nodeId);
+              return (
+                <div
+                  key={`missing:${rowKey}`}
+                  className="root-drawer-item root-drawer-item--interactive"
+                  onClick={() => {
+                    if (targetNode) onEditNode(targetNode);
+                  }}
+                >
+                  <div className="root-drawer-item-head">
+                    <span className="root-drawer-name">
+                      <span className="root-input-dot" />
+                      <span>{item.field.label || item.field.key}</span>
+                    </span>
+                    <div className="root-drawer-item-actions">
+                      <button
+                        type="button"
+                        className="input-chip"
+                        disabled={busyKey === rowKey}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handlePromote(item);
+                        }}
+                      >
+                        设为入口
+                      </button>
+                      {targetNode && (
+                        <button
+                          type="button"
+                          className="node-action-btn"
+                          title="编辑节点"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onEditNode(targetNode);
+                          }}
+                        >
+                          <Icon name="edit" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  <div className="root-drawer-sub">
+                    <span>{item.nodeTitle}</span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : (
+          <div className="drawer-empty">无待输入参数</div>
+        )}
+
+        {error && <div className="error-text">{error}</div>}
+      </div>
+
+      <div className="drawer-continue-bar">
+        {!activeRun && (
+          <button type="button" className="icon-btn" onClick={onEditInputs}>
+            <Icon name="settings" />
+            <span>配置输入</span>
+          </button>
+        )}
+        <button type="button" className="primary-btn" onClick={onStartRun}>
+          <Icon name="play" color="#FFFFFF" />
+          <span>{runActionLabel}</span>
+        </button>
+      </div>
+    </aside>
+  );
+};

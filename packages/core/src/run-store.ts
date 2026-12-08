@@ -72,7 +72,8 @@ export function deriveRunName(
   doc: WorkflowDocument,
   inputs: Record<string, unknown>,
   existingCount: number,
-  explicitName?: string
+  explicitName?: string,
+  paramOverridesByNode?: Record<string, Record<string, unknown>>
 ): string {
   if (explicitName?.trim()) {
     return explicitName.trim();
@@ -93,6 +94,19 @@ export function deriveRunName(
     }
   }
 
+  if (paramOverridesByNode) {
+    for (const node of doc.nodes) {
+      const overrides = paramOverridesByNode[node.id];
+      if (!overrides) continue;
+      for (const val of Object.values(overrides)) {
+        if (typeof val === 'string' && val.trim()) {
+          const cleaned = val.trim().replace(/\s+/g, ' ');
+          return cleaned.length > 36 ? `${cleaned.slice(0, 36)}…` : cleaned;
+        }
+      }
+    }
+  }
+
   return `#${existingCount + 1}`;
 }
 
@@ -103,6 +117,9 @@ export function toRunSummary(run: WorkflowRun): WorkflowRunSummary {
     name: run.name,
     status: run.status,
     inputs: run.inputs,
+    ...(run.paramOverridesByNode && Object.keys(run.paramOverridesByNode).length > 0
+      ? { paramOverridesByNode: run.paramOverridesByNode }
+      : {}),
     createdAt: run.createdAt,
     updatedAt: run.updatedAt,
     startedAt: run.startedAt,
@@ -221,18 +238,40 @@ export class RunStore {
 
   create(
     doc: WorkflowDocument,
-    options: { name?: string; inputs?: Record<string, unknown> } = {}
+    options: {
+      name?: string;
+      inputs?: Record<string, unknown>;
+      paramOverridesByNode?: Record<string, Record<string, unknown>>;
+    } = {}
   ): WorkflowRun {
     const now = new Date().toISOString();
     const resolvedInputs = resolveWorkflowInputs(doc, options.inputs);
+    const cleanedOverrides: Record<string, Record<string, unknown>> = {};
+    if (options.paramOverridesByNode && typeof options.paramOverridesByNode === 'object') {
+      for (const [nodeId, params] of Object.entries(options.paramOverridesByNode)) {
+        if (!params || typeof params !== 'object' || Array.isArray(params)) continue;
+        const nextParams: Record<string, unknown> = {};
+        for (const [k, v] of Object.entries(params)) {
+          if (v !== undefined) {
+            nextParams[k] = v;
+          }
+        }
+        if (Object.keys(nextParams).length > 0) {
+          cleanedOverrides[nodeId] = nextParams;
+        }
+      }
+    }
     const existing = this.list(doc.id);
     const run: WorkflowRun = {
       version: 1,
       id: createId('run'),
       workflowId: doc.id,
-      name: deriveRunName(doc, resolvedInputs, existing.length, options.name),
+      name: deriveRunName(doc, resolvedInputs, existing.length, options.name, cleanedOverrides),
       status: 'running',
       inputs: resolvedInputs,
+      ...(Object.keys(cleanedOverrides).length > 0
+        ? { paramOverridesByNode: cleanedOverrides }
+        : {}),
       createdAt: now,
       updatedAt: now,
       startedAt: now,

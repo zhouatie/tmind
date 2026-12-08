@@ -147,7 +147,12 @@ program
       const nodeTitleById = new Map(doc.nodes.map((n) => [n.id, n.title]));
 
       const inputs = parseInputArgs(opts.input);
-      const run = runStore.create(doc, { name: opts.name, inputs });
+      const overrides = parseSetOverrides(opts.set);
+      const run = runStore.create(doc, {
+        name: opts.name,
+        inputs,
+        paramOverridesByNode: overrides,
+      });
 
       let cleaningUp = false;
       const cleanup = async () => {
@@ -197,7 +202,6 @@ program
         }
       });
 
-      const overrides = parseSetOverrides(opts.set);
       const result = await engine.runWorkflow(doc, {
         runId: run.id,
         inputs: run.inputs,

@@ -1,6 +1,7 @@
 import { hierarchy, tree } from 'd3-hierarchy';
 import type { Edge, Node } from '@xyflow/react';
 import type { InstalledTool, NodeRuntimeState, WorkflowDocument, WorkflowNode } from './types';
+import type { RootDisplayParamItem } from './workflow-inputs';
 
 export interface MindNodeData extends Record<string, unknown> {
   node: WorkflowNode;
@@ -8,6 +9,8 @@ export interface MindNodeData extends Record<string, unknown> {
   hasChildren: boolean;
   tool?: InstalledTool['manifest'];
   runtime?: NodeRuntimeState;
+  rootParams?: RootDisplayParamItem[];
+  isRunMode?: boolean;
   onOpenMenu: (node: WorkflowNode, x: number, y: number) => void;
   onRun: (nodeId: string) => void;
   onContinue: (nodeId: string) => void;
@@ -16,6 +19,7 @@ export interface MindNodeData extends Record<string, unknown> {
   onOpenExternal: (url: string) => void;
   onEditInputs: () => void;
   onStartRun: () => void;
+  onSelectRoot?: () => void;
 }
 
 interface TreeItem {
@@ -28,24 +32,62 @@ const MIN_NODE_WIDTH = 128;
 
 let measureCtx: CanvasRenderingContext2D | null | undefined;
 
-function measureTitleWidth(title: string, isRoot: boolean): number {
+function measureTextWidth(text: string, font: string, cjkPx: number, latinPx: number): number {
   if (typeof document !== 'undefined') {
     if (measureCtx === undefined) {
       const canvas = document.createElement('canvas');
       measureCtx = canvas.getContext('2d');
     }
     if (measureCtx) {
-      measureCtx.font = isRoot
-        ? "600 15px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif"
-        : "500 14px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif";
-      return Math.ceil(measureCtx.measureText(title).width);
+      measureCtx.font = font;
+      return Math.ceil(measureCtx.measureText(text).width);
     }
   }
   let width = 0;
-  for (const ch of title) {
-    width += /[\u2E80-\u9FFF\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFFEF]/.test(ch) ? 15 : 8.5;
+  for (const ch of text) {
+    width += /[\u2E80-\u9FFF\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFFEF]/.test(ch) ? cjkPx : latinPx;
   }
   return Math.ceil(width);
+}
+
+function measureTitleWidth(title: string, isRoot: boolean): number {
+  const font = isRoot
+    ? "600 15px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif"
+    : "500 14px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif";
+  return measureTextWidth(title, font, 15, 8.5);
+}
+
+const ROOT_INPUT_MAX_WIDTH = 220;
+const ROOT_INPUT_CONNECTOR_WIDTH = 16;
+
+function estimateRootInputsWidth(
+  rootParams?: RootDisplayParamItem[],
+  isRunMode = false
+): number {
+  if (!rootParams || rootParams.length === 0) return 0;
+  const visible = rootParams.slice(0, 5);
+  let maxPillWidth = 0;
+  for (const item of visible) {
+    const labelFont = isRunMode
+      ? "400 12px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif"
+      : "500 13px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif";
+    const valueFont = isRunMode
+      ? "500 13px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif"
+      : "400 12px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif";
+    let w = 24; // horizontal padding (12 + 12)
+    if (!isRunMode && item.required) {
+      w += 6 + 8; // dot + gap
+    }
+    w += measureTextWidth(item.label, labelFont, 13, 7.5);
+    if (item.value) {
+      w += 8 + measureTextWidth(item.value, valueFont, 13, 7.5);
+    }
+    maxPillWidth = Math.max(maxPillWidth, Math.min(ROOT_INPUT_MAX_WIDTH, w));
+  }
+  if (rootParams.length > 5) {
+    maxPillWidth = Math.max(maxPillWidth, 44);
+  }
+  return maxPillWidth + ROOT_INPUT_CONNECTOR_WIDTH;
 }
 
 function estimateNodeWidth(node: WorkflowNode, displayTitle: string): number {
@@ -69,7 +111,12 @@ export function buildMindmapGraph(
     onOpenExternal: (url: string) => void;
     onEditInputs: () => void;
     onStartRun: () => void;
-  }
+    onSelectRoot?: () => void;
+  },
+  options: {
+    rootParams?: RootDisplayParamItem[];
+    isRunMode?: boolean;
+  } = {}
 ): { nodes: Node<MindNodeData>[]; edges: Edge[] } {
   const byParent = new Map<string | null, WorkflowNode[]>();
   for (const n of doc.nodes) {
@@ -102,31 +149,46 @@ export function buildMindmapGraph(
 
   const laidOut = layout(rootHierarchy);
 
+  const rootInputsWidth = estimateRootInputsWidth(options.rootParams, options.isRunMode);
   const nodeX = new Map<string, number>();
   laidOut.eachBefore((hNode) => {
     const wfNode = hNode.data.node;
     if (!hNode.parent) {
-      nodeX.set(wfNode.id, 0);
+      nodeX.set(wfNode.id, -Math.ceil(rootInputsWidth / 4) * 4);
       return;
     }
     const parentNode = hNode.parent.data.node;
     const parentX = nodeX.get(parentNode.id) ?? 0;
-    const rawX = parentX + estimateNodeWidth(parentNode, getDisplayTitle(parentNode)) + HORIZONTAL_GAP;
+    const parentWidth =
+      estimateNodeWidth(parentNode, getDisplayTitle(parentNode)) +
+      (parentNode.kind === 'root' ? Math.ceil(rootInputsWidth / 4) * 4 : 0);
+    const rawX = parentX + parentWidth + HORIZONTAL_GAP;
     nodeX.set(wfNode.id, Math.ceil(rawX / 4) * 4);
   });
 
   const flowNodes: Node<MindNodeData>[] = [];
   const flowEdges: Edge[] = [];
 
+  const visibleRootParamCount =
+    options.rootParams && options.rootParams.length > 0
+      ? Math.min(options.rootParams.length, 5) + (options.rootParams.length > 5 ? 1 : 0)
+      : 0;
+  const rootListHeight =
+    visibleRootParamCount > 0
+      ? visibleRootParamCount * 28 + Math.max(0, visibleRootParamCount - 1) * 4
+      : 0;
+  const rootYOffset = rootListHeight > 42 ? -Math.round((rootListHeight - 42) / 2) : 0;
+
   for (const hNode of laidOut.descendants()) {
     const wfNode = hNode.data.node;
     const hasChildren = (byParent.get(wfNode.id)?.length || 0) > 0;
+    const baseY = Math.round(hNode.x / 4) * 4;
     flowNodes.push({
       id: wfNode.id,
       type: 'mindNode',
       position: {
         x: nodeX.get(wfNode.id) ?? 0,
-        y: Math.round(hNode.x / 4) * 4,
+        y: wfNode.kind === 'root' ? baseY + rootYOffset : baseY,
       },
       data: {
         node: wfNode,
@@ -134,6 +196,12 @@ export function buildMindmapGraph(
         hasChildren,
         tool: wfNode.toolId ? toolsById.get(wfNode.toolId) : undefined,
         runtime: states[wfNode.id],
+        ...(wfNode.kind === 'root'
+          ? {
+              rootParams: options.rootParams,
+              isRunMode: options.isRunMode,
+            }
+          : {}),
         ...callbacks,
       },
     });

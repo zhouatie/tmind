@@ -30,12 +30,19 @@ import { MindNode } from './components/MindNode';
 import { ContextMenu } from './components/ContextMenu';
 import { ParamModal } from './components/ParamModal';
 import { OutputDrawer } from './components/OutputDrawer';
+import { WorkflowInputsDrawer } from './components/WorkflowInputsDrawer';
 import { ToolsModal } from './components/ToolsModal';
 import { SaveModal } from './components/SaveModal';
 import { WorkflowInputsModal } from './components/WorkflowInputsModal';
 import { StartRunModal } from './components/StartRunModal';
 import { Dropdown, type DropdownOption } from './components/Dropdown';
 import { Icon } from './components/Icon';
+import {
+  analyzeWorkflowRequiredInputs,
+  buildRootDisplayParams,
+  suggestInputKey,
+  type MissingNodeParamItem,
+} from './workflow-inputs';
 
 const nodeTypes = {
   mindNode: MindNode,
@@ -353,12 +360,19 @@ const WorkspaceCanvas: React.FC = () => {
   }, []);
 
   const handleCreateAndStartRun = useCallback(
-    async (payload: { name?: string; inputs?: Record<string, unknown> } = {}) => {
+    async (
+      payload: {
+        name?: string;
+        inputs?: Record<string, unknown>;
+        paramOverridesByNode?: Record<string, Record<string, unknown>>;
+      } = {}
+    ) => {
       const wfId = activeWorkflowIdRef.current;
       if (!wfId) return;
       const res = await api.createRun(wfId, {
         name: payload.name,
         inputs: payload.inputs,
+        paramOverridesByNode: payload.paramOverridesByNode,
         start: true,
       });
       setRuns((prev) => {
@@ -370,6 +384,9 @@ const WorkspaceCanvas: React.FC = () => {
             name: res.run.name,
             status: res.run.status,
             inputs: res.run.inputs,
+            ...(res.run.paramOverridesByNode
+              ? { paramOverridesByNode: res.run.paramOverridesByNode }
+              : {}),
             createdAt: res.run.createdAt,
             updatedAt: res.run.updatedAt,
             startedAt: res.run.startedAt,
@@ -385,14 +402,30 @@ const WorkspaceCanvas: React.FC = () => {
     []
   );
 
+  const requiredInputs = useMemo(
+    () => analyzeWorkflowRequiredInputs(activeWorkflow, toolsById, states),
+    [activeWorkflow, toolsById, states]
+  );
+
+  const rootDisplayParams = useMemo(
+    () =>
+      buildRootDisplayParams(
+        activeWorkflow,
+        toolsById,
+        requiredInputs,
+        activeRunId ? activeRun : null
+      ),
+    [activeWorkflow, toolsById, requiredInputs, activeRunId, activeRun]
+  );
+
   const handleTriggerNewRun = useCallback(() => {
     if (!activeWorkflow) return;
-    if ((activeWorkflow.inputs?.length || 0) > 0) {
+    if (requiredInputs.totalCount > 0) {
       setShowStartRunModal(true);
       return;
     }
     void handleCreateAndStartRun();
-  }, [activeWorkflow, handleCreateAndStartRun]);
+  }, [activeWorkflow, requiredInputs.totalCount, handleCreateAndStartRun]);
 
   const handleRunNode = useCallback(async (nodeId: string) => {
     const wfId = activeWorkflowIdRef.current;
@@ -485,6 +518,52 @@ const WorkspaceCanvas: React.FC = () => {
     );
   }, []);
 
+  const appendWorkflowInputs = useCallback(
+    async (additions: ToolParamField[]) => {
+      if (!activeWorkflow || additions.length === 0) return;
+      const existing = activeWorkflow.inputs || [];
+      const existingKeys = new Set(existing.map((f) => f.key));
+      const toAdd = additions.filter((f) => f.key && !existingKeys.has(f.key));
+      if (toAdd.length === 0) return;
+      await handleSaveWorkflowInputs([...existing, ...toAdd]);
+    },
+    [activeWorkflow, handleSaveWorkflowInputs]
+  );
+
+  const handleDeclareInferredInput = useCallback(
+    async (field: ToolParamField) => {
+      await appendWorkflowInputs([field]);
+    },
+    [appendWorkflowInputs]
+  );
+
+  const handlePromoteMissingParam = useCallback(
+    async (item: MissingNodeParamItem) => {
+      if (!activeWorkflow) return;
+      const existingInputs = activeWorkflow.inputs || [];
+      const key = suggestInputKey(
+        item.field.key,
+        existingInputs.map((f) => f.key)
+      );
+      const nextField: ToolParamField = {
+        key,
+        label: item.field.label || key,
+        type: item.field.type,
+        required: true,
+        ...(item.field.placeholder ? { placeholder: item.field.placeholder } : {}),
+        ...(item.field.options ? { options: item.field.options } : {}),
+        ...(item.field.default !== undefined ? { default: item.field.default } : {}),
+      };
+      await handleSaveWorkflowInputs([...existingInputs, nextField]);
+      const nodeRes = await api.updateNode(activeWorkflow.id, item.nodeId, {
+        params: { [item.field.key]: `{{inputs.${key}}}` },
+        autoRun: false,
+      });
+      setActiveWorkflow(nodeRes.workflow);
+    },
+    [activeWorkflow, handleSaveWorkflowInputs]
+  );
+
   const handleSwitchRunView = useCallback(
     async (value: string) => {
       const wfId = activeWorkflowIdRef.current;
@@ -516,24 +595,41 @@ const WorkspaceCanvas: React.FC = () => {
     }
   }, []);
 
+  const handleSelectRoot = useCallback(() => {
+    setContextMenu(null);
+    setSelectedNodeId('root');
+  }, []);
+
   const graph = useMemo(() => {
     if (!activeWorkflow) return { nodes: [], edges: [] };
     void fontsReady;
-    return buildMindmapGraph(activeWorkflow, toolsById, states, {
-      onOpenMenu: handleOpenMenu,
-      onRun: (id) => void handleRunNode(id),
-      onContinue: (id) => void handleContinueNode(id),
-      onStop: (id) => void handleStopNode(id),
-      onDelete: (id) => void handleDeleteNode(id),
-      onOpenExternal: handleOpenExternal,
-      onEditInputs: () => setShowInputsModal(true),
-      onStartRun: handleTriggerNewRun,
-    });
+    return buildMindmapGraph(
+      activeWorkflow,
+      toolsById,
+      states,
+      {
+        onOpenMenu: handleOpenMenu,
+        onRun: (id) => void handleRunNode(id),
+        onContinue: (id) => void handleContinueNode(id),
+        onStop: (id) => void handleStopNode(id),
+        onDelete: (id) => void handleDeleteNode(id),
+        onOpenExternal: handleOpenExternal,
+        onEditInputs: () => setShowInputsModal(true),
+        onStartRun: handleTriggerNewRun,
+        onSelectRoot: handleSelectRoot,
+      },
+      {
+        rootParams: rootDisplayParams,
+        isRunMode: Boolean(activeRunId),
+      }
+    );
   }, [
     activeWorkflow,
     toolsById,
     states,
     fontsReady,
+    rootDisplayParams,
+    activeRunId,
     handleOpenMenu,
     handleRunNode,
     handleContinueNode,
@@ -541,6 +637,7 @@ const WorkspaceCanvas: React.FC = () => {
     handleDeleteNode,
     handleOpenExternal,
     handleTriggerNewRun,
+    handleSelectRoot,
   ]);
 
   const handleNodesChange: OnNodesChange = useCallback((changes) => {
@@ -640,9 +737,13 @@ const WorkspaceCanvas: React.FC = () => {
   const handleSaveNewNode = async (
     params: Record<string, unknown>,
     pauseAfter: boolean,
-    autoRun: boolean
+    autoRun: boolean,
+    newWorkflowInputs?: ToolParamField[]
   ) => {
     if (!pendingTool || !activeWorkflow) return;
+    if (newWorkflowInputs?.length) {
+      await appendWorkflowInputs(newWorkflowInputs);
+    }
     const inRunMode = Boolean(activeRunId);
     const res = await api.createNode(activeWorkflow.id, {
       parentId: pendingTool.parentNode.id,
@@ -662,9 +763,13 @@ const WorkspaceCanvas: React.FC = () => {
   const handleSaveEditNode = async (
     params: Record<string, unknown>,
     pauseAfter: boolean,
-    autoRun: boolean
+    autoRun: boolean,
+    newWorkflowInputs?: ToolParamField[]
   ) => {
     if (!editingNode || !activeWorkflow) return;
+    if (newWorkflowInputs?.length) {
+      await appendWorkflowInputs(newWorkflowInputs);
+    }
     const inRunMode = Boolean(activeRunId);
     const res = await api.updateNode(activeWorkflow.id, editingNode.node.id, {
       params,
@@ -932,8 +1037,7 @@ const WorkspaceCanvas: React.FC = () => {
         e.stopPropagation();
 
         setSelectedNodeId(nextId);
-        const nextWfNode = activeWorkflow.nodes.find((n) => n.id === nextId);
-        ensureNodeVisible(nextId, nextWfNode?.kind === 'tool');
+        ensureNodeVisible(nextId, true);
         const flowNodeEl = document.querySelector<HTMLElement>(
           `.react-flow__node[data-id="${CSS.escape(nextId)}"]`
         );
@@ -1114,7 +1218,7 @@ const WorkspaceCanvas: React.FC = () => {
 
   const hasWaiting = waitingNodeIds.length > 0;
   const runActionLabel =
-    runs.length > 0 || (activeWorkflow?.inputs?.length || 0) > 0 ? '新一轮' : '执行';
+    runs.length > 0 || requiredInputs.totalCount > 0 ? '新一轮' : '执行';
 
   return (
     <div className="app-shell">
@@ -1183,6 +1287,9 @@ const WorkspaceCanvas: React.FC = () => {
             >
               <Icon name="settings" />
               <span>输入</span>
+              {requiredInputs.totalCount > 0 && (
+                <span className="topbar-count">{requiredInputs.totalCount}</span>
+              )}
             </button>
           )}
 
@@ -1320,6 +1427,22 @@ const WorkspaceCanvas: React.FC = () => {
         />
       )}
 
+      {selectedNode && selectedNode.kind === 'root' && activeWorkflow && (
+        <WorkflowInputsDrawer
+          workflow={activeWorkflow}
+          toolsById={toolsById}
+          requiredInputs={requiredInputs}
+          activeRun={activeRunId ? activeRun : null}
+          runActionLabel={runActionLabel}
+          onEditInputs={() => setShowInputsModal(true)}
+          onStartRun={handleTriggerNewRun}
+          onEditNode={handleStartEditNode}
+          onPromoteMissingParam={handlePromoteMissingParam}
+          onDeclareInferredInput={handleDeclareInferredInput}
+          onClose={() => setSelectedNodeId(null)}
+        />
+      )}
+
       {selectedNode && selectedNode.kind === 'tool' && (
         <OutputDrawer
           node={selectedNode}
@@ -1350,7 +1473,8 @@ const WorkspaceCanvas: React.FC = () => {
       {showStartRunModal && activeWorkflow && (
         <StartRunModal
           workflowName={activeWorkflow.name}
-          inputs={activeWorkflow.inputs || []}
+          inputs={requiredInputs.inputs.map((i) => i.field)}
+          missingNodeParams={requiredInputs.missingNodeParams}
           nextRunIndex={runs.length + 1}
           onCancel={() => setShowStartRunModal(false)}
           onOpenInputsConfig={() => setShowInputsModal(true)}

@@ -308,3 +308,87 @@ test('awaitInputExitCodes pauses run and followUpNode auto-continues downstream 
     assert.equal(finalStates.n_post.output.trim(), 'post:T-42');
   });
 });
+
+test('paramOverridesByNode persists on run and applies across pause and continue', async () => {
+  await withTempHome(async (tmpDir) => {
+    const registry = new ToolRegistry(tmpDir);
+    registry.installManifest({
+      id: 'step-first',
+      name: 'First',
+      category: 'Test',
+      mode: 'oneshot',
+      params: [{ key: 'target', label: '目标', type: 'text', required: true }],
+      command: 'printf "first:%s" {{shell:params.target}}',
+    });
+    registry.installManifest({
+      id: 'step-second',
+      name: 'Second',
+      category: 'Test',
+      mode: 'oneshot',
+      params: [{ key: 'prompt', label: '指令', type: 'text', required: true }],
+      command: 'printf "second:%s" {{shell:params.prompt}}',
+    });
+
+    const wfStore = new WorkflowStore();
+    const runStore = new RunStore();
+    const engine = new ExecutionEngine(registry);
+
+    const doc = createEmptyWorkflow('Template Missing Params');
+    doc.nodes.push(
+      {
+        id: 'n_1',
+        parentId: 'root',
+        kind: 'tool',
+        toolId: 'step-first',
+        title: 'First',
+        params: {},
+        pauseAfter: true,
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: 'n_2',
+        parentId: 'n_1',
+        kind: 'tool',
+        toolId: 'step-second',
+        title: 'Second',
+        params: {},
+        createdAt: new Date().toISOString(),
+      }
+    );
+    wfStore.save(doc);
+
+    const run = runStore.create(doc, {
+      paramOverridesByNode: {
+        n_1: { target: 'OMMUSIC-777' },
+        n_2: { prompt: 'implement login' },
+      },
+    });
+    assert.equal(run.name, 'OMMUSIC-777');
+    assert.deepEqual(run.paramOverridesByNode, {
+      n_1: { target: 'OMMUSIC-777' },
+      n_2: { prompt: 'implement login' },
+    });
+
+    const reloaded = runStore.load(doc.id, run.id);
+    assert.deepEqual(reloaded?.paramOverridesByNode, run.paramOverridesByNode);
+
+    const paused = await engine.runWorkflow(doc, {
+      runId: run.id,
+      inputs: run.inputs,
+      paramOverridesByNode: run.paramOverridesByNode,
+      keepDaemons: true,
+    });
+    assert.equal(paused.status, 'waiting');
+    assert.equal(paused.states.n_1.output.trim(), 'first:OMMUSIC-777');
+    assert.equal(paused.states.n_2, undefined);
+
+    const continued = await engine.continueFromNode(doc, 'n_1', {
+      runId: run.id,
+      inputs: run.inputs,
+      paramOverridesByNode: run.paramOverridesByNode,
+      keepDaemons: true,
+    });
+    assert.equal(continued.status, 'success');
+    assert.equal(continued.states.n_2.output.trim(), 'second:implement login');
+  });
+});

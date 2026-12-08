@@ -192,6 +192,7 @@ export const api = {
     payload: {
       name?: string;
       inputs?: Record<string, unknown>;
+      paramOverridesByNode?: Record<string, Record<string, unknown>>;
       fromNodeId?: string;
       start?: boolean;
     } = {}

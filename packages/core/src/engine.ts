@@ -34,6 +34,8 @@ export interface RunNodeOptions {
 export interface FollowUpNodeOptions {
   runId?: string;
   inputs?: Record<string, unknown>;
+  paramOverrides?: Record<string, unknown>;
+  paramOverridesByNode?: Record<string, Record<string, unknown>>;
   continueOnSuccess?: boolean;
   keepDaemons?: boolean;
 }
@@ -49,6 +51,7 @@ export interface RunWorkflowOptions {
 export interface ContinueNodeOptions {
   runId?: string;
   inputs?: Record<string, unknown>;
+  paramOverridesByNode?: Record<string, Record<string, unknown>>;
   keepDaemons?: boolean;
 }
 
@@ -524,8 +527,12 @@ export class ExecutionEngine extends EventEmitter {
       title: node.title,
     };
 
+    const rawMergedParams: Record<string, unknown> = {
+      ...node.params,
+      ...(options.paramOverrides || options.paramOverridesByNode?.[node.id] || {}),
+    };
     const mergedParams: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(node.params)) {
+    for (const [k, v] of Object.entries(rawMergedParams)) {
       mergedParams[k] =
         typeof v === 'string'
           ? renderTemplate(v, {
@@ -618,6 +625,7 @@ export class ExecutionEngine extends EventEmitter {
           await this.runChildren(doc, node.id, {
             runId,
             inputs: effectiveInputs,
+            paramOverridesByNode: options.paramOverridesByNode,
             keepDaemons: options.keepDaemons ?? true,
           });
         }
@@ -1004,6 +1012,7 @@ export class ExecutionEngine extends EventEmitter {
         runId,
         inputs: effectiveInputs,
         fromNodeId: 'root',
+        paramOverridesByNode: options.paramOverridesByNode,
         keepDaemons: options.keepDaemons ?? true,
       });
     }
@@ -1021,6 +1030,7 @@ export class ExecutionEngine extends EventEmitter {
         runId,
         inputs: effectiveInputs,
         fromNodeId: node.id,
+        paramOverridesByNode: options.paramOverridesByNode,
         keepDaemons: options.keepDaemons ?? true,
       });
     }
@@ -1042,6 +1052,7 @@ export class ExecutionEngine extends EventEmitter {
     const sub = await this.runChildren(doc, node.id, {
       runId,
       inputs: effectiveInputs,
+      paramOverridesByNode: options.paramOverridesByNode,
       keepDaemons: options.keepDaemons ?? true,
     });
 
