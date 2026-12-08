@@ -2,8 +2,11 @@ import type {
   InstalledTool,
   NodeRuntimeState,
   TemplateDocument,
+  ToolParamField,
   WorkflowDocument,
   WorkflowNode,
+  WorkflowRun,
+  WorkflowRunSummary,
 } from './types';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -51,12 +54,13 @@ export const api = {
   getWorkflow(id: string): Promise<{
     workflow: WorkflowDocument;
     states: Record<string, NodeRuntimeState>;
+    runs: WorkflowRunSummary[];
   }> {
     return request(`/api/workflows/${encodeURIComponent(id)}`);
   },
   updateWorkflow(
     id: string,
-    payload: { name?: string; nodes?: WorkflowNode[] }
+    payload: { name?: string; nodes?: WorkflowNode[]; inputs?: ToolParamField[] }
   ): Promise<{ workflow: WorkflowDocument }> {
     return request(`/api/workflows/${encodeURIComponent(id)}`, {
       method: 'PUT',
@@ -107,6 +111,7 @@ export const api = {
       toolId: string;
       title?: string;
       params?: Record<string, unknown>;
+      pauseAfter?: boolean;
       autoRun?: boolean;
     }
   ): Promise<{ workflow: WorkflowDocument; node: WorkflowNode }> {
@@ -118,7 +123,12 @@ export const api = {
   updateNode(
     workflowId: string,
     nodeId: string,
-    payload: { title?: string; params?: Record<string, unknown>; autoRun?: boolean }
+    payload: {
+      title?: string;
+      params?: Record<string, unknown>;
+      pauseAfter?: boolean;
+      autoRun?: boolean;
+    }
   ): Promise<{ workflow: WorkflowDocument }> {
     return request(
       `/api/workflows/${encodeURIComponent(workflowId)}/nodes/${encodeURIComponent(nodeId)}`,
@@ -137,6 +147,12 @@ export const api = {
   runNode(workflowId: string, nodeId: string): Promise<{ ok: boolean }> {
     return request(
       `/api/workflows/${encodeURIComponent(workflowId)}/nodes/${encodeURIComponent(nodeId)}/run`,
+      { method: 'POST' }
+    );
+  },
+  continueNode(workflowId: string, nodeId: string): Promise<{ ok: boolean }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/nodes/${encodeURIComponent(nodeId)}/continue`,
       { method: 'POST' }
     );
   },
@@ -165,6 +181,74 @@ export const api = {
     return request(`/api/workflows/${encodeURIComponent(workflowId)}/stop`, {
       method: 'POST',
     });
+  },
+
+  // Multi-round Runs API
+  listRuns(workflowId: string): Promise<{ runs: WorkflowRunSummary[] }> {
+    return request(`/api/workflows/${encodeURIComponent(workflowId)}/runs`);
+  },
+  createRun(
+    workflowId: string,
+    payload: {
+      name?: string;
+      inputs?: Record<string, unknown>;
+      fromNodeId?: string;
+      start?: boolean;
+    } = {}
+  ): Promise<{ run: WorkflowRun }> {
+    return request(`/api/workflows/${encodeURIComponent(workflowId)}/runs`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  getRun(workflowId: string, runId: string): Promise<{ run: WorkflowRun }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}`
+    );
+  },
+  deleteRun(workflowId: string, runId: string): Promise<{ ok: boolean }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}`,
+      { method: 'DELETE' }
+    );
+  },
+  stopRun(workflowId: string, runId: string): Promise<{ ok: boolean }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/stop`,
+      { method: 'POST' }
+    );
+  },
+  runRunNode(workflowId: string, runId: string, nodeId: string): Promise<{ ok: boolean }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/run`,
+      { method: 'POST' }
+    );
+  },
+  continueRunNode(workflowId: string, runId: string, nodeId: string): Promise<{ ok: boolean }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/continue`,
+      { method: 'POST' }
+    );
+  },
+  stopRunNode(workflowId: string, runId: string, nodeId: string): Promise<{ ok: boolean }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/stop`,
+      { method: 'POST' }
+    );
+  },
+  followUpRunNode(
+    workflowId: string,
+    runId: string,
+    nodeId: string,
+    input: string
+  ): Promise<{ ok: boolean }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/follow-up`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ input }),
+      }
+    );
   },
 
   pickDirectory(initialPath?: string): Promise<{

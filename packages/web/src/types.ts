@@ -37,6 +37,7 @@ export interface ToolManifest {
   mode: 'oneshot' | 'daemon';
   applicableParents?: string[];
   provides?: Record<string, string>;
+  externalUrl?: string;
   titleTemplate?: string;
   params?: ToolParamField[];
   command: string;
@@ -62,6 +63,7 @@ export interface WorkflowNode {
   toolId?: string;
   title: string;
   params: Record<string, unknown>;
+  pauseAfter?: boolean;
   resolvedContext?: Record<string, string>;
   createdAt: string;
 }
@@ -71,6 +73,7 @@ export interface WorkflowDocument {
   id: string;
   name: string;
   updatedAt: string;
+  inputs?: ToolParamField[];
   nodes: WorkflowNode[];
 }
 
@@ -79,6 +82,7 @@ export interface TemplateDocument {
   id: string;
   name: string;
   updatedAt: string;
+  inputs?: ToolParamField[];
   nodes: WorkflowNode[];
 }
 
@@ -91,10 +95,20 @@ export type NodeRunStatus =
   | 'failed'
   | 'stopped';
 
+export type RunStatus =
+  | 'running'
+  | 'waiting'
+  | 'ready'
+  | 'success'
+  | 'failed'
+  | 'stopped';
+
 export interface NodeRuntimeState {
   workflowId: string;
+  runId?: string;
   nodeId: string;
   status: NodeRunStatus;
+  waitingReason?: 'input' | 'pause';
   pid?: number;
   command?: string;
   cwd?: string;
@@ -103,6 +117,35 @@ export interface NodeRuntimeState {
   exitCode?: number | null;
   output: string;
   outputFile?: string;
+  logFile?: string;
+  resolvedTitle?: string;
+  externalUrl?: string;
   resolvedContext?: Record<string, string>;
   error?: string;
+}
+
+export interface WorkflowRun {
+  version: 1;
+  id: string;
+  workflowId: string;
+  name: string;
+  status: RunStatus;
+  inputs: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+  startedAt: string;
+  endedAt?: string;
+  states: Record<string, NodeRuntimeState>;
+}
+
+export interface WorkflowRunSummary {
+  id: string;
+  workflowId: string;
+  name: string;
+  status: RunStatus;
+  inputs: Record<string, unknown>;
+  createdAt: string;
+  updatedAt: string;
+  startedAt: string;
+  endedAt?: string;
 }

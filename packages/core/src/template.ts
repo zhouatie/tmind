@@ -8,6 +8,7 @@ export interface TemplateOutputScope {
 
 export interface TemplateScope {
   params: Record<string, unknown>;
+  inputs?: Record<string, unknown>;
   context: Record<string, string>;
   parent: {
     output: string;
@@ -76,7 +77,11 @@ export function hasOutputPlaceholder(template: string): boolean {
 }
 
 export function hasDynamicTemplatePlaceholder(template: string): boolean {
-  return /\{\{(?:[^}]*[\s:|])?(?:output|context)\./.test(template);
+  return /\{\{(?:[^}]*[\s:|])?(?:output|context|inputs)\./.test(template);
+}
+
+export function hasInputPlaceholder(template: string): boolean {
+  return /\{\{(?:[^}]*[\s:|])?inputs\./.test(template);
 }
 
 function lookupJsonPath(root: unknown, dotPath: string): unknown {
@@ -115,6 +120,8 @@ function lookupValue(expr: string, scope: TemplateScope): string {
   let raw: unknown;
   if (rootKey === 'params') {
     raw = scope.params[restKey];
+  } else if (rootKey === 'inputs') {
+    raw = scope.inputs?.[restKey];
   } else if (rootKey === 'context') {
     raw = scope.context[restKey];
   } else if (rootKey === 'parent') {

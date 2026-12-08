@@ -4,12 +4,18 @@ import type { InstalledTool, NodeRuntimeState, WorkflowDocument, WorkflowNode } 
 
 export interface MindNodeData extends Record<string, unknown> {
   node: WorkflowNode;
+  displayTitle: string;
+  hasChildren: boolean;
   tool?: InstalledTool['manifest'];
   runtime?: NodeRuntimeState;
   onOpenMenu: (node: WorkflowNode, x: number, y: number) => void;
   onRun: (nodeId: string) => void;
+  onContinue: (nodeId: string) => void;
   onStop: (nodeId: string) => void;
   onDelete: (nodeId: string) => void;
+  onOpenExternal: (url: string) => void;
+  onEditInputs: () => void;
+  onStartRun: () => void;
 }
 
 interface TreeItem {
@@ -42,11 +48,11 @@ function measureTitleWidth(title: string, isRoot: boolean): number {
   return Math.ceil(width);
 }
 
-function estimateNodeWidth(node: WorkflowNode): number {
+function estimateNodeWidth(node: WorkflowNode, displayTitle: string): number {
   const isRoot = node.kind === 'root';
-  const textWidth = measureTitleWidth(node.title, isRoot);
-  // padding (24) + border (2) + icon (24) + gap (8) + reserved status-dot space (16 for non-root)
-  const chromeWidth = isRoot ? 58 : 74;
+  const textWidth = measureTitleWidth(displayTitle, isRoot);
+  // padding (24) + border (2) + icon (24) + gap (8) + reserved status-dot space (16 for non-root) + optional pause icon (24)
+  const chromeWidth = isRoot ? 58 : 74 + (node.pauseAfter ? 28 : 0);
   return Math.max(MIN_NODE_WIDTH, chromeWidth + textWidth);
 }
 
@@ -57,8 +63,12 @@ export function buildMindmapGraph(
   callbacks: {
     onOpenMenu: (node: WorkflowNode, x: number, y: number) => void;
     onRun: (nodeId: string) => void;
+    onContinue: (nodeId: string) => void;
     onStop: (nodeId: string) => void;
     onDelete: (nodeId: string) => void;
+    onOpenExternal: (url: string) => void;
+    onEditInputs: () => void;
+    onStartRun: () => void;
   }
 ): { nodes: Node<MindNodeData>[]; edges: Edge[] } {
   const byParent = new Map<string | null, WorkflowNode[]>();
@@ -72,6 +82,11 @@ export function buildMindmapGraph(
   if (!rootNode) {
     return { nodes: [], edges: [] };
   }
+
+  const getDisplayTitle = (node: WorkflowNode): string => {
+    if (node.kind === 'root') return node.title;
+    return states[node.id]?.resolvedTitle || node.title;
+  };
 
   const buildItem = (node: WorkflowNode): TreeItem => ({
     node,
@@ -96,7 +111,7 @@ export function buildMindmapGraph(
     }
     const parentNode = hNode.parent.data.node;
     const parentX = nodeX.get(parentNode.id) ?? 0;
-    const rawX = parentX + estimateNodeWidth(parentNode) + HORIZONTAL_GAP;
+    const rawX = parentX + estimateNodeWidth(parentNode, getDisplayTitle(parentNode)) + HORIZONTAL_GAP;
     nodeX.set(wfNode.id, Math.ceil(rawX / 4) * 4);
   });
 
@@ -105,6 +120,7 @@ export function buildMindmapGraph(
 
   for (const hNode of laidOut.descendants()) {
     const wfNode = hNode.data.node;
+    const hasChildren = (byParent.get(wfNode.id)?.length || 0) > 0;
     flowNodes.push({
       id: wfNode.id,
       type: 'mindNode',
@@ -114,6 +130,8 @@ export function buildMindmapGraph(
       },
       data: {
         node: wfNode,
+        displayTitle: getDisplayTitle(wfNode),
+        hasChildren,
         tool: wfNode.toolId ? toolsById.get(wfNode.toolId) : undefined,
         runtime: states[wfNode.id],
         ...callbacks,
@@ -148,7 +166,9 @@ export function resolveClientNodeContext(
   doc: WorkflowDocument,
   targetNodeId: string,
   toolsById: Map<string, InstalledTool['manifest']>,
-  states?: Record<string, NodeRuntimeState>
+  states?: Record<string, NodeRuntimeState>,
+  inputs?: Record<string, unknown>,
+  isRunMode = false
 ): { context: Record<string, string>; capabilities: Set<string> } {
   const byId = new Map(doc.nodes.map((n) => [n.id, n]));
   const chain: WorkflowNode[] = [];
@@ -164,7 +184,7 @@ export function resolveClientNodeContext(
   for (const node of chain) {
     if (node.kind !== 'tool' || !node.toolId) continue;
 
-    if (node.resolvedContext) {
+    if (!isRunMode && node.resolvedContext) {
       for (const [k, v] of Object.entries(node.resolvedContext)) {
         if (typeof v === 'string' && v.trim()) {
           context[k] = v.trim();
@@ -190,9 +210,19 @@ export function resolveClientNodeContext(
         capabilities.add(key);
         continue;
       }
+      if (/\{\{[^}]*(?:^|[\s:|])inputs\./.test(tpl)) {
+        capabilities.add(key);
+      }
       const rendered = tpl
-        .replace(/\{\{\s*params\.([^}]+?)\s*\}\}/g, (_m, pKey: string) => {
-          const val = node.params[pKey.trim()];
+        .replace(/\{\{\s*(params|inputs)\.([^}]+?)\s*\}\}/g, (_m, root: string, pKey: string) => {
+          const val = root === 'inputs' ? inputs?.[pKey.trim()] : node.params[pKey.trim()];
+          if (typeof val === 'string' && /\{\{[^}]*inputs\./.test(val)) {
+            capabilities.add(key);
+            return val.replace(/\{\{\s*inputs\.([^}]+?)\s*\}\}/g, (_im, iKey: string) => {
+              const iv = inputs?.[iKey.trim()];
+              return iv === undefined || iv === null ? '' : String(iv);
+            });
+          }
           return val === undefined || val === null ? '' : String(val);
         })
         .trim();

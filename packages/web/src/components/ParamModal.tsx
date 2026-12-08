@@ -8,19 +8,29 @@ import { Icon } from './Icon';
 export interface ParamModalProps {
   tool: InstalledTool;
   parentContext?: Record<string, string>;
+  workflowInputs?: ToolParamField[];
+  inputValues?: Record<string, unknown>;
   initialValues?: Record<string, unknown>;
-  submitLabel?: string;
+  initialPauseAfter?: boolean;
+  mode?: 'create' | 'edit';
   onCancel: () => void;
-  onSubmit: (params: Record<string, unknown>) => Promise<void>;
+  onSave: (
+    params: Record<string, unknown>,
+    pauseAfter: boolean,
+    autoRun: boolean
+  ) => Promise<void>;
 }
 
 export const ParamModal: React.FC<ParamModalProps> = ({
   tool,
   parentContext,
+  workflowInputs = [],
+  inputValues,
   initialValues,
-  submitLabel = '执行',
+  initialPauseAfter = false,
+  mode = 'create',
   onCancel,
-  onSubmit,
+  onSave,
 }) => {
   const fields = tool.manifest.params || [];
   const [values, setValues] = useState<Record<string, unknown>>(() => {
@@ -39,6 +49,7 @@ export const ParamModal: React.FC<ParamModalProps> = ({
     return initial;
   });
 
+  const [pauseAfter, setPauseAfter] = useState<boolean>(initialPauseAfter);
   const [submitting, setSubmitting] = useState(false);
   const [pickingKey, setPickingKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -49,19 +60,48 @@ export const ParamModal: React.FC<ParamModalProps> = ({
   );
 
   const commandPreview = useMemo(
-    () => renderCommandPreview(tool.manifest, parentContext, values),
-    [tool.manifest, parentContext, values]
+    () =>
+      renderCommandPreview(
+        tool.manifest,
+        parentContext,
+        values,
+        workflowInputs,
+        inputValues
+      ),
+    [tool.manifest, parentContext, values, workflowInputs, inputValues]
   );
+
+  const usesInputTemplate = useMemo(
+    () =>
+      Object.values(values).some(
+        (v) => typeof v === 'string' && /\{\{\s*inputs\./.test(v)
+      ),
+    [values]
+  );
+
+  const preferSaveOnly = usesInputTemplate && !inputValues;
 
   const setField = (key: string, val: unknown) => {
     setValues((prev) => ({ ...prev, [key]: val }));
+  };
+
+  const insertInputToken = (fieldKey: string, inputKey: string) => {
+    const token = `{{inputs.${inputKey}}}`;
+    const current = String(values[fieldKey] ?? '');
+    if (!current.trim()) {
+      setField(fieldKey, token);
+      return;
+    }
+    if (current.includes(token)) return;
+    setField(fieldKey, `${current}${current.endsWith(' ') ? '' : ' '}${token}`);
   };
 
   const handlePickDirectory = async (field: ToolParamField) => {
     setPickingKey(field.key);
     setError(null);
     try {
-      const current = typeof values[field.key] === 'string' ? (values[field.key] as string) : undefined;
+      const current =
+        typeof values[field.key] === 'string' ? (values[field.key] as string) : undefined;
       const res = await api.pickDirectory(current || undefined);
       if (!res.cancelled && res.path) {
         setField(field.key, res.path);
@@ -73,8 +113,7 @@ export const ParamModal: React.FC<ParamModalProps> = ({
     }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const validateAndSubmit = async (autoRun: boolean) => {
     for (const f of fields) {
       if (f.required) {
         const val = values[f.key];
@@ -87,11 +126,16 @@ export const ParamModal: React.FC<ParamModalProps> = ({
     setSubmitting(true);
     setError(null);
     try {
-      await onSubmit(values);
+      await onSave(values, pauseAfter, autoRun);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setSubmitting(false);
     }
+  };
+
+  const handleFormSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void validateAndSubmit(!preferSaveOnly);
   };
 
   return (
@@ -104,76 +148,111 @@ export const ParamModal: React.FC<ParamModalProps> = ({
           </button>
         </div>
 
-        <form onSubmit={handleSubmit}>
+        <form onSubmit={handleFormSubmit}>
           <div className="form-stack">
-            {fields.map((field) => (
-              <div key={field.key} className="field-group">
-                <label className="field-label" htmlFor={`field-${field.key}`}>
-                  {field.label}
-                </label>
+            {fields.map((field, idx) => {
+              const canInsertInput =
+                workflowInputs.length > 0 &&
+                (field.type === 'text' ||
+                  field.type === 'textarea' ||
+                  field.type === 'directory' ||
+                  field.type === 'file');
 
-                {field.type === 'directory' ? (
-                  <div className="field-row">
+              return (
+                <div key={field.key} className="field-group">
+                  <div className="field-label-row">
+                    <label className="field-label" htmlFor={`field-${field.key}`}>
+                      {field.label}
+                    </label>
+                    {canInsertInput && (
+                      <div className="input-chip-list">
+                        {workflowInputs.map((inp) => (
+                          <button
+                            key={inp.key}
+                            type="button"
+                            className="input-chip"
+                            title={`插入 {{inputs.${inp.key}}}`}
+                            onClick={() => insertInputToken(field.key, inp.key)}
+                          >
+                            {inp.label || inp.key}
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {field.type === 'directory' ? (
+                    <div className="field-row">
+                      <input
+                        id={`field-${field.key}`}
+                        type="text"
+                        className="text-input"
+                        value={String(values[field.key] ?? '')}
+                        placeholder={field.placeholder || ''}
+                        onChange={(e) => setField(field.key, e.target.value)}
+                        autoFocus={idx === 0}
+                      />
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        onClick={() => handlePickDirectory(field)}
+                        disabled={pickingKey === field.key}
+                      >
+                        <Icon name="folder" />
+                        <span>选择</span>
+                      </button>
+                    </div>
+                  ) : field.type === 'textarea' ? (
+                    <textarea
+                      id={`field-${field.key}`}
+                      className="textarea-input"
+                      value={String(values[field.key] ?? '')}
+                      placeholder={field.placeholder || ''}
+                      onChange={(e) => setField(field.key, e.target.value)}
+                      autoFocus={idx === 0}
+                    />
+                  ) : field.type === 'select' ? (
+                    <Dropdown
+                      id={`field-${field.key}`}
+                      value={String(values[field.key] ?? '')}
+                      options={(field.options || []).map((opt) => ({
+                        value: opt.value,
+                        label: opt.label,
+                      }))}
+                      onChange={(val) => setField(field.key, val)}
+                      ariaLabel={field.label}
+                      variant="field"
+                    />
+                  ) : field.type === 'boolean' ? (
                     <input
                       id={`field-${field.key}`}
-                      type="text"
+                      type="checkbox"
+                      checked={Boolean(values[field.key])}
+                      onChange={(e) => setField(field.key, e.target.checked)}
+                    />
+                  ) : (
+                    <input
+                      id={`field-${field.key}`}
+                      type={field.type === 'number' ? 'number' : 'text'}
                       className="text-input"
                       value={String(values[field.key] ?? '')}
                       placeholder={field.placeholder || ''}
                       onChange={(e) => setField(field.key, e.target.value)}
-                      autoFocus
+                      autoFocus={idx === 0}
                     />
-                    <button
-                      type="button"
-                      className="icon-btn"
-                      onClick={() => handlePickDirectory(field)}
-                      disabled={pickingKey === field.key}
-                    >
-                      <Icon name="folder" />
-                      <span>选择</span>
-                    </button>
-                  </div>
-                ) : field.type === 'textarea' ? (
-                  <textarea
-                    id={`field-${field.key}`}
-                    className="textarea-input"
-                    value={String(values[field.key] ?? '')}
-                    placeholder={field.placeholder || ''}
-                    onChange={(e) => setField(field.key, e.target.value)}
-                    autoFocus
-                  />
-                ) : field.type === 'select' ? (
-                  <Dropdown
-                    id={`field-${field.key}`}
-                    value={String(values[field.key] ?? '')}
-                    options={(field.options || []).map((opt) => ({
-                      value: opt.value,
-                      label: opt.label,
-                    }))}
-                    onChange={(val) => setField(field.key, val)}
-                    ariaLabel={field.label}
-                    variant="field"
-                  />
-                ) : field.type === 'boolean' ? (
-                  <input
-                    id={`field-${field.key}`}
-                    type="checkbox"
-                    checked={Boolean(values[field.key])}
-                    onChange={(e) => setField(field.key, e.target.checked)}
-                  />
-                ) : (
-                  <input
-                    id={`field-${field.key}`}
-                    type={field.type === 'number' ? 'number' : 'text'}
-                    className="text-input"
-                    value={String(values[field.key] ?? '')}
-                    placeholder={field.placeholder || ''}
-                    onChange={(e) => setField(field.key, e.target.value)}
-                    autoFocus
-                  />
-                )}
-              </div>
-            ))}
+                  )}
+                </div>
+              );
+            })}
+
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={pauseAfter}
+                onChange={(e) => setPauseAfter(e.target.checked)}
+              />
+              <span>执行后暂停</span>
+            </label>
           </div>
 
           <div className="command-preview">
@@ -187,9 +266,25 @@ export const ParamModal: React.FC<ParamModalProps> = ({
             <button type="button" className="icon-btn" onClick={onCancel}>
               取消
             </button>
-            <button type="submit" className="primary-btn" disabled={submitting}>
-              {submitLabel}
-            </button>
+            {preferSaveOnly ? (
+              <button type="submit" className="primary-btn" disabled={submitting}>
+                {mode === 'edit' ? '保存' : '添加'}
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  disabled={submitting}
+                  onClick={() => void validateAndSubmit(false)}
+                >
+                  {mode === 'edit' ? '仅保存' : '仅添加'}
+                </button>
+                <button type="submit" className="primary-btn" disabled={submitting}>
+                  {mode === 'edit' ? '保存并执行' : '添加并执行'}
+                </button>
+              </>
+            )}
           </div>
         </form>
       </div>

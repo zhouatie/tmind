@@ -1,4 +1,4 @@
-import type { ToolManifest } from './types';
+import type { ToolManifest, ToolParamField } from './types';
 
 function shellEscapePreview(value: string): string {
   if (value.length === 0) {
@@ -48,8 +48,33 @@ export function formatToolMeta(
 export function renderCommandPreview(
   manifest: ToolManifest,
   context: Record<string, string> = {},
-  values?: Record<string, unknown>
+  values?: Record<string, unknown>,
+  workflowInputs?: ToolParamField[],
+  inputValues?: Record<string, unknown>
 ): string {
+  const inputsMap: Record<string, string> = {};
+  for (const field of workflowInputs || []) {
+    const raw =
+      inputValues && inputValues[field.key] !== undefined
+        ? inputValues[field.key]
+        : field.default;
+    const str =
+      raw === undefined || raw === null
+        ? ''
+        : typeof raw === 'boolean'
+          ? raw
+            ? 'true'
+            : ''
+          : String(raw);
+    inputsMap[field.key] = str.trim() ? str : `<${field.label || field.key}>`;
+  }
+
+  const resolveInputTokens = (raw: string): string =>
+    raw.replace(/\{\{\s*inputs\.([^}]+?)\s*\}\}/g, (_m, key: string) => {
+      const k = key.trim();
+      return inputsMap[k] ?? `<${k}>`;
+    });
+
   const paramsMap: Record<string, string> = {};
   for (const field of manifest.params || []) {
     const rawVal = values !== undefined ? values[field.key] : field.default;
@@ -60,7 +85,7 @@ export function renderCommandPreview(
           ? rawVal
             ? 'true'
             : ''
-          : String(rawVal);
+          : resolveInputTokens(String(rawVal));
 
     if (str.trim()) {
       paramsMap[field.key] = str;
@@ -79,6 +104,9 @@ export function renderCommandPreview(
 
     if (root === 'params') {
       return paramsMap[key] ?? '';
+    }
+    if (root === 'inputs') {
+      return inputsMap[key] ?? `<${key}>`;
     }
     if (root === 'context') {
       return context[key] ?? '';

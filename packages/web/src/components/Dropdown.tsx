@@ -5,6 +5,8 @@ import { Icon } from './Icon';
 export interface DropdownOption {
   value: string;
   label: string;
+  statusDot?: string;
+  deletable?: boolean;
 }
 
 export interface DropdownProps {
@@ -261,6 +263,9 @@ export const Dropdown: React.FC<DropdownProps> = ({
         onClick={() => (open ? closeMenu() : openMenu())}
         onKeyDown={handleTriggerKeyDown}
       >
+        {selectedOption?.statusDot && (
+          <span className={`status-dot ${selectedOption.statusDot}`} aria-hidden="true" />
+        )}
         <span className={`dropdown-trigger-label ${!selectedOption ? 'is-placeholder' : ''}`}>
           {displayLabel}
         </span>
@@ -292,6 +297,7 @@ export const Dropdown: React.FC<DropdownProps> = ({
             {options.map((opt, idx) => {
               const isSelected = opt.value === value;
               const isHighlighted = idx === highlightedIndex;
+              const canDelete = Boolean(onDeleteOption && opt.deletable !== false);
               return (
                 <div
                   key={opt.value}
@@ -302,17 +308,22 @@ export const Dropdown: React.FC<DropdownProps> = ({
                   role="option"
                   aria-selected={isSelected}
                   tabIndex={-1}
-                  className={`dropdown-option ${isSelected ? 'is-selected' : ''} ${isHighlighted ? 'is-highlighted' : ''} ${onDeleteOption ? 'has-delete' : ''}`}
+                  className={`dropdown-option ${isSelected ? 'is-selected' : ''} ${isHighlighted ? 'is-highlighted' : ''} ${canDelete ? 'has-delete' : ''}`}
                   onMouseEnter={() => setHighlightedIndex(idx)}
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => commitSelection(opt)}
                 >
-                  <span className="dropdown-option-label">{opt.label}</span>
+                  <span className="dropdown-option-lead">
+                    {opt.statusDot && (
+                      <span className={`status-dot ${opt.statusDot}`} aria-hidden="true" />
+                    )}
+                    <span className="dropdown-option-label">{opt.label}</span>
+                  </span>
                   <span className="dropdown-option-trailing">
                     <span className="dropdown-option-check" aria-hidden="true">
                       {isSelected && <Icon name="check" color="#0071E3" />}
                     </span>
-                    {onDeleteOption && (
+                    {canDelete && onDeleteOption && (
                       <button
                         type="button"
                         className="dropdown-option-delete node-action-btn danger"

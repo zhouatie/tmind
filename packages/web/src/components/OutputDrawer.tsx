@@ -4,26 +4,34 @@ import { Icon } from './Icon';
 
 export interface OutputDrawerProps {
   node: WorkflowNode;
+  displayTitle: string;
+  hasChildren: boolean;
   runtime?: NodeRuntimeState;
   canEdit?: boolean;
   followUp?: ToolFollowUpConfig;
   canFollowUp?: boolean;
   onEdit?: () => void;
   onRun: () => void;
+  onContinue: () => void;
   onStop: () => void;
+  onOpenExternal?: (url: string) => void;
   onFollowUp?: (input: string) => Promise<void>;
   onClose: () => void;
 }
 
 export const OutputDrawer: React.FC<OutputDrawerProps> = ({
   node,
+  displayTitle,
+  hasChildren,
   runtime,
   canEdit,
   followUp,
   canFollowUp,
   onEdit,
   onRun,
+  onContinue,
   onStop,
+  onOpenExternal,
   onFollowUp,
   onClose,
 }) => {
@@ -36,12 +44,21 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
   const status = runtime?.status || 'idle';
   const isActive = status === 'running' || status === 'ready';
   const isRunning = status === 'running';
+  const isWaiting = status === 'waiting';
+  const externalUrl = runtime?.externalUrl;
   const showComposer = Boolean(followUp && canFollowUp && onFollowUp);
+  const showHeaderContinue =
+    node.kind === 'tool' &&
+    !isRunning &&
+    !isWaiting &&
+    (((status === 'success' || status === 'ready') && hasChildren) ||
+      status === 'failed' ||
+      status === 'stopped');
 
   useEffect(() => {
     setDraft('');
     setSendError(null);
-  }, [node.id]);
+  }, [node.id, runtime?.runId]);
 
   useEffect(() => {
     if (outputRef.current) {
@@ -50,10 +67,10 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
   }, [runtime?.output]);
 
   useEffect(() => {
-    if (status === 'waiting' && showComposer) {
+    if (status === 'waiting' && runtime?.waitingReason !== 'pause' && showComposer) {
       inputRef.current?.focus();
     }
-  }, [status, showComposer]);
+  }, [status, runtime?.waitingReason, showComposer]);
 
   useEffect(() => {
     const el = inputRef.current;
@@ -90,8 +107,28 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
   return (
     <aside className="output-drawer">
       <div className="drawer-header">
-        <h2 className="drawer-title">{node.title}</h2>
+        <h2 className="drawer-title">{displayTitle}</h2>
         <div className="drawer-actions">
+          {externalUrl && onOpenExternal && !isWaiting && (
+            <button
+              type="button"
+              className="node-action-btn"
+              title="外部打开"
+              onClick={() => onOpenExternal(externalUrl)}
+            >
+              <Icon name="external" />
+            </button>
+          )}
+          {showHeaderContinue && (
+            <button
+              type="button"
+              className="node-action-btn"
+              title={status === 'success' || status === 'ready' ? '继续下游' : '从此继续'}
+              onClick={onContinue}
+            >
+              <Icon name="continue" />
+            </button>
+          )}
           {canEdit && onEdit && (
             <button type="button" className="node-action-btn" title="编辑参数" onClick={onEdit}>
               <Icon name="edit" />
@@ -128,6 +165,25 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
       )}
 
       {sendError && <div className="error-text">{sendError}</div>}
+
+      {isWaiting && (
+        <div className="drawer-continue-bar">
+          {externalUrl && onOpenExternal && (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => onOpenExternal(externalUrl)}
+            >
+              <Icon name="external" />
+              <span>外部打开</span>
+            </button>
+          )}
+          <button type="button" className="primary-btn" onClick={onContinue}>
+            <Icon name="continue" color="#FFFFFF" />
+            <span>{hasChildren ? '继续下游' : '标记完成'}</span>
+          </button>
+        </div>
+      )}
 
       {showComposer && (
         <form className="drawer-composer" onSubmit={(e) => void handleSubmit(e)}>

@@ -7,20 +7,25 @@ import { serve } from '@hono/node-server';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
   ExecutionEngine,
+  RunStore,
   TemplateStore,
   ToolRegistry,
   WorkflowStore,
   collectSubtreeIds,
+  computeNodeTitle,
+  computeRunStatus,
   createId,
   hasDynamicTemplatePlaceholder,
   parseOutputJson,
-  renderTemplate,
   resolveNodeContext,
+  toRunSummary,
   type NodeLogEvent,
   type NodeRuntimeState,
+  type RunWorkflowResult,
   type TemplateOutputScope,
-  type ToolManifest,
+  type ToolParamField,
   type WorkflowNode,
+  type WorkflowRun,
 } from '@tmind/core';
 import { listSubdirectories, pickNativeDirectory } from './system.js';
 
@@ -39,6 +44,7 @@ export interface RunningServer {
   registry: ToolRegistry;
   store: WorkflowStore;
   templates: TemplateStore;
+  runs: RunStore;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -67,32 +73,63 @@ function shallowRecordEqual(
   return keysA.every((k) => a[k] === b[k]);
 }
 
-function computeNodeTitle(
-  manifest: ToolManifest,
-  params: Record<string, unknown>,
-  context: Record<string, string>,
-  explicitTitle?: string,
-  output?: TemplateOutputScope
-): string {
-  if (explicitTitle?.trim()) {
-    return explicitTitle.trim();
-  }
-  if (manifest.titleTemplate) {
-    const rendered = renderTemplate(manifest.titleTemplate, {
-      params,
-      context,
-      parent: { output: '', outputFile: '' },
-      node: { id: '', title: manifest.name },
-      output,
-    })
-      .replace(/\s+/g, ' ')
-      .trim();
-    if (rendered) {
-      const maxLen = manifest.titleTemplate.includes('basename:') ? 120 : 42;
-      return rendered.length > maxLen ? `${rendered.slice(0, maxLen)}…` : rendered;
+function sanitizeWorkflowInputs(raw: unknown): ToolParamField[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const validTypes = new Set([
+    'text',
+    'textarea',
+    'directory',
+    'file',
+    'select',
+    'boolean',
+    'number',
+  ]);
+  const result: ToolParamField[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const key = typeof obj.key === 'string' ? obj.key.trim() : '';
+    if (!key || !/^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(key) || seen.has(key)) {
+      continue;
     }
+    seen.add(key);
+    const label =
+      typeof obj.label === 'string' && obj.label.trim() ? obj.label.trim() : key;
+    const type =
+      typeof obj.type === 'string' && validTypes.has(obj.type)
+        ? (obj.type as ToolParamField['type'])
+        : 'text';
+    const field: ToolParamField = {
+      key,
+      label,
+      type,
+      ...(obj.required ? { required: true } : {}),
+      ...(obj.default !== undefined && obj.default !== ''
+        ? { default: obj.default as string | number | boolean }
+        : {}),
+      ...(typeof obj.placeholder === 'string' && obj.placeholder.trim()
+        ? { placeholder: obj.placeholder.trim() }
+        : {}),
+      ...(Array.isArray(obj.options)
+        ? {
+            options: obj.options
+              .filter(
+                (o): o is { label: string; value: string } =>
+                  Boolean(o) &&
+                  typeof o === 'object' &&
+                  typeof (o as { value?: unknown }).value === 'string'
+              )
+              .map((o) => ({
+                label: typeof o.label === 'string' && o.label.trim() ? o.label.trim() : o.value,
+                value: o.value,
+              })),
+          }
+        : {}),
+    };
+    result.push(field);
   }
-  return manifest.name;
+  return result;
 }
 
 export async function startServer(options: StartServerOptions = {}): Promise<RunningServer> {
@@ -101,6 +138,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   const registry = new ToolRegistry(options.workspaceCwd || process.cwd());
   const store = new WorkflowStore();
   const templates = new TemplateStore();
+  const runs = new RunStore();
   const engine = new ExecutionEngine(registry);
 
   const app = new Hono();
@@ -112,6 +150,75 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     for (const ws of sockets) {
       if (ws.readyState === WebSocket.OPEN) {
         ws.send(raw);
+      }
+    }
+  };
+
+  const activeRuns = new Map<string, WorkflowRun>();
+  const runCacheKey = (workflowId: string, runId: string) => `${workflowId}:${runId}`;
+
+  const getOrLoadRun = (workflowId: string, runId: string): WorkflowRun | undefined => {
+    const key = runCacheKey(workflowId, runId);
+    const cached = activeRuns.get(key);
+    if (cached) {
+      const liveStates = engine.getWorkflowStates(workflowId, runId);
+      if (Object.keys(liveStates).length > 0) {
+        cached.states = { ...cached.states, ...liveStates };
+      }
+      return cached;
+    }
+
+    const doc = store.load(workflowId);
+    const loaded = runs.load(workflowId, runId, {
+      normalizeDeadActive: !engine.getActiveRunIds(workflowId).has(runId),
+      doc,
+    });
+    if (!loaded) return undefined;
+
+    engine.hydrateRunStates(workflowId, runId, loaded.states);
+    activeRuns.set(key, loaded);
+    return loaded;
+  };
+
+  const persistRunStateUpdate = (state: NodeRuntimeState): void => {
+    if (!state.runId) return;
+    const run = getOrLoadRun(state.workflowId, state.runId);
+    if (!run) return;
+
+    const prevState = run.states[state.nodeId];
+    const prevRunStatus = run.status;
+
+    const metaChanged =
+      !prevState ||
+      prevState.status !== state.status ||
+      prevState.waitingReason !== state.waitingReason ||
+      prevState.resolvedTitle !== state.resolvedTitle ||
+      prevState.externalUrl !== state.externalUrl ||
+      prevState.error !== state.error ||
+      !shallowRecordEqual(prevState.resolvedContext, state.resolvedContext);
+
+    run.states = {
+      ...run.states,
+      [state.nodeId]: state,
+    };
+
+    const doc = store.load(state.workflowId);
+    const nextRunStatus = computeRunStatus(doc, run.states);
+    run.status = nextRunStatus;
+    if (nextRunStatus === 'success' || nextRunStatus === 'failed' || nextRunStatus === 'stopped') {
+      run.endedAt = state.endedAt || new Date().toISOString();
+    } else {
+      run.endedAt = undefined;
+    }
+
+    if (metaChanged || nextRunStatus !== prevRunStatus) {
+      const saved = runs.save(run);
+      run.updatedAt = saved.updatedAt;
+      if (nextRunStatus !== prevRunStatus) {
+        broadcast({
+          type: 'run:updated',
+          payload: { workflowId: run.workflowId, run: toRunSummary(run) },
+        });
       }
     }
   };
@@ -182,11 +289,38 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
 
   engine.on('node:state', (state: NodeRuntimeState) => {
     broadcast({ type: 'node:state', payload: state });
-    void persistNodeRuntimeContext(state).catch(() => {});
+    if (state.runId) {
+      persistRunStateUpdate(state);
+    } else {
+      void persistNodeRuntimeContext(state).catch(() => {});
+    }
   });
 
   engine.on('node:log', (log: NodeLogEvent) => {
     broadcast({ type: 'node:log', payload: log });
+  });
+
+  engine.on('workflow:done', (result: RunWorkflowResult) => {
+    if (!result.runId) return;
+    const run = getOrLoadRun(result.workflowId, result.runId);
+    if (!run) return;
+    run.states = { ...run.states, ...result.states };
+    run.status = result.status;
+    if (
+      result.status === 'success' ||
+      result.status === 'failed' ||
+      result.status === 'stopped'
+    ) {
+      run.endedAt = new Date().toISOString();
+    } else {
+      run.endedAt = undefined;
+    }
+    const saved = runs.save(run);
+    run.updatedAt = saved.updatedAt;
+    broadcast({
+      type: 'run:updated',
+      payload: { workflowId: run.workflowId, run: toRunSummary(run) },
+    });
   });
 
   // Health
@@ -266,6 +400,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     return c.json({
       workflow,
       states: engine.getWorkflowStates(workflow.id),
+      runs: runs.list(workflow.id, engine.getActiveRunIds(workflow.id)),
     });
   });
 
@@ -275,15 +410,22 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     if (!existing) {
       return c.json({ error: `Workflow not found: ${id}` }, 404);
     }
-    const body = (await c.req.json()) as { name?: string; nodes?: WorkflowNode[] };
+    const body = (await c.req.json()) as {
+      name?: string;
+      nodes?: WorkflowNode[];
+      inputs?: ToolParamField[];
+    };
     const nextNodes = Array.isArray(body.nodes) ? body.nodes : existing.nodes;
     const nextName = body.name?.trim() || existing.name;
     const syncedNodes = nextNodes.map((n) =>
       n.kind === 'root' ? { ...n, title: nextName } : n
     );
+    const nextInputs =
+      body.inputs !== undefined ? sanitizeWorkflowInputs(body.inputs) : existing.inputs;
     const saved = store.save({
       ...existing,
       name: nextName,
+      inputs: nextInputs && nextInputs.length > 0 ? nextInputs : undefined,
       nodes: syncedNodes,
     });
     broadcast({ type: 'workflow:updated', payload: { workflowId: saved.id } });
@@ -298,6 +440,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     }
     await engine.stopWorkflow(id);
     engine.clearWorkflowStates(id);
+    for (const key of Array.from(activeRuns.keys())) {
+      if (key.startsWith(`${id}:`)) {
+        activeRuns.delete(key);
+      }
+    }
     const removed = store.delete(id);
     if (!removed) {
       return c.json({ error: `Workflow not found: ${id}` }, 404);
@@ -376,6 +523,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       toolId: string;
       title?: string;
       params?: Record<string, unknown>;
+      pauseAfter?: boolean;
       autoRun?: boolean;
     };
 
@@ -408,6 +556,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       toolId: installed.manifest.id,
       title,
       params,
+      ...(body.pauseAfter ? { pauseAfter: true } : {}),
       createdAt: new Date().toISOString(),
     };
 
@@ -441,6 +590,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     const body = (await c.req.json()) as {
       title?: string;
       params?: Record<string, unknown>;
+      pauseAfter?: boolean;
       autoRun?: boolean;
     };
 
@@ -459,12 +609,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       }
     }
 
+    const nextPauseAfter =
+      body.pauseAfter !== undefined ? Boolean(body.pauseAfter) : target.pauseAfter;
+
     const updatedNodes = doc.nodes.map((n) =>
       n.id === nodeId
         ? {
             ...n,
             title: nextTitle,
             params: nextParams,
+            ...(nextPauseAfter ? { pauseAfter: true } : { pauseAfter: undefined }),
             ...(body.params ? { resolvedContext: undefined } : {}),
           }
         : n
@@ -560,15 +714,33 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     return c.json({ ok: true });
   });
 
+  app.post('/api/workflows/:id/nodes/:nodeId/continue', (c) => {
+    const workflowId = c.req.param('id');
+    const nodeId = c.req.param('nodeId');
+    const doc = store.load(workflowId);
+    if (!doc) {
+      return c.json({ error: `Workflow not found: ${workflowId}` }, 404);
+    }
+    void engine.continueFromNode(doc, nodeId, { keepDaemons: true }).catch(() => {});
+    return c.json({ ok: true });
+  });
+
   app.post('/api/workflows/:id/run', async (c) => {
     const workflowId = c.req.param('id');
     const doc = store.load(workflowId);
     if (!doc) {
       return c.json({ error: `Workflow not found: ${workflowId}` }, 404);
     }
-    const body = (await c.req.json().catch(() => ({}))) as { fromNodeId?: string };
+    const body = (await c.req.json().catch(() => ({}))) as {
+      fromNodeId?: string;
+      inputs?: Record<string, unknown>;
+    };
     void engine
-      .runWorkflow(doc, { fromNodeId: body.fromNodeId, keepDaemons: true })
+      .runWorkflow(doc, {
+        fromNodeId: body.fromNodeId,
+        inputs: body.inputs,
+        keepDaemons: true,
+      })
       .catch(() => {});
     return c.json({ ok: true });
   });
@@ -576,6 +748,201 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   app.post('/api/workflows/:id/stop', async (c) => {
     const workflowId = c.req.param('id');
     await engine.stopWorkflow(workflowId);
+    return c.json({ ok: true });
+  });
+
+  // Multi-round Runs API
+  app.get('/api/workflows/:id/runs', (c) => {
+    const workflowId = c.req.param('id');
+    const doc = store.load(workflowId);
+    if (!doc) {
+      return c.json({ error: `Workflow not found: ${workflowId}` }, 404);
+    }
+    return c.json({
+      runs: runs.list(workflowId, engine.getActiveRunIds(workflowId)),
+    });
+  });
+
+  app.post('/api/workflows/:id/runs', async (c) => {
+    const workflowId = c.req.param('id');
+    const doc = store.load(workflowId);
+    if (!doc) {
+      return c.json({ error: `Workflow not found: ${workflowId}` }, 404);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      name?: string;
+      inputs?: Record<string, unknown>;
+      fromNodeId?: string;
+      start?: boolean;
+    };
+
+    const run = runs.create(doc, {
+      name: body.name,
+      inputs: body.inputs,
+    });
+    activeRuns.set(runCacheKey(doc.id, run.id), run);
+    broadcast({
+      type: 'run:updated',
+      payload: { workflowId: doc.id, run: toRunSummary(run) },
+    });
+
+    if (body.start !== false) {
+      void engine
+        .runWorkflow(doc, {
+          runId: run.id,
+          inputs: run.inputs,
+          fromNodeId: body.fromNodeId,
+          keepDaemons: true,
+        })
+        .catch(() => {});
+    }
+
+    return c.json({ run }, 201);
+  });
+
+  app.get('/api/workflows/:id/runs/:runId', (c) => {
+    const workflowId = c.req.param('id');
+    const runId = c.req.param('runId');
+    const run = getOrLoadRun(workflowId, runId);
+    if (!run) {
+      return c.json({ error: `Run not found: ${runId}` }, 404);
+    }
+    return c.json({ run });
+  });
+
+  app.delete('/api/workflows/:id/runs/:runId', async (c) => {
+    const workflowId = c.req.param('id');
+    const runId = c.req.param('runId');
+    await engine.stopRun(workflowId, runId);
+    engine.clearRunStates(workflowId, runId);
+    activeRuns.delete(runCacheKey(workflowId, runId));
+    const removed = runs.delete(workflowId, runId);
+    if (!removed) {
+      return c.json({ error: `Run not found: ${runId}` }, 404);
+    }
+    broadcast({
+      type: 'runs:updated',
+      payload: { workflowId, deletedRunId: runId },
+    });
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/workflows/:id/runs/:runId/stop', async (c) => {
+    const workflowId = c.req.param('id');
+    const runId = c.req.param('runId');
+    const run = getOrLoadRun(workflowId, runId);
+    if (!run) {
+      return c.json({ error: `Run not found: ${runId}` }, 404);
+    }
+    await engine.stopRun(workflowId, runId);
+    const liveStates = engine.getWorkflowStates(workflowId, runId);
+    run.states = { ...run.states, ...liveStates };
+    run.status = computeRunStatus(store.load(workflowId), run.states);
+    run.endedAt = new Date().toISOString();
+    runs.save(run);
+    broadcast({
+      type: 'run:updated',
+      payload: { workflowId, run: toRunSummary(run) },
+    });
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/workflows/:id/runs/:runId/nodes/:nodeId/run', (c) => {
+    const workflowId = c.req.param('id');
+    const runId = c.req.param('runId');
+    const nodeId = c.req.param('nodeId');
+    const doc = store.load(workflowId);
+    if (!doc) {
+      return c.json({ error: `Workflow not found: ${workflowId}` }, 404);
+    }
+    const run = getOrLoadRun(workflowId, runId);
+    if (!run) {
+      return c.json({ error: `Run not found: ${runId}` }, 404);
+    }
+    void engine
+      .runNode(doc, nodeId, { runId: run.id, inputs: run.inputs })
+      .catch(() => {});
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/workflows/:id/runs/:runId/nodes/:nodeId/continue', (c) => {
+    const workflowId = c.req.param('id');
+    const runId = c.req.param('runId');
+    const nodeId = c.req.param('nodeId');
+    const doc = store.load(workflowId);
+    if (!doc) {
+      return c.json({ error: `Workflow not found: ${workflowId}` }, 404);
+    }
+    const run = getOrLoadRun(workflowId, runId);
+    if (!run) {
+      return c.json({ error: `Run not found: ${runId}` }, 404);
+    }
+    const current = engine.getNodeState(workflowId, nodeId, run.id);
+    if (current?.status === 'running') {
+      return c.json({ error: 'Node is currently running' }, 409);
+    }
+    void engine
+      .continueFromNode(doc, nodeId, {
+        runId: run.id,
+        inputs: run.inputs,
+        keepDaemons: true,
+      })
+      .catch(() => {});
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/workflows/:id/runs/:runId/nodes/:nodeId/stop', async (c) => {
+    const workflowId = c.req.param('id');
+    const runId = c.req.param('runId');
+    const nodeId = c.req.param('nodeId');
+    await engine.stopNode(workflowId, nodeId, runId);
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/workflows/:id/runs/:runId/nodes/:nodeId/follow-up', async (c) => {
+    const workflowId = c.req.param('id');
+    const runId = c.req.param('runId');
+    const nodeId = c.req.param('nodeId');
+    const doc = store.load(workflowId);
+    if (!doc) {
+      return c.json({ error: `Workflow not found: ${workflowId}` }, 404);
+    }
+    const run = getOrLoadRun(workflowId, runId);
+    if (!run) {
+      return c.json({ error: `Run not found: ${runId}` }, 404);
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as { input?: string };
+    const input = typeof body.input === 'string' ? body.input.trim() : '';
+    if (!input) {
+      return c.json({ error: 'Follow-up input is required' }, 400);
+    }
+
+    const current = engine.getNodeState(workflowId, nodeId, run.id);
+    if (current?.status === 'running') {
+      return c.json({ error: 'Node is currently running' }, 409);
+    }
+
+    try {
+      await engine.assertCanFollowUp(doc, nodeId, {
+        runId: run.id,
+        inputs: run.inputs,
+      });
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : String(err) },
+        400
+      );
+    }
+
+    void engine
+      .followUpNode(doc, nodeId, input, {
+        runId: run.id,
+        inputs: run.inputs,
+        continueOnSuccess: true,
+        keepDaemons: true,
+      })
+      .catch(() => {});
     return c.json({ ok: true });
   });
 
@@ -643,6 +1010,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           registry,
           store,
           templates,
+          runs,
           close: () => {
             if (closingPromise) return closingPromise;
             closingPromise = (async () => {

@@ -2,32 +2,82 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { ensureDir, getRunsDir } from './paths.js';
-import { renderTemplate } from './template.js';
+import { ensureDir } from './paths.js';
+import { parseOutputJson, renderTemplate } from './template.js';
 import { ToolRegistry } from './tool-registry.js';
-import { extractRuntimeProvides, resolveNodeContext } from './workflow-store.js';
+import {
+  computeNodeTitle,
+  extractExternalUrl,
+  extractRuntimeProvides,
+  resolveNodeContext,
+  resolveWorkflowInputs,
+} from './workflow-store.js';
+import { computeRunStatus, getRunDir } from './run-store.js';
 import type {
   NodeLogEvent,
   NodeRuntimeState,
   RunWorkflowResult,
   ToolManifest,
   WorkflowDocument,
+  WorkflowNode,
 } from './types.js';
 
 const MAX_OUTPUT_CHARS = 200_000;
+export const DEFAULT_RUN_ID = 'default';
 
 export interface RunNodeOptions {
+  runId?: string;
+  inputs?: Record<string, unknown>;
   paramOverrides?: Record<string, unknown>;
 }
 
+export interface FollowUpNodeOptions {
+  runId?: string;
+  inputs?: Record<string, unknown>;
+  continueOnSuccess?: boolean;
+  keepDaemons?: boolean;
+}
+
 export interface RunWorkflowOptions {
+  runId?: string;
+  inputs?: Record<string, unknown>;
   fromNodeId?: string;
   paramOverridesByNode?: Record<string, Record<string, unknown>>;
   keepDaemons?: boolean;
 }
 
-function stateKey(workflowId: string, nodeId: string): string {
-  return `${workflowId}:${nodeId}`;
+export interface ContinueNodeOptions {
+  runId?: string;
+  inputs?: Record<string, unknown>;
+  keepDaemons?: boolean;
+}
+
+function normalizeRunId(runId?: string): string {
+  return runId && runId.trim() ? runId.trim() : DEFAULT_RUN_ID;
+}
+
+function stateKey(workflowId: string, runId: string, nodeId: string): string {
+  return `${workflowId}:${runId}:${nodeId}`;
+}
+
+function parseStateKey(key: string): { workflowId: string; runId: string; nodeId: string } {
+  const first = key.indexOf(':');
+  const second = key.indexOf(':', first + 1);
+  return {
+    workflowId: key.slice(0, first),
+    runId: key.slice(first + 1, second),
+    nodeId: key.slice(second + 1),
+  };
+}
+
+function stripBlueprintResolvedContext(doc: WorkflowDocument, runId: string): WorkflowDocument {
+  if (runId === DEFAULT_RUN_ID) {
+    return doc;
+  }
+  return {
+    ...doc,
+    nodes: doc.nodes.map((n) => (n.resolvedContext ? { ...n, resolvedContext: undefined } : n)),
+  };
 }
 
 function killProcessGroup(pid: number): Promise<void> {
@@ -99,13 +149,18 @@ export class ExecutionEngine extends EventEmitter {
     this.registry = registry;
   }
 
-  getNodeState(workflowId: string, nodeId: string): NodeRuntimeState | undefined {
-    return this.states.get(stateKey(workflowId, nodeId));
+  getNodeState(
+    workflowId: string,
+    nodeId: string,
+    runId?: string
+  ): NodeRuntimeState | undefined {
+    return this.states.get(stateKey(workflowId, normalizeRunId(runId), nodeId));
   }
 
-  getWorkflowStates(workflowId: string): Record<string, NodeRuntimeState> {
+  getWorkflowStates(workflowId: string, runId?: string): Record<string, NodeRuntimeState> {
+    const targetRunId = normalizeRunId(runId);
     const result: Record<string, NodeRuntimeState> = {};
-    const prefix = `${workflowId}:`;
+    const prefix = `${workflowId}:${targetRunId}:`;
     for (const [k, v] of this.states.entries()) {
       if (k.startsWith(prefix)) {
         result[v.nodeId] = v;
@@ -114,8 +169,39 @@ export class ExecutionEngine extends EventEmitter {
     return result;
   }
 
+  getActiveRunIds(workflowId: string): Set<string> {
+    const result = new Set<string>();
+    const prefix = `${workflowId}:`;
+    for (const key of this.children.keys()) {
+      if (key.startsWith(prefix)) {
+        result.add(parseStateKey(key).runId);
+      }
+    }
+    return result;
+  }
+
+  hydrateRunStates(
+    workflowId: string,
+    runId: string,
+    states: Record<string, NodeRuntimeState>
+  ): void {
+    const normalized = normalizeRunId(runId);
+    for (const [nodeId, st] of Object.entries(states)) {
+      const key = stateKey(workflowId, normalized, nodeId);
+      if (!this.states.has(key)) {
+        this.states.set(key, {
+          ...st,
+          workflowId,
+          runId: normalized === DEFAULT_RUN_ID ? undefined : normalized,
+          nodeId,
+        });
+      }
+    }
+  }
+
   private emitState(state: NodeRuntimeState): void {
-    this.states.set(stateKey(state.workflowId, state.nodeId), state);
+    const runId = normalizeRunId(state.runId);
+    this.states.set(stateKey(state.workflowId, runId, state.nodeId), state);
     this.emit('node:state', state);
   }
 
@@ -123,8 +209,9 @@ export class ExecutionEngine extends EventEmitter {
     this.emit('node:log', event);
   }
 
-  async stopNode(workflowId: string, nodeId: string): Promise<void> {
-    const key = stateKey(workflowId, nodeId);
+  async stopNode(workflowId: string, nodeId: string, runId?: string): Promise<void> {
+    const normalized = normalizeRunId(runId);
+    const key = stateKey(workflowId, normalized, nodeId);
     const child = this.children.get(key);
     const current = this.states.get(key);
 
@@ -142,15 +229,40 @@ export class ExecutionEngine extends EventEmitter {
     }
   }
 
-  async stopWorkflow(workflowId: string): Promise<void> {
-    const prefix = `${workflowId}:`;
+  async stopRun(workflowId: string, runId?: string): Promise<void> {
+    const normalized = normalizeRunId(runId);
+    const prefix = `${workflowId}:${normalized}:`;
     const nodeIds: string[] = [];
     for (const key of this.children.keys()) {
       if (key.startsWith(prefix)) {
         nodeIds.push(key.slice(prefix.length));
       }
     }
-    await Promise.all(nodeIds.map((nodeId) => this.stopNode(workflowId, nodeId)));
+    await Promise.all(nodeIds.map((nodeId) => this.stopNode(workflowId, nodeId, normalized)));
+  }
+
+  async stopWorkflow(workflowId: string): Promise<void> {
+    const prefix = `${workflowId}:`;
+    const targets: Array<{ runId: string; nodeId: string }> = [];
+    for (const key of this.children.keys()) {
+      if (key.startsWith(prefix)) {
+        const parsed = parseStateKey(key);
+        targets.push({ runId: parsed.runId, nodeId: parsed.nodeId });
+      }
+    }
+    await Promise.all(
+      targets.map(({ runId, nodeId }) => this.stopNode(workflowId, nodeId, runId))
+    );
+  }
+
+  clearRunStates(workflowId: string, runId?: string): void {
+    const normalized = normalizeRunId(runId);
+    const prefix = `${workflowId}:${normalized}:`;
+    for (const key of Array.from(this.states.keys())) {
+      if (key.startsWith(prefix)) {
+        this.states.delete(key);
+      }
+    }
   }
 
   clearWorkflowStates(workflowId: string): void {
@@ -166,8 +278,8 @@ export class ExecutionEngine extends EventEmitter {
     const keys = Array.from(this.children.keys());
     await Promise.all(
       keys.map((key) => {
-        const sep = key.indexOf(':');
-        return this.stopNode(key.slice(0, sep), key.slice(sep + 1));
+        const { workflowId, runId, nodeId } = parseStateKey(key);
+        return this.stopNode(workflowId, nodeId, runId);
       })
     );
   }
@@ -177,6 +289,10 @@ export class ExecutionEngine extends EventEmitter {
     nodeId: string,
     options: RunNodeOptions = {}
   ): Promise<NodeRuntimeState> {
+    const runId = normalizeRunId(options.runId);
+    const publicRunId = runId === DEFAULT_RUN_ID ? undefined : runId;
+    const effectiveInputs = resolveWorkflowInputs(doc, options.inputs);
+
     const node = doc.nodes.find((n) => n.id === nodeId);
     if (!node) {
       throw new Error(`Node not found: ${nodeId}`);
@@ -185,6 +301,7 @@ export class ExecutionEngine extends EventEmitter {
     if (node.kind === 'root') {
       const rootState: NodeRuntimeState = {
         workflowId: doc.id,
+        ...(publicRunId ? { runId: publicRunId } : {}),
         nodeId: node.id,
         status: 'success',
         output: '',
@@ -205,6 +322,7 @@ export class ExecutionEngine extends EventEmitter {
     if (!manifest) {
       const missingState: NodeRuntimeState = {
         workflowId: doc.id,
+        ...(publicRunId ? { runId: publicRunId } : {}),
         nodeId: node.id,
         status: 'failed',
         output: '',
@@ -217,27 +335,37 @@ export class ExecutionEngine extends EventEmitter {
       return missingState;
     }
 
-    // Stop any previous active run on this node
-    await this.stopNode(doc.id, node.id);
+    // Stop any previous active run on this node in this run scope
+    await this.stopNode(doc.id, node.id, runId);
 
     const rawMergedParams: Record<string, unknown> = {
       ...node.params,
       ...(options.paramOverrides || {}),
     };
 
+    const scopedDoc = stripBlueprintResolvedContext(doc, runId);
     const effectiveDoc: WorkflowDocument = {
-      ...doc,
-      nodes: doc.nodes.map((n) =>
+      ...scopedDoc,
+      nodes: scopedDoc.nodes.map((n) =>
         n.id === node.id
           ? { ...n, params: rawMergedParams, resolvedContext: undefined }
           : n
       ),
     };
 
-    const liveStates = this.getWorkflowStates(doc.id);
+    const liveStates = this.getWorkflowStates(doc.id, runId);
     delete liveStates[node.id];
-    const context = resolveNodeContext(effectiveDoc, node.id, toolsById, true, liveStates);
-    const parentState = node.parentId ? this.getNodeState(doc.id, node.parentId) : undefined;
+    const context = resolveNodeContext(
+      effectiveDoc,
+      node.id,
+      toolsById,
+      true,
+      liveStates,
+      effectiveInputs
+    );
+    const parentState = node.parentId
+      ? this.getNodeState(doc.id, node.parentId, runId)
+      : undefined;
     const parentScope = {
       output: parentState?.output || '',
       outputFile: parentState?.outputFile || '',
@@ -253,6 +381,7 @@ export class ExecutionEngine extends EventEmitter {
         typeof v === 'string'
           ? renderTemplate(v, {
               params: {},
+              inputs: effectiveInputs,
               context,
               parent: parentScope,
               node: nodeScope,
@@ -260,46 +389,64 @@ export class ExecutionEngine extends EventEmitter {
           : v;
     }
 
-    const runDir = path.join(getRunsDir(), doc.id);
+    const runDir = getRunDir(doc.id, runId);
     ensureDir(runDir);
     const outputFile = path.join(runDir, `${node.id}.out`);
+    const logFile = path.join(runDir, `${node.id}.log`);
     const contextFile = path.join(runDir, `${node.id}.context.json`);
     fs.writeFileSync(outputFile, '', 'utf-8');
+    fs.writeFileSync(logFile, '', 'utf-8');
     fs.rmSync(contextFile, { force: true });
 
     const command = renderTemplate(manifest.command, {
       params: mergedParams,
+      inputs: effectiveInputs,
       context,
       parent: parentScope,
       node: nodeScope,
     });
 
     const cwd = context.cwd && fs.existsSync(context.cwd) ? context.cwd : process.cwd();
+    const initialResolvedTitle = computeNodeTitle(
+      manifest,
+      mergedParams,
+      context,
+      undefined,
+      undefined,
+      effectiveInputs
+    );
 
     return this.executeNodeCommand({
       doc,
+      runId,
       node,
       manifest,
       command,
       cwd,
       outputFile,
+      logFile,
       contextFile,
       mergedParams,
+      inputs: effectiveInputs,
       baseContext: context,
       parentOutputFile: parentState?.outputFile || '',
       initialOutput: '',
+      initialResolvedTitle,
     });
   }
 
   async assertCanFollowUp(
     doc: WorkflowDocument,
-    nodeId: string
+    nodeId: string,
+    options: { runId?: string; inputs?: Record<string, unknown> } = {}
   ): Promise<{
-    node: WorkflowDocument['nodes'][number];
+    node: WorkflowNode;
     manifest: ToolManifest;
     toolsById: Map<string, ToolManifest>;
     context: Record<string, string>;
   }> {
+    const runId = normalizeRunId(options.runId);
+    const effectiveInputs = resolveWorkflowInputs(doc, options.inputs);
     const node = doc.nodes.find((n) => n.id === nodeId);
     if (!node) {
       throw new Error(`Node not found: ${nodeId}`);
@@ -320,8 +467,16 @@ export class ExecutionEngine extends EventEmitter {
       throw new Error(`Tool "${manifest.id}" does not support follow-up input.`);
     }
 
-    const liveStates = this.getWorkflowStates(doc.id);
-    const context = resolveNodeContext(doc, node.id, toolsById, true, liveStates);
+    const scopedDoc = stripBlueprintResolvedContext(doc, runId);
+    const liveStates = this.getWorkflowStates(doc.id, runId);
+    const context = resolveNodeContext(
+      scopedDoc,
+      node.id,
+      toolsById,
+      true,
+      liveStates,
+      effectiveInputs
+    );
 
     const requiredKeys = manifest.followUp.requiresContext || [];
     const missing = requiredKeys.filter((k) => !context[k]);
@@ -335,21 +490,31 @@ export class ExecutionEngine extends EventEmitter {
   async followUpNode(
     doc: WorkflowDocument,
     nodeId: string,
-    rawInput: string
+    rawInput: string,
+    options: FollowUpNodeOptions = {}
   ): Promise<NodeRuntimeState> {
+    const runId = normalizeRunId(options.runId);
+    const publicRunId = runId === DEFAULT_RUN_ID ? undefined : runId;
+    const effectiveInputs = resolveWorkflowInputs(doc, options.inputs);
+
     const input = rawInput.trim();
     if (!input) {
       throw new Error('Follow-up input cannot be empty.');
     }
 
-    const { node, manifest, context } = await this.assertCanFollowUp(doc, nodeId);
+    const { node, manifest, context } = await this.assertCanFollowUp(doc, nodeId, {
+      runId,
+      inputs: effectiveInputs,
+    });
 
-    const prevState = this.getNodeState(doc.id, node.id);
+    const prevState = this.getNodeState(doc.id, node.id, runId);
     if (prevState?.status === 'running') {
       throw new Error('Node is currently running.');
     }
 
-    const parentState = node.parentId ? this.getNodeState(doc.id, node.parentId) : undefined;
+    const parentState = node.parentId
+      ? this.getNodeState(doc.id, node.parentId, runId)
+      : undefined;
     const parentScope = {
       output: parentState?.output || '',
       outputFile: parentState?.outputFile || '',
@@ -365,6 +530,7 @@ export class ExecutionEngine extends EventEmitter {
         typeof v === 'string'
           ? renderTemplate(v, {
               params: {},
+              inputs: effectiveInputs,
               context,
               parent: parentScope,
               node: nodeScope,
@@ -372,15 +538,17 @@ export class ExecutionEngine extends EventEmitter {
           : v;
     }
 
-    const runDir = path.join(getRunsDir(), doc.id);
+    const runDir = getRunDir(doc.id, runId);
     ensureDir(runDir);
     const outputFile = path.join(runDir, `${node.id}.out`);
+    const logFile = path.join(runDir, `${node.id}.log`);
     const contextFile = path.join(runDir, `${node.id}.context.json`);
     fs.writeFileSync(outputFile, '', 'utf-8');
     fs.rmSync(contextFile, { force: true });
 
     const command = renderTemplate(manifest.followUp!.command, {
       params: mergedParams,
+      inputs: effectiveInputs,
       context,
       parent: parentScope,
       node: nodeScope,
@@ -392,8 +560,14 @@ export class ExecutionEngine extends EventEmitter {
     const turnMarker = `${prevOutput ? (prevOutput.endsWith('\n') ? '\n' : '\n\n') : ''}› ${input}\n\n`;
     const initialOutput = (prevOutput + turnMarker).slice(-MAX_OUTPUT_CHARS);
 
+    if (!fs.existsSync(logFile) && prevOutput) {
+      fs.writeFileSync(logFile, prevOutput, 'utf-8');
+    }
+    fs.appendFileSync(logFile, turnMarker, 'utf-8');
+
     this.emitLog({
       workflowId: doc.id,
+      ...(publicRunId ? { runId: publicRunId } : {}),
       nodeId: node.id,
       stream: 'system',
       chunk: turnMarker,
@@ -401,67 +575,108 @@ export class ExecutionEngine extends EventEmitter {
     });
 
     const previousResolvedContext = {
-      ...(node.resolvedContext || {}),
+      ...(runId === DEFAULT_RUN_ID ? node.resolvedContext || {} : {}),
       ...(prevState?.resolvedContext || {}),
     };
 
-    return this.executeNodeCommand({
+    const outcome = await this.executeNodeCommand({
       doc,
+      runId,
       node,
       manifest,
       command,
       cwd,
       outputFile,
+      logFile,
       contextFile,
       mergedParams,
+      inputs: effectiveInputs,
       baseContext: context,
       parentOutputFile: parentState?.outputFile || '',
       initialOutput,
+      initialResolvedTitle: prevState?.resolvedTitle,
+      initialExternalUrl: prevState?.externalUrl,
       previousResolvedContext:
         Object.keys(previousResolvedContext).length > 0 ? previousResolvedContext : undefined,
       inputEnv: input,
       isFollowUp: true,
     });
+
+    if (outcome.status === 'success') {
+      if (node.pauseAfter) {
+        const pausedState: NodeRuntimeState = {
+          ...outcome,
+          status: 'waiting',
+          waitingReason: 'pause',
+        };
+        this.emitState(pausedState);
+        return pausedState;
+      }
+      if (options.continueOnSuccess !== false) {
+        const children = doc.nodes.filter((n) => n.parentId === node.id);
+        if (children.length > 0) {
+          await this.runChildren(doc, node.id, {
+            runId,
+            inputs: effectiveInputs,
+            keepDaemons: options.keepDaemons ?? true,
+          });
+        }
+      }
+    }
+
+    return outcome;
   }
 
   private executeNodeCommand(opts: {
     doc: WorkflowDocument;
-    node: WorkflowDocument['nodes'][number];
+    runId: string;
+    node: WorkflowNode;
     manifest: ToolManifest;
     command: string;
     cwd: string;
     outputFile: string;
+    logFile: string;
     contextFile: string;
     mergedParams: Record<string, unknown>;
+    inputs: Record<string, unknown>;
     baseContext: Record<string, string>;
     parentOutputFile: string;
     initialOutput: string;
+    initialResolvedTitle?: string;
+    initialExternalUrl?: string;
     previousResolvedContext?: Record<string, string>;
     inputEnv?: string;
     isFollowUp?: boolean;
   }): Promise<NodeRuntimeState> {
     const {
       doc,
+      runId,
       node,
       manifest,
       command,
       cwd,
       outputFile,
+      logFile,
       contextFile,
       mergedParams,
+      inputs,
       baseContext,
       parentOutputFile,
       initialOutput,
+      initialResolvedTitle,
+      initialExternalUrl,
       previousResolvedContext,
       inputEnv,
       isFollowUp,
     } = opts;
 
+    const publicRunId = runId === DEFAULT_RUN_ID ? undefined : runId;
     const shell = process.env.SHELL || '/bin/zsh';
     const awaitInputCodes = new Set(manifest.awaitInputExitCodes || []);
 
     const state: NodeRuntimeState = {
       workflowId: doc.id,
+      ...(publicRunId ? { runId: publicRunId } : {}),
       nodeId: node.id,
       status: 'running',
       command,
@@ -469,6 +684,9 @@ export class ExecutionEngine extends EventEmitter {
       startedAt: new Date().toISOString(),
       output: initialOutput,
       outputFile,
+      logFile,
+      ...(initialResolvedTitle ? { resolvedTitle: initialResolvedTitle } : {}),
+      ...(initialExternalUrl ? { externalUrl: initialExternalUrl } : {}),
       ...(previousResolvedContext ? { resolvedContext: { ...previousResolvedContext } } : {}),
     };
     this.emitState({ ...state });
@@ -479,6 +697,7 @@ export class ExecutionEngine extends EventEmitter {
         env: {
           ...process.env,
           TMIND_WORKFLOW_ID: doc.id,
+          ...(publicRunId ? { TMIND_RUN_ID: publicRunId } : {}),
           TMIND_NODE_ID: node.id,
           TMIND_PARENT_OUTPUT_FILE: parentOutputFile,
           TMIND_CONTEXT_FILE: contextFile,
@@ -488,7 +707,7 @@ export class ExecutionEngine extends EventEmitter {
         stdio: ['ignore', 'pipe', 'pipe'],
       });
 
-      const key = stateKey(doc.id, node.id);
+      const key = stateKey(doc.id, runId, node.id);
       this.children.set(key, child);
       state.pid = child.pid;
       this.emitState({ ...state });
@@ -508,7 +727,8 @@ export class ExecutionEngine extends EventEmitter {
           mergedParams,
           baseContext,
           stdoutText,
-          fileContext
+          fileContext,
+          inputs
         );
         const merged = {
           ...(previousResolvedContext || {}),
@@ -516,6 +736,33 @@ export class ExecutionEngine extends EventEmitter {
         };
         if (Object.keys(merged).length > 0) {
           state.resolvedContext = merged;
+        }
+
+        const parsedJson = stdoutText ? parseOutputJson(stdoutText) : undefined;
+        const computedTitle = computeNodeTitle(
+          manifest,
+          mergedParams,
+          { ...baseContext, ...merged },
+          undefined,
+          { raw: stdoutText, json: parsedJson, context: fileContext },
+          inputs
+        );
+        if (computedTitle) {
+          state.resolvedTitle = computedTitle;
+        }
+
+        const extUrl = extractExternalUrl(
+          manifest,
+          node,
+          mergedParams,
+          baseContext,
+          stdoutText,
+          fileContext,
+          inputs,
+          merged
+        );
+        if (extUrl) {
+          state.externalUrl = extUrl;
         }
       };
 
@@ -549,9 +796,11 @@ export class ExecutionEngine extends EventEmitter {
           fs.appendFileSync(outputFile, chunk, 'utf-8');
           stdoutText = (stdoutText + chunk).slice(-MAX_STDOUT_CHARS);
         }
+        fs.appendFileSync(logFile, chunk, 'utf-8');
         state.output = (state.output + chunk).slice(-MAX_OUTPUT_CHARS);
         this.emitLog({
           workflowId: doc.id,
+          ...(publicRunId ? { runId: publicRunId } : {}),
           nodeId: node.id,
           stream,
           chunk,
@@ -589,12 +838,15 @@ export class ExecutionEngine extends EventEmitter {
         if (state.status !== 'stopped') {
           if (code === 0) {
             state.status = 'success';
+            state.waitingReason = undefined;
             applyRuntimeProvides();
           } else if (code !== null && awaitInputCodes.has(code)) {
             state.status = 'waiting';
+            state.waitingReason = 'input';
             applyRuntimeProvides();
           } else {
             state.status = 'failed';
+            state.waitingReason = undefined;
           }
         }
         this.emitState({ ...state });
@@ -603,15 +855,21 @@ export class ExecutionEngine extends EventEmitter {
     });
   }
 
-  async runWorkflow(
+  private async runChildren(
     doc: WorkflowDocument,
-    options: RunWorkflowOptions = {}
-  ): Promise<RunWorkflowResult> {
-    const startId = options.fromNodeId || 'root';
+    parentId: string,
+    options: {
+      runId: string;
+      inputs: Record<string, unknown>;
+      paramOverridesByNode?: Record<string, Record<string, unknown>>;
+      keepDaemons?: boolean;
+    }
+  ): Promise<{ allOk: boolean; paused: boolean }> {
     let allOk = true;
+    let paused = false;
 
-    const runSubtree = async (parentId: string): Promise<void> => {
-      const children = doc.nodes.filter((n) => n.parentId === parentId);
+    const runSubtree = async (currParentId: string): Promise<void> => {
+      const children = doc.nodes.filter((n) => n.parentId === currParentId);
       if (children.length === 0) {
         return;
       }
@@ -620,8 +878,27 @@ export class ExecutionEngine extends EventEmitter {
       await Promise.all(
         children.map(async (child) => {
           const outcome = await this.runNode(doc, child.id, {
+            runId: options.runId,
+            inputs: options.inputs,
             paramOverrides: options.paramOverridesByNode?.[child.id],
           });
+
+          if (outcome.status === 'waiting') {
+            paused = true;
+            return;
+          }
+
+          if (outcome.status === 'success' && child.pauseAfter) {
+            const pausedState: NodeRuntimeState = {
+              ...outcome,
+              status: 'waiting',
+              waitingReason: 'pause',
+            };
+            this.emitState(pausedState);
+            paused = true;
+            return;
+          }
+
           const canContinue = outcome.status === 'success' || outcome.status === 'ready';
           if (!canContinue) {
             allOk = false;
@@ -632,6 +909,21 @@ export class ExecutionEngine extends EventEmitter {
       );
     };
 
+    await runSubtree(parentId);
+    return { allOk, paused };
+  }
+
+  async runWorkflow(
+    doc: WorkflowDocument,
+    options: RunWorkflowOptions = {}
+  ): Promise<RunWorkflowResult> {
+    const runId = normalizeRunId(options.runId);
+    const publicRunId = runId === DEFAULT_RUN_ID ? undefined : runId;
+    const effectiveInputs = resolveWorkflowInputs(doc, options.inputs);
+    const startId = options.fromNodeId || 'root';
+    let allOk = true;
+    let paused = false;
+
     const startNode = doc.nodes.find((n) => n.id === startId);
     if (!startNode) {
       throw new Error(`Start node not found: ${startId}`);
@@ -639,25 +931,133 @@ export class ExecutionEngine extends EventEmitter {
 
     if (startNode.kind === 'tool') {
       const outcome = await this.runNode(doc, startNode.id, {
+        runId,
+        inputs: effectiveInputs,
         paramOverrides: options.paramOverridesByNode?.[startNode.id],
       });
-      if (outcome.status === 'success' || outcome.status === 'ready') {
-        await runSubtree(startNode.id);
+      if (outcome.status === 'waiting') {
+        paused = true;
+      } else if (outcome.status === 'success' && startNode.pauseAfter) {
+        this.emitState({
+          ...outcome,
+          status: 'waiting',
+          waitingReason: 'pause',
+        });
+        paused = true;
+      } else if (outcome.status === 'success' || outcome.status === 'ready') {
+        const sub = await this.runChildren(doc, startNode.id, {
+          runId,
+          inputs: effectiveInputs,
+          paramOverridesByNode: options.paramOverridesByNode,
+          keepDaemons: options.keepDaemons,
+        });
+        allOk = allOk && sub.allOk;
+        paused = paused || sub.paused;
       } else {
         allOk = false;
       }
     } else {
-      await runSubtree(startNode.id);
+      const sub = await this.runChildren(doc, startNode.id, {
+        runId,
+        inputs: effectiveInputs,
+        paramOverridesByNode: options.paramOverridesByNode,
+        keepDaemons: options.keepDaemons,
+      });
+      allOk = allOk && sub.allOk;
+      paused = paused || sub.paused;
     }
 
     if (!options.keepDaemons) {
-      await this.stopWorkflow(doc.id);
+      await this.stopRun(doc.id, runId);
     }
 
+    const states = this.getWorkflowStates(doc.id, runId);
+    const status = computeRunStatus(doc, states);
     const result: RunWorkflowResult = {
       workflowId: doc.id,
+      ...(publicRunId ? { runId: publicRunId } : {}),
       ok: allOk,
-      states: this.getWorkflowStates(doc.id),
+      paused,
+      status,
+      states,
+    };
+    this.emit('workflow:done', result);
+    return result;
+  }
+
+  async continueFromNode(
+    doc: WorkflowDocument,
+    nodeId: string,
+    options: ContinueNodeOptions = {}
+  ): Promise<RunWorkflowResult> {
+    const runId = normalizeRunId(options.runId);
+    const publicRunId = runId === DEFAULT_RUN_ID ? undefined : runId;
+    const effectiveInputs = resolveWorkflowInputs(doc, options.inputs);
+
+    const node = doc.nodes.find((n) => n.id === nodeId);
+    if (!node) {
+      throw new Error(`Node not found: ${nodeId}`);
+    }
+
+    if (node.kind === 'root') {
+      return this.runWorkflow(doc, {
+        runId,
+        inputs: effectiveInputs,
+        fromNodeId: 'root',
+        keepDaemons: options.keepDaemons ?? true,
+      });
+    }
+
+    const current = this.getNodeState(doc.id, node.id, runId);
+
+    // If node hasn't succeeded/waited yet (idle/failed/stopped), run it first and continue downstream
+    if (
+      !current ||
+      current.status === 'idle' ||
+      current.status === 'failed' ||
+      current.status === 'stopped'
+    ) {
+      return this.runWorkflow(doc, {
+        runId,
+        inputs: effectiveInputs,
+        fromNodeId: node.id,
+        keepDaemons: options.keepDaemons ?? true,
+      });
+    }
+
+    if (current.status === 'running') {
+      throw new Error('Node is currently running.');
+    }
+
+    // Waiting node: confirm completion (e.g. user finished conversation externally) and run children
+    if (current.status === 'waiting') {
+      this.emitState({
+        ...current,
+        status: 'success',
+        waitingReason: undefined,
+        endedAt: new Date().toISOString(),
+      });
+    }
+
+    const sub = await this.runChildren(doc, node.id, {
+      runId,
+      inputs: effectiveInputs,
+      keepDaemons: options.keepDaemons ?? true,
+    });
+
+    if (options.keepDaemons === false) {
+      await this.stopRun(doc.id, runId);
+    }
+
+    const states = this.getWorkflowStates(doc.id, runId);
+    const status = computeRunStatus(doc, states);
+    const result: RunWorkflowResult = {
+      workflowId: doc.id,
+      ...(publicRunId ? { runId: publicRunId } : {}),
+      ok: sub.allOk,
+      paused: sub.paused,
+      status,
+      states,
     };
     this.emit('workflow:done', result);
     return result;

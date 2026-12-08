@@ -1,0 +1,310 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  ExecutionEngine,
+  RunStore,
+  ToolRegistry,
+  WorkflowStore,
+  createEmptyWorkflow,
+  renderTemplate,
+} from '../dist/index.js';
+
+function withTempHome(fn) {
+  const prevHome = process.env.TMIND_HOME;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmind-core-test-'));
+  process.env.TMIND_HOME = tmpDir;
+  return Promise.resolve()
+    .then(() => fn(tmpDir))
+    .finally(() => {
+      if (prevHome === undefined) {
+        delete process.env.TMIND_HOME;
+      } else {
+        process.env.TMIND_HOME = prevHome;
+      }
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    });
+}
+
+test('renderTemplate supports inputs scope and fallback chains', () => {
+  const rendered = renderTemplate('branch={{inputs.branch || params.branch}}', {
+    params: { branch: 'fallback' },
+    inputs: { branch: 'feat/multi-run' },
+    context: {},
+    parent: { output: '', outputFile: '' },
+    node: { id: 'n1', title: 'test' },
+  });
+  assert.equal(rendered, 'branch=feat/multi-run');
+});
+
+test('multi-round parallel runs are isolated and never pollute the workflow blueprint', async () => {
+  await withTempHome(async (tmpDir) => {
+    const registry = new ToolRegistry(tmpDir);
+    registry.installManifest({
+      id: 'fake-step',
+      name: 'Fake Step',
+      category: 'Test',
+      mode: 'oneshot',
+      provides: {
+        branch: '{{output.json.branch}}',
+        artifactUrl: '{{output.json.url}}',
+      },
+      externalUrl: '{{context.artifactUrl}}',
+      titleTemplate: '{{params.branch}}',
+      params: [{ key: 'branch', label: 'Branch', type: 'text', required: true }],
+      command:
+        'node -e "const b = process.argv[1]; console.log(JSON.stringify({ branch: b, url: \'https://example.test/threads/\' + b }));" {{shell:params.branch}}',
+    });
+
+    registry.installManifest({
+      id: 'fake-verify',
+      name: 'Verify',
+      category: 'Test',
+      mode: 'oneshot',
+      params: [{ key: 'tag', label: 'Tag', type: 'text' }],
+      command: 'printf "verified:%s:%s" {{shell:context.branch}} {{shell:params.tag}}',
+    });
+
+    const wfStore = new WorkflowStore();
+    const runStore = new RunStore();
+    const engine = new ExecutionEngine(registry);
+
+    const doc = createEmptyWorkflow('Iterative Pipeline');
+    doc.inputs = [
+      { key: 'branch', label: '分支', type: 'text', required: true },
+      { key: 'tag', label: '标签', type: 'text', default: 'v1' },
+    ];
+    doc.nodes.push(
+      {
+        id: 'n_step',
+        parentId: 'root',
+        kind: 'tool',
+        toolId: 'fake-step',
+        title: '{{inputs.branch}}',
+        params: { branch: '{{inputs.branch}}' },
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: 'n_verify',
+        parentId: 'n_step',
+        kind: 'tool',
+        toolId: 'fake-verify',
+        title: 'Verify',
+        params: { tag: '{{inputs.tag}}' },
+        createdAt: new Date().toISOString(),
+      }
+    );
+    wfStore.save(doc);
+
+    const runA = runStore.create(doc, { inputs: { branch: 'feat/alpha', tag: 'r1' } });
+    const runB = runStore.create(doc, { inputs: { branch: 'feat/beta', tag: 'r2' } });
+
+    assert.equal(runA.name, 'feat/alpha');
+    assert.equal(runB.name, 'feat/beta');
+
+    const [resA, resB] = await Promise.all([
+      engine.runWorkflow(doc, { runId: runA.id, inputs: runA.inputs, keepDaemons: true }),
+      engine.runWorkflow(doc, { runId: runB.id, inputs: runB.inputs, keepDaemons: true }),
+    ]);
+
+    assert.equal(resA.ok, true);
+    assert.equal(resA.status, 'success');
+    assert.equal(resA.states.n_step.resolvedTitle, 'feat/alpha');
+    assert.equal(resA.states.n_step.externalUrl, 'https://example.test/threads/feat/alpha');
+    assert.equal(resA.states.n_verify.output.trim(), 'verified:feat/alpha:r1');
+
+    assert.equal(resB.ok, true);
+    assert.equal(resB.status, 'success');
+    assert.equal(resB.states.n_step.resolvedTitle, 'feat/beta');
+    assert.equal(resB.states.n_step.externalUrl, 'https://example.test/threads/feat/beta');
+    assert.equal(resB.states.n_verify.output.trim(), 'verified:feat/beta:r2');
+
+    // Blueprint remains untouched
+    const reloadedDoc = wfStore.load(doc.id);
+    assert.equal(reloadedDoc.nodes.find((n) => n.id === 'n_step').title, '{{inputs.branch}}');
+    assert.equal(reloadedDoc.nodes.find((n) => n.id === 'n_step').resolvedContext, undefined);
+  });
+});
+
+test('pauseAfter pauses run with externalUrl and continueFromNode runs downstream after restart', async () => {
+  await withTempHome(async (tmpDir) => {
+    const registry = new ToolRegistry(tmpDir);
+    registry.installManifest({
+      id: 'agent-step',
+      name: 'Agent Task',
+      category: 'AI',
+      mode: 'oneshot',
+      provides: {
+        sessionLink: '{{output.context.sessionLink}}',
+      },
+      command:
+        'node -e "const fs=require(\'fs\'); fs.writeFileSync(process.env.TMIND_CONTEXT_FILE, JSON.stringify({ sessionLink: \'https://app.t3.codes/threads/env/t-99\' })); console.log(\'agent done\');"',
+    });
+    registry.installManifest({
+      id: 'downstream-step',
+      name: 'Downstream',
+      category: 'Test',
+      mode: 'oneshot',
+      command: 'printf "after:%s" {{shell:context.sessionLink}}',
+    });
+
+    const wfStore = new WorkflowStore();
+    const runStore = new RunStore();
+    const engine1 = new ExecutionEngine(registry);
+
+    const doc = createEmptyWorkflow('External Review Pipeline');
+    doc.nodes.push(
+      {
+        id: 'n_agent',
+        parentId: 'root',
+        kind: 'tool',
+        toolId: 'agent-step',
+        title: 'Agent Task',
+        params: {},
+        pauseAfter: true,
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: 'n_down',
+        parentId: 'n_agent',
+        kind: 'tool',
+        toolId: 'downstream-step',
+        title: 'Downstream',
+        params: {},
+        createdAt: new Date().toISOString(),
+      }
+    );
+    wfStore.save(doc);
+
+    const run = runStore.create(doc, { name: 'Round 1' });
+    const firstResult = await engine1.runWorkflow(doc, {
+      runId: run.id,
+      inputs: run.inputs,
+      keepDaemons: true,
+    });
+
+    assert.equal(firstResult.ok, true);
+    assert.equal(firstResult.paused, true);
+    assert.equal(firstResult.status, 'waiting');
+    assert.equal(firstResult.states.n_agent.status, 'waiting');
+    assert.equal(firstResult.states.n_agent.waitingReason, 'pause');
+    // Generic fallback URL detection works even without manifest.externalUrl
+    assert.equal(
+      firstResult.states.n_agent.externalUrl,
+      'https://app.t3.codes/threads/env/t-99'
+    );
+    assert.equal(firstResult.states.n_down, undefined);
+
+    // Save to disk and simulate server restart with brand new ExecutionEngine
+    run.states = firstResult.states;
+    run.status = firstResult.status;
+    runStore.save(run);
+
+    const reloadedRun = runStore.load(doc.id, run.id, { normalizeDeadActive: true, doc });
+    assert.equal(reloadedRun.status, 'waiting');
+    assert.equal(reloadedRun.states.n_agent.status, 'waiting');
+    assert.equal(reloadedRun.states.n_agent.output.trim(), 'agent done');
+
+    const engine2 = new ExecutionEngine(registry);
+    engine2.hydrateRunStates(doc.id, reloadedRun.id, reloadedRun.states);
+
+    const continued = await engine2.continueFromNode(doc, 'n_agent', {
+      runId: reloadedRun.id,
+      inputs: reloadedRun.inputs,
+      keepDaemons: true,
+    });
+
+    assert.equal(continued.ok, true);
+    assert.equal(continued.paused, false);
+    assert.equal(continued.status, 'success');
+    assert.equal(continued.states.n_agent.status, 'success');
+    assert.equal(continued.states.n_down.status, 'success');
+    assert.equal(
+      continued.states.n_down.output.trim(),
+      'after:https://app.t3.codes/threads/env/t-99'
+    );
+  });
+});
+
+test('awaitInputExitCodes pauses run and followUpNode auto-continues downstream upon success', async () => {
+  await withTempHome(async (tmpDir) => {
+    const registry = new ToolRegistry(tmpDir);
+    registry.installManifest({
+      id: 'interactive-tool',
+      name: 'Interactive',
+      category: 'AI',
+      mode: 'oneshot',
+      provides: {
+        ticketId: '{{output.context.ticketId}}',
+      },
+      awaitInputExitCodes: [2],
+      followUp: {
+        requiresContext: ['ticketId'],
+        command:
+          'printf "reply:%s:%s" {{shell:context.ticketId}} {{shell:input}}',
+      },
+      command:
+        'node -e "const fs=require(\'fs\'); fs.writeFileSync(process.env.TMIND_CONTEXT_FILE, JSON.stringify({ ticketId: \'T-42\' })); console.log(\'Need clarification\'); process.exit(2);"',
+    });
+    registry.installManifest({
+      id: 'post-step',
+      name: 'Post Step',
+      category: 'Test',
+      mode: 'oneshot',
+      command: 'printf "post:%s" {{shell:context.ticketId}}',
+    });
+
+    const wfStore = new WorkflowStore();
+    const runStore = new RunStore();
+    const engine = new ExecutionEngine(registry);
+
+    const doc = createEmptyWorkflow('Interactive Pipeline');
+    doc.nodes.push(
+      {
+        id: 'n_ask',
+        parentId: 'root',
+        kind: 'tool',
+        toolId: 'interactive-tool',
+        title: 'Interactive',
+        params: {},
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: 'n_post',
+        parentId: 'n_ask',
+        kind: 'tool',
+        toolId: 'post-step',
+        title: 'Post Step',
+        params: {},
+        createdAt: new Date().toISOString(),
+      }
+    );
+    wfStore.save(doc);
+
+    const run = runStore.create(doc, { name: 'Interactive #1' });
+    const res = await engine.runWorkflow(doc, {
+      runId: run.id,
+      inputs: run.inputs,
+      keepDaemons: true,
+    });
+    assert.equal(res.paused, true);
+    assert.equal(res.status, 'waiting');
+    assert.equal(res.states.n_ask.status, 'waiting');
+    assert.equal(res.states.n_post, undefined);
+
+    await engine.followUpNode(doc, 'n_ask', 'proceed', {
+      runId: run.id,
+      inputs: run.inputs,
+      continueOnSuccess: true,
+      keepDaemons: true,
+    });
+
+    const finalStates = engine.getWorkflowStates(doc.id, run.id);
+    assert.equal(finalStates.n_ask.status, 'success');
+    assert.match(finalStates.n_ask.output, /reply:T-42:proceed/);
+    assert.equal(finalStates.n_post.status, 'success');
+    assert.equal(finalStates.n_post.output.trim(), 'post:T-42');
+  });
+});

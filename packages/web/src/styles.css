@@ -243,6 +243,14 @@ button {
   color: var(--accent);
 }
 
+.dropdown-option-lead {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
 .dropdown-option-label {
   min-width: 0;
   flex: 1;
@@ -403,6 +411,18 @@ button {
   border-color: var(--accent);
 }
 
+.mind-node.is-waiting {
+  border-color: rgba(0, 113, 227, 0.36);
+}
+
+.mind-node-pause {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  opacity: 0.72;
+}
+
 .mind-node.is-root {
   background: var(--text-primary);
   color: #ffffff;
@@ -517,6 +537,11 @@ button {
   color: var(--danger);
 }
 
+.node-action-btn.accent:hover {
+  background: rgba(0, 113, 227, 0.08);
+  color: var(--accent);
+}
+
 /* Hide React Flow handles visually while keeping edge attachment clean */
 .react-flow__handle {
   width: 8px;
@@ -577,6 +602,10 @@ button {
 
 .context-menu-item.is-danger {
   color: var(--danger);
+}
+
+.context-menu-item.is-accent {
+  color: var(--accent);
 }
 
 .context-menu-item.is-danger.is-focused {
@@ -682,6 +711,10 @@ button {
   max-width: 360px;
 }
 
+.modal-panel--wide {
+  max-width: 520px;
+}
+
 .confirm-target {
   font-size: 16px;
   font-weight: 500;
@@ -714,10 +747,96 @@ button {
   gap: 8px;
 }
 
+.field-label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 24px;
+}
+
 .field-label {
   font-size: 14px;
   font-weight: 500;
   color: var(--text-secondary);
+}
+
+.input-chip-list {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.input-chip {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.input-chip:hover {
+  background: var(--bg-hover);
+  color: var(--accent);
+}
+
+.input-mono {
+  font-family: var(--font-mono);
+}
+
+.inputs-editor-list {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+}
+
+.inputs-editor-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.inputs-editor-item .node-action-btn {
+  opacity: 0;
+  transition: opacity 140ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.inputs-editor-item:hover .node-action-btn,
+.inputs-editor-item:focus-within .node-action-btn {
+  opacity: 1;
+}
+
+.inputs-editor-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.inputs-editor-row .text-input {
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+}
+
+.inputs-editor-type {
+  width: 124px;
+  flex-shrink: 0;
+}
+
+.inputs-editor-bool-default {
+  flex: 1;
+  min-width: 0;
+  padding: 0 4px;
+}
+
+.inputs-editor-required {
+  flex-shrink: 0;
+  padding: 0 4px;
 }
 
 .field-row {
@@ -860,6 +979,27 @@ button {
   flex: 1;
   color: var(--text-secondary);
   font-size: 14px;
+}
+
+.drawer-continue-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.drawer-continue-bar .icon-btn {
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+}
+
+.drawer-continue-bar .icon-btn:hover {
+  background: var(--bg-hover);
+}
+
+.drawer-continue-bar .primary-btn {
+  flex: 1;
 }
 
 .drawer-composer {

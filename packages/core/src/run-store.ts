@@ -1,0 +1,285 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { ensureDir, getRunsDir } from './paths.js';
+import { createId, resolveWorkflowInputs } from './workflow-store.js';
+import type {
+  NodeRuntimeState,
+  RunStatus,
+  WorkflowDocument,
+  WorkflowRun,
+  WorkflowRunSummary,
+} from './types.js';
+
+const MAX_LOADED_OUTPUT_CHARS = 200_000;
+
+function isSafeId(id: string): boolean {
+  return Boolean(id) && !id.includes('/') && !id.includes('\\') && id !== '.' && id !== '..';
+}
+
+export function getWorkflowRunsDir(workflowId: string): string {
+  return path.join(getRunsDir(), workflowId);
+}
+
+export function getRunDir(workflowId: string, runId?: string): string {
+  if (!runId || runId === 'default') {
+    return path.join(getRunsDir(), workflowId);
+  }
+  return path.join(getRunsDir(), workflowId, runId);
+}
+
+export function computeRunStatus(
+  doc: WorkflowDocument | undefined,
+  states: Record<string, NodeRuntimeState>
+): RunStatus {
+  const toolNodes = doc ? doc.nodes.filter((n) => n.kind === 'tool') : [];
+  const relevantStates =
+    toolNodes.length > 0
+      ? toolNodes.map((n) => states[n.id]).filter((s): s is NodeRuntimeState => Boolean(s))
+      : Object.values(states);
+
+  if (relevantStates.some((s) => s.status === 'running')) {
+    return 'running';
+  }
+  if (relevantStates.some((s) => s.status === 'waiting')) {
+    return 'waiting';
+  }
+  if (relevantStates.some((s) => s.status === 'failed')) {
+    return 'failed';
+  }
+  if (relevantStates.some((s) => s.status === 'stopped')) {
+    return 'stopped';
+  }
+  if (relevantStates.some((s) => s.status === 'ready')) {
+    return 'ready';
+  }
+  if (toolNodes.length > 0) {
+    const allCompleted = toolNodes.every((n) => {
+      const st = states[n.id]?.status;
+      return st === 'success' || st === 'ready';
+    });
+    if (allCompleted) {
+      return 'success';
+    }
+    if (relevantStates.length > 0) {
+      return 'stopped';
+    }
+    return 'running';
+  }
+  return 'success';
+}
+
+export function deriveRunName(
+  doc: WorkflowDocument,
+  inputs: Record<string, unknown>,
+  existingCount: number,
+  explicitName?: string
+): string {
+  if (explicitName?.trim()) {
+    return explicitName.trim();
+  }
+
+  for (const field of doc.inputs || []) {
+    const val = inputs[field.key];
+    if (typeof val === 'string' && val.trim()) {
+      const cleaned = val.trim().replace(/\s+/g, ' ');
+      return cleaned.length > 36 ? `${cleaned.slice(0, 36)}…` : cleaned;
+    }
+  }
+
+  for (const val of Object.values(inputs)) {
+    if (typeof val === 'string' && val.trim()) {
+      const cleaned = val.trim().replace(/\s+/g, ' ');
+      return cleaned.length > 36 ? `${cleaned.slice(0, 36)}…` : cleaned;
+    }
+  }
+
+  return `#${existingCount + 1}`;
+}
+
+export function toRunSummary(run: WorkflowRun): WorkflowRunSummary {
+  return {
+    id: run.id,
+    workflowId: run.workflowId,
+    name: run.name,
+    status: run.status,
+    inputs: run.inputs,
+    createdAt: run.createdAt,
+    updatedAt: run.updatedAt,
+    startedAt: run.startedAt,
+    ...(run.endedAt ? { endedAt: run.endedAt } : {}),
+  };
+}
+
+function hydrateStateOutput(state: NodeRuntimeState): NodeRuntimeState {
+  const candidates = [state.logFile, state.outputFile].filter(
+    (p): p is string => Boolean(p && fs.existsSync(p))
+  );
+  for (const filePath of candidates) {
+    try {
+      const raw = fs.readFileSync(filePath, 'utf-8');
+      if (raw) {
+        return {
+          ...state,
+          output: raw.slice(-MAX_LOADED_OUTPUT_CHARS),
+        };
+      }
+    } catch {
+      // ignore unreadable log file
+    }
+  }
+  return state;
+}
+
+export class RunStore {
+  private getRunFilePath(workflowId: string, runId: string): string {
+    return path.join(getRunDir(workflowId, runId), 'run.json');
+  }
+
+  list(workflowId: string, activeRunIds?: Set<string>): WorkflowRunSummary[] {
+    if (!isSafeId(workflowId)) return [];
+    const dir = getWorkflowRunsDir(workflowId);
+    if (!fs.existsSync(dir)) {
+      return [];
+    }
+
+    const runs: WorkflowRunSummary[] = [];
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const runFile = path.join(dir, entry.name, 'run.json');
+      if (!fs.existsSync(runFile)) continue;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(runFile, 'utf-8')) as WorkflowRun;
+        if (!parsed || !parsed.id || parsed.workflowId !== workflowId) continue;
+        let status = parsed.status;
+        if (
+          activeRunIds &&
+          !activeRunIds.has(parsed.id) &&
+          (status === 'running' || status === 'ready')
+        ) {
+          status = 'stopped';
+        }
+        runs.push({
+          ...toRunSummary(parsed),
+          status,
+        });
+      } catch {
+        // ignore corrupted run files
+      }
+    }
+
+    return runs.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  load(
+    workflowId: string,
+    runId: string,
+    options: { normalizeDeadActive?: boolean; doc?: WorkflowDocument } = {}
+  ): WorkflowRun | undefined {
+    if (!isSafeId(workflowId) || !isSafeId(runId)) return undefined;
+    const runFile = this.getRunFilePath(workflowId, runId);
+    if (!fs.existsSync(runFile)) {
+      return undefined;
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(runFile, 'utf-8')) as WorkflowRun;
+      if (!parsed || !parsed.id) return undefined;
+
+      const hydratedStates: Record<string, NodeRuntimeState> = {};
+      let mutated = false;
+      for (const [nodeId, rawState] of Object.entries(parsed.states || {})) {
+        let next = hydrateStateOutput(rawState);
+        if (
+          options.normalizeDeadActive &&
+          (next.status === 'running' || next.status === 'ready')
+        ) {
+          next = {
+            ...next,
+            status: 'stopped',
+            endedAt: next.endedAt || new Date().toISOString(),
+          };
+          mutated = true;
+        }
+        hydratedStates[nodeId] = next;
+      }
+
+      const nextStatus = mutated
+        ? computeRunStatus(options.doc, hydratedStates)
+        : options.normalizeDeadActive &&
+            (parsed.status === 'running' || parsed.status === 'ready')
+          ? 'stopped'
+          : parsed.status;
+
+      return {
+        ...parsed,
+        status: nextStatus,
+        states: hydratedStates,
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  create(
+    doc: WorkflowDocument,
+    options: { name?: string; inputs?: Record<string, unknown> } = {}
+  ): WorkflowRun {
+    const now = new Date().toISOString();
+    const resolvedInputs = resolveWorkflowInputs(doc, options.inputs);
+    const existing = this.list(doc.id);
+    const run: WorkflowRun = {
+      version: 1,
+      id: createId('run'),
+      workflowId: doc.id,
+      name: deriveRunName(doc, resolvedInputs, existing.length, options.name),
+      status: 'running',
+      inputs: resolvedInputs,
+      createdAt: now,
+      updatedAt: now,
+      startedAt: now,
+      states: {},
+    };
+    return this.save(run);
+  }
+
+  save(run: WorkflowRun): WorkflowRun {
+    const dir = getRunDir(run.workflowId, run.id);
+    ensureDir(dir);
+    const updated: WorkflowRun = {
+      ...run,
+      updatedAt: new Date().toISOString(),
+    };
+
+    // Strip bulky output when persisted in logFile so run.json stays small and fast
+    const compactStates: Record<string, NodeRuntimeState> = {};
+    for (const [nodeId, st] of Object.entries(updated.states || {})) {
+      const hasLogOnDisk = Boolean(
+        (st.logFile && fs.existsSync(st.logFile)) ||
+          (st.outputFile && fs.existsSync(st.outputFile))
+      );
+      compactStates[nodeId] = hasLogOnDisk ? { ...st, output: '' } : st;
+    }
+
+    const toDisk: WorkflowRun = {
+      ...updated,
+      states: compactStates,
+    };
+    fs.writeFileSync(
+      this.getRunFilePath(updated.workflowId, updated.id),
+      `${JSON.stringify(toDisk, null, 2)}\n`,
+      'utf-8'
+    );
+    return updated;
+  }
+
+  delete(workflowId: string, runId: string): boolean {
+    if (!isSafeId(workflowId) || !isSafeId(runId) || runId === 'default') {
+      return false;
+    }
+    const dir = getRunDir(workflowId, runId);
+    if (!fs.existsSync(dir)) {
+      return false;
+    }
+    fs.rmSync(dir, { recursive: true, force: true });
+    return true;
+  }
+}

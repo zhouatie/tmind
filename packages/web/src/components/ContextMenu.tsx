@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { InstalledTool, WorkflowNode } from '../types';
+import type { InstalledTool, NodeRunStatus, ToolParamField, WorkflowNode } from '../types';
 import { formatToolMeta, renderCommandPreview } from '../preview';
 import { Icon } from './Icon';
 
@@ -11,9 +11,14 @@ interface Point {
 type PrimaryMenuItem =
   | { kind: 'install-tools'; id: string }
   | { kind: 'category'; id: string; category: string; items: InstalledTool[] }
+  | { kind: 'edit-inputs'; id: string }
+  | { kind: 'start-run'; id: string }
+  | { kind: 'continue'; id: string }
+  | { kind: 'external'; id: string }
   | { kind: 'edit'; id: string }
   | { kind: 'stop'; id: string }
   | { kind: 'run'; id: string }
+  | { kind: 'toggle-pause'; id: string }
   | { kind: 'delete'; id: string };
 
 function cross(o: Point, a: Point, b: Point): number {
@@ -43,14 +48,24 @@ export interface ContextMenuProps {
   y: number;
   targetNode: WorkflowNode;
   parentContext?: Record<string, string>;
+  workflowInputs?: ToolParamField[];
+  inputValues?: Record<string, unknown>;
   tools: InstalledTool[];
+  nodeStatus?: NodeRunStatus;
+  hasChildren?: boolean;
+  externalUrl?: string;
   isRunning: boolean;
   canEditNode?: boolean;
   openedByKeyboard?: boolean;
   onSelectTool: (tool: InstalledTool) => void;
   onEditNode?: (node: WorkflowNode) => void;
+  onEditInputs?: () => void;
+  onStartRun?: () => void;
   onRunNode: (nodeId: string) => void;
+  onContinueNode?: (nodeId: string) => void;
   onStopNode: (nodeId: string) => void;
+  onTogglePauseAfter?: (node: WorkflowNode) => void;
+  onOpenExternal?: (url: string) => void;
   onDeleteNode: (nodeId: string) => void;
   onOpenToolsModal: () => void;
   onClose: () => void;
@@ -61,14 +76,24 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   y,
   targetNode,
   parentContext,
+  workflowInputs,
+  inputValues,
   tools,
+  nodeStatus = 'idle',
+  hasChildren = false,
+  externalUrl,
   isRunning,
   canEditNode,
   openedByKeyboard = false,
   onSelectTool,
   onEditNode,
+  onEditInputs,
+  onStartRun,
   onRunNode,
+  onContinueNode,
   onStopNode,
+  onTogglePauseAfter,
+  onOpenExternal,
   onDeleteNode,
   onOpenToolsModal,
   onClose,
@@ -104,7 +129,30 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       }
     }
 
+    if (targetNode.kind === 'root') {
+      if (onEditInputs) {
+        items.push({ kind: 'edit-inputs', id: 'edit-inputs' });
+      }
+      if (onStartRun) {
+        items.push({ kind: 'start-run', id: 'start-run' });
+      }
+    }
+
     if (targetNode.kind === 'tool') {
+      const canContinue =
+        nodeStatus !== 'running' &&
+        Boolean(onContinueNode) &&
+        (nodeStatus === 'waiting' ||
+          ((nodeStatus === 'success' || nodeStatus === 'ready') && hasChildren) ||
+          nodeStatus === 'failed' ||
+          nodeStatus === 'stopped');
+
+      if (canContinue) {
+        items.push({ kind: 'continue', id: 'continue' });
+      }
+      if (externalUrl && onOpenExternal) {
+        items.push({ kind: 'external', id: 'external' });
+      }
       if (canEditNode && onEditNode) {
         items.push({ kind: 'edit', id: 'edit' });
       }
@@ -113,10 +161,27 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       } else {
         items.push({ kind: 'run', id: 'run' });
       }
+      if (onTogglePauseAfter) {
+        items.push({ kind: 'toggle-pause', id: 'toggle-pause' });
+      }
       items.push({ kind: 'delete', id: 'delete' });
     }
     return items;
-  }, [categories, targetNode.kind, canEditNode, onEditNode, isRunning]);
+  }, [
+    categories,
+    targetNode.kind,
+    nodeStatus,
+    hasChildren,
+    externalUrl,
+    canEditNode,
+    onEditNode,
+    onEditInputs,
+    onStartRun,
+    onContinueNode,
+    onOpenExternal,
+    onTogglePauseAfter,
+    isRunning,
+  ]);
 
   const [activeCategory, setActiveCategory] = useState<string | null>(null);
   const [focusedColumn, setFocusedColumn] = useState<'primary' | 'sub'>('primary');
@@ -277,6 +342,24 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             setSubIndex(0);
           }
           break;
+        case 'edit-inputs':
+          onEditInputs?.();
+          onClose();
+          break;
+        case 'start-run':
+          onStartRun?.();
+          onClose();
+          break;
+        case 'continue':
+          onContinueNode?.(targetNode.id);
+          onClose();
+          break;
+        case 'external':
+          if (externalUrl) {
+            onOpenExternal?.(externalUrl);
+          }
+          onClose();
+          break;
         case 'edit':
           onEditNode?.(targetNode);
           onClose();
@@ -287,6 +370,10 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           break;
         case 'run':
           onRunNode(targetNode.id);
+          onClose();
+          break;
+        case 'toggle-pause':
+          onTogglePauseAfter?.(targetNode);
           onClose();
           break;
         case 'delete':
@@ -302,9 +389,15 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       openCategoryNow,
       onClose,
       onOpenToolsModal,
+      onEditInputs,
+      onStartRun,
+      onContinueNode,
+      onOpenExternal,
+      externalUrl,
       onEditNode,
       onStopNode,
       onRunNode,
+      onTogglePauseAfter,
       onDeleteNode,
       targetNode,
     ]
@@ -631,11 +724,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   const firstToolActionIndex = useMemo(
     () =>
       primaryItems.findIndex(
-        (item) =>
-          item.kind === 'edit' ||
-          item.kind === 'stop' ||
-          item.kind === 'run' ||
-          item.kind === 'delete'
+        (item) => item.kind !== 'category' && item.kind !== 'install-tools'
       ),
     [primaryItems]
   );
@@ -646,8 +735,17 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   );
 
   const previewCommand = useMemo(
-    () => (previewTool ? renderCommandPreview(previewTool.manifest, parentContext) : ''),
-    [previewTool, parentContext]
+    () =>
+      previewTool
+        ? renderCommandPreview(
+            previewTool.manifest,
+            parentContext,
+            undefined,
+            workflowInputs,
+            inputValues
+          )
+        : '',
+    [previewTool, parentContext, workflowInputs, inputValues]
   );
 
   return (
@@ -720,22 +818,51 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           }
 
           const iconName =
-            item.kind === 'edit'
-              ? 'edit'
-              : item.kind === 'stop'
-                ? 'stop'
-                : item.kind === 'run'
-                  ? 'play'
-                  : 'trash';
+            item.kind === 'edit-inputs'
+              ? 'settings'
+              : item.kind === 'start-run'
+                ? 'play'
+                : item.kind === 'continue'
+                  ? 'continue'
+                  : item.kind === 'external'
+                    ? 'external'
+                    : item.kind === 'edit'
+                      ? 'edit'
+                      : item.kind === 'stop'
+                        ? 'stop'
+                        : item.kind === 'run'
+                          ? 'play'
+                          : item.kind === 'toggle-pause'
+                            ? 'pause'
+                            : 'trash';
           const label =
-            item.kind === 'edit'
-              ? '编辑'
-              : item.kind === 'stop'
-                ? '停止'
-                : item.kind === 'run'
-                  ? '执行'
-                  : '删除';
+            item.kind === 'edit-inputs'
+              ? '配置输入'
+              : item.kind === 'start-run'
+                ? '新一轮'
+                : item.kind === 'continue'
+                  ? nodeStatus === 'waiting'
+                    ? hasChildren
+                      ? '完成并继续'
+                      : '标记完成'
+                    : nodeStatus === 'success' || nodeStatus === 'ready'
+                      ? '继续下游'
+                      : '从此继续'
+                  : item.kind === 'external'
+                    ? '外部打开'
+                    : item.kind === 'edit'
+                      ? '编辑'
+                      : item.kind === 'stop'
+                        ? '停止'
+                        : item.kind === 'run'
+                          ? '执行'
+                          : item.kind === 'toggle-pause'
+                            ? targetNode.pauseAfter
+                              ? '取消暂停点'
+                              : '执行后暂停'
+                            : '删除';
           const isDanger = item.kind === 'delete';
+          const isAccent = item.kind === 'continue' && nodeStatus === 'waiting';
 
           return (
             <React.Fragment key={item.id}>
@@ -745,14 +872,20 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                   primaryItemRefs.current[idx] = el;
                 }}
                 type="button"
-                className={`context-menu-item ${isDanger ? 'is-danger' : ''} ${stateClass}`}
+                className={`context-menu-item ${isDanger ? 'is-danger' : ''} ${isAccent ? 'is-accent' : ''} ${stateClass}`}
                 onMouseEnter={(e) => handleNonCategoryEnter(idx, e)}
                 onClick={() => activatePrimaryItem(idx)}
               >
                 <span className="context-menu-item-left">
                   <Icon
                     name={iconName}
-                    color={isDanger ? '#D70015' : isFocused ? '#0071E3' : undefined}
+                    color={
+                      isDanger
+                        ? '#D70015'
+                        : isAccent || isFocused
+                          ? '#0071E3'
+                          : undefined
+                    }
                   />
                   <span className="context-menu-item-label">{label}</span>
                 </span>

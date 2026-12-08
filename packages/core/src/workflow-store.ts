@@ -2,11 +2,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { ensureDir, getRunsDir, getTemplatesDir, getWorkflowsDir } from './paths.js';
-import { hasOutputPlaceholder, parseOutputJson, renderTemplate } from './template.js';
+import {
+  hasInputPlaceholder,
+  hasOutputPlaceholder,
+  parseOutputJson,
+  renderTemplate,
+  type TemplateOutputScope,
+} from './template.js';
 import type {
   NodeRuntimeState,
   TemplateDocument,
   ToolManifest,
+  ToolParamField,
   WorkflowDocument,
   WorkflowNode,
 } from './types.js';
@@ -46,12 +53,119 @@ function getRuntimeStateForNode(
   return runtimeStates[nodeId];
 }
 
+export function resolveWorkflowInputs(
+  doc: WorkflowDocument,
+  provided?: Record<string, unknown>
+): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const field of doc.inputs || []) {
+    if (field.default !== undefined) {
+      result[field.key] = field.default;
+    } else if (field.type === 'boolean') {
+      result[field.key] = false;
+    }
+  }
+  if (provided) {
+    for (const [k, v] of Object.entries(provided)) {
+      if (v !== undefined) {
+        result[k] = v;
+      }
+    }
+  }
+  return result;
+}
+
+export function computeNodeTitle(
+  manifest: ToolManifest,
+  params: Record<string, unknown>,
+  context: Record<string, string>,
+  explicitTitle?: string,
+  output?: TemplateOutputScope,
+  inputs?: Record<string, unknown>
+): string {
+  if (explicitTitle?.trim()) {
+    return explicitTitle.trim();
+  }
+  if (manifest.titleTemplate) {
+    const rendered = renderTemplate(manifest.titleTemplate, {
+      params,
+      inputs,
+      context,
+      parent: { output: '', outputFile: '' },
+      node: { id: '', title: manifest.name },
+      output,
+    })
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (rendered) {
+      const maxLen = manifest.titleTemplate.includes('basename:') ? 120 : 42;
+      return rendered.length > maxLen ? `${rendered.slice(0, maxLen)}…` : rendered;
+    }
+  }
+  return manifest.name;
+}
+
+const LAUNCHABLE_URL_RE = /^(?:https?|t3|vscode|cursor|idea|raycast|slack|linear):\/\/\S+$/i;
+
+export function isLaunchableUrl(value: unknown): value is string {
+  return typeof value === 'string' && LAUNCHABLE_URL_RE.test(value.trim());
+}
+
+export function extractExternalUrl(
+  manifest: ToolManifest,
+  node: WorkflowNode,
+  params: Record<string, unknown>,
+  context: Record<string, string>,
+  rawStdout: string = '',
+  fileContext?: Record<string, string>,
+  inputs?: Record<string, unknown>,
+  resolvedContext?: Record<string, string>
+): string | undefined {
+  const mergedContext = {
+    ...context,
+    ...(fileContext || {}),
+    ...(resolvedContext || {}),
+  };
+
+  if (manifest.externalUrl) {
+    const parsedJson = rawStdout ? parseOutputJson(rawStdout) : undefined;
+    const rendered = renderTemplate(manifest.externalUrl, {
+      params,
+      inputs,
+      context: mergedContext,
+      parent: { output: '', outputFile: '' },
+      node: { id: node.id, title: node.title },
+      output: { raw: rawStdout, json: parsedJson, context: fileContext },
+    }).trim();
+    if (isLaunchableUrl(rendered)) {
+      return rendered;
+    }
+  }
+
+  // Generic fallback: inspect this node's own resolved/file context for launchable URLs
+  const ownContext = { ...(fileContext || {}), ...(resolvedContext || {}) };
+  const entries = Object.entries(ownContext);
+  for (const [k, v] of entries) {
+    if (/(?:url|link)/i.test(k) && isLaunchableUrl(v)) {
+      return v.trim();
+    }
+  }
+  for (const [, v] of entries) {
+    if (isLaunchableUrl(v)) {
+      return v.trim();
+    }
+  }
+
+  return undefined;
+}
+
 export function resolveNodeContext(
   doc: WorkflowDocument,
   targetNodeId: string,
   toolsById: Map<string, ToolManifest>,
   includeSelf: boolean = true,
-  runtimeStates?: Record<string, NodeRuntimeState> | Map<string, NodeRuntimeState>
+  runtimeStates?: Record<string, NodeRuntimeState> | Map<string, NodeRuntimeState>,
+  inputs?: Record<string, unknown>
 ): Record<string, string> {
   const byId = new Map(doc.nodes.map((n) => [n.id, n]));
   const chain: WorkflowNode[] = [];
@@ -91,9 +205,25 @@ export function resolveNodeContext(
     if (!manifest?.provides) {
       continue;
     }
+
+    const resolvedParams: Record<string, unknown> = {};
+    for (const [pk, pv] of Object.entries(node.params)) {
+      resolvedParams[pk] =
+        typeof pv === 'string'
+          ? renderTemplate(pv, {
+              params: {},
+              inputs,
+              context,
+              parent: { output: '', outputFile: '' },
+              node: { id: node.id, title: node.title },
+            })
+          : pv;
+    }
+
     for (const [key, tpl] of Object.entries(manifest.provides)) {
       const rendered = renderTemplate(tpl, {
-        params: node.params,
+        params: resolvedParams,
+        inputs,
         context,
         parent: { output: '', outputFile: '' },
         node: { id: node.id, title: node.title },
@@ -111,9 +241,10 @@ export function resolveNodeCapabilities(
   doc: WorkflowDocument,
   targetNodeId: string,
   toolsById: Map<string, ToolManifest>,
-  runtimeStates?: Record<string, NodeRuntimeState> | Map<string, NodeRuntimeState>
+  runtimeStates?: Record<string, NodeRuntimeState> | Map<string, NodeRuntimeState>,
+  inputs?: Record<string, unknown>
 ): Set<string> {
-  const context = resolveNodeContext(doc, targetNodeId, toolsById, true, runtimeStates);
+  const context = resolveNodeContext(doc, targetNodeId, toolsById, true, runtimeStates, inputs);
   const caps = new Set<string>(
     Object.entries(context)
       .filter(([, v]) => Boolean(v))
@@ -127,8 +258,19 @@ export function resolveNodeCapabilities(
       const manifest = toolsById.get(cursor.toolId);
       if (manifest?.provides) {
         for (const [key, tpl] of Object.entries(manifest.provides)) {
-          if (hasOutputPlaceholder(tpl)) {
+          if (hasOutputPlaceholder(tpl) || hasInputPlaceholder(tpl)) {
             caps.add(key);
+          } else {
+            // If provide references a param whose value contains {{inputs.*}}, treat capability as available
+            const refsInputParam = Object.entries(cursor.params).some(
+              ([pk, pv]) =>
+                typeof pv === 'string' &&
+                hasInputPlaceholder(pv) &&
+                tpl.includes(`params.${pk}`)
+            );
+            if (refsInputParam) {
+              caps.add(key);
+            }
           }
         }
       }
@@ -145,7 +287,8 @@ export function extractRuntimeProvides(
   params: Record<string, unknown>,
   baseContext: Record<string, string>,
   rawStdout: string,
-  fileContext?: Record<string, string>
+  fileContext?: Record<string, string>,
+  inputs?: Record<string, unknown>
 ): Record<string, string> {
   const workingContext: Record<string, string> = { ...baseContext };
   const resolved: Record<string, string> = {};
@@ -169,6 +312,7 @@ export function extractRuntimeProvides(
   for (const [key, tpl] of Object.entries(manifest.provides)) {
     const rendered = renderTemplate(tpl, {
       params,
+      inputs,
       context: workingContext,
       parent: { output: '', outputFile: '' },
       node: { id: node.id, title: node.title },
@@ -276,6 +420,7 @@ export class WorkflowStore {
       id: createId('wf'),
       name,
       updatedAt: now,
+      ...(source.inputs?.length ? { inputs: cloneInputs(source.inputs) } : {}),
       nodes: clonedNodes,
     });
   }
@@ -297,6 +442,14 @@ export class WorkflowStore {
   }
 }
 
+function cloneInputs(inputs?: ToolParamField[]): ToolParamField[] {
+  if (!Array.isArray(inputs)) return [];
+  return inputs.map((field) => ({
+    ...field,
+    ...(field.options ? { options: field.options.map((o) => ({ ...o })) } : {}),
+  }));
+}
+
 function cloneNodesWithFreshIds(
   nodes: WorkflowNode[],
   rootTitle: string,
@@ -316,6 +469,7 @@ function cloneNodesWithFreshIds(
     toolId: n.toolId,
     title: n.kind === 'root' ? rootTitle : n.title,
     params: n.kind === 'root' || clearParams ? {} : { ...n.params },
+    ...(n.pauseAfter ? { pauseAfter: true } : {}),
     ...(clearRuntimeContext || clearParams || !n.resolvedContext
       ? {}
       : { resolvedContext: { ...n.resolvedContext } }),
@@ -372,6 +526,7 @@ export class TemplateStore {
       id: createId('tpl'),
       name,
       updatedAt: now,
+      ...(workflow.inputs?.length ? { inputs: cloneInputs(workflow.inputs) } : {}),
       nodes: cloneNodesWithFreshIds(workflow.nodes, name, Boolean(options.clearParams)),
     };
     ensureDir(getTemplatesDir());
@@ -399,6 +554,7 @@ export class TemplateStore {
       id: createId('wf'),
       name,
       updatedAt: now,
+      ...(tpl.inputs?.length ? { inputs: cloneInputs(tpl.inputs) } : {}),
       nodes: cloneNodesWithFreshIds(tpl.nodes, name, false),
     });
   }

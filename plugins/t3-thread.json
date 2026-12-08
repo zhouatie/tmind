@@ -10,6 +10,7 @@
     "t3ThreadId": "{{output.context.t3ThreadId}}",
     "t3ThreadLink": "{{output.context.t3ThreadLink}}"
   },
+  "externalUrl": "{{context.t3ThreadLink}}",
   "titleTemplate": "{{params.prompt}}",
   "params": [
     {

@@ -76,6 +76,10 @@ export function validateToolManifest(raw: unknown): ToolManifest {
             Object.entries(obj.provides as Record<string, unknown>).map(([k, v]) => [k, String(v)])
           )
         : undefined,
+    externalUrl:
+      typeof obj.externalUrl === 'string' && obj.externalUrl.trim()
+        ? obj.externalUrl.trim()
+        : undefined,
     titleTemplate: typeof obj.titleTemplate === 'string' ? obj.titleTemplate : undefined,
     params: Array.isArray(obj.params) ? (obj.params as ToolManifest['params']) : [],
     command: obj.command,

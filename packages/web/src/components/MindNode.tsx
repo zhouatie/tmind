@@ -4,10 +4,42 @@ import type { MindNodeData } from '../layout';
 import { Icon } from './Icon';
 
 export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, selected }) => {
-  const { node, tool, runtime, onOpenMenu, onRun, onStop, onDelete } = data;
+  const {
+    node,
+    displayTitle,
+    hasChildren,
+    tool,
+    runtime,
+    onOpenMenu,
+    onRun,
+    onContinue,
+    onStop,
+    onDelete,
+    onOpenExternal,
+    onEditInputs,
+    onStartRun,
+  } = data;
   const isRoot = node.kind === 'root';
   const status = runtime?.status || 'idle';
   const isActive = status === 'running' || status === 'ready';
+  const isRunning = status === 'running';
+  const isWaiting = status === 'waiting';
+  const externalUrl = runtime?.externalUrl;
+  const showContinue =
+    !isRoot &&
+    !isRunning &&
+    (isWaiting ||
+      ((status === 'success' || status === 'ready') && hasChildren) ||
+      status === 'failed' ||
+      status === 'stopped');
+
+  const continueTitle = isWaiting
+    ? hasChildren
+      ? '完成并继续下游'
+      : '标记完成'
+    : status === 'success' || status === 'ready'
+      ? '继续下游'
+      : '从此继续';
 
   const handleContextMenu = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -23,7 +55,7 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
 
   return (
     <div
-      className={`mind-node ${isRoot ? 'is-root' : ''} ${selected ? 'is-selected' : ''}`}
+      className={`mind-node ${isRoot ? 'is-root' : ''} ${selected ? 'is-selected' : ''} ${isWaiting ? 'is-waiting' : ''}`}
       data-node-id={node.id}
       onContextMenu={handleContextMenu}
     >
@@ -34,7 +66,13 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
         color={isRoot ? '#FFFFFF' : '#181818'}
       />
 
-      <span className="mind-node-title">{node.title}</span>
+      <span className="mind-node-title">{displayTitle}</span>
+
+      {!isRoot && node.pauseAfter && (
+        <span className="mind-node-pause" title="执行后暂停">
+          <Icon name="pause" color="#6A6A6A" />
+        </span>
+      )}
 
       {!isRoot && status !== 'idle' && <span className={`status-dot ${status}`} />}
 
@@ -47,6 +85,61 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
         >
           <Icon name="add" />
         </button>
+
+        {isRoot && (
+          <>
+            <button
+              type="button"
+              className="node-action-btn"
+              title="配置输入"
+              onClick={(e) => {
+                e.stopPropagation();
+                onEditInputs();
+              }}
+            >
+              <Icon name="settings" />
+            </button>
+            <button
+              type="button"
+              className="node-action-btn accent"
+              title="开始新一轮"
+              onClick={(e) => {
+                e.stopPropagation();
+                onStartRun();
+              }}
+            >
+              <Icon name="play" color="#0071E3" />
+            </button>
+          </>
+        )}
+
+        {!isRoot && externalUrl && (
+          <button
+            type="button"
+            className="node-action-btn"
+            title="外部打开"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenExternal(externalUrl);
+            }}
+          >
+            <Icon name="external" />
+          </button>
+        )}
+
+        {showContinue && (
+          <button
+            type="button"
+            className={`node-action-btn ${isWaiting ? 'accent' : ''}`}
+            title={continueTitle}
+            onClick={(e) => {
+              e.stopPropagation();
+              onContinue(node.id);
+            }}
+          >
+            <Icon name="continue" color={isWaiting ? '#0071E3' : undefined} />
+          </button>
+        )}
 
         {!isRoot && !isActive && (
           <button

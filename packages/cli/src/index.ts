@@ -6,6 +6,7 @@ import { execFile } from 'node:child_process';
 import { Command } from 'commander';
 import {
   ExecutionEngine,
+  RunStore,
   TemplateStore,
   ToolRegistry,
   WorkflowStore,
@@ -32,6 +33,20 @@ function openBrowser(url: string): void {
   } else {
     execFile('xdg-open', [url], () => {});
   }
+}
+
+function parseInputArgs(entries: string[]): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const item of entries) {
+    const eqIndex = item.indexOf('=');
+    if (eqIndex <= 0) continue;
+    const key = item.slice(0, eqIndex).trim();
+    const val = item.slice(eqIndex + 1);
+    if (key) {
+      result[key] = val;
+    }
+  }
+  return result;
 }
 
 function parseSetOverrides(entries: string[]): Record<string, Record<string, unknown>> {
@@ -100,12 +115,24 @@ program
   .command('run <workflow>')
   .description('Execute a saved workflow headlessly in the terminal')
   .option('--from <nodeId>', 'Start execution from a specific node ID')
-  .option('--set <node.param=value>', 'Override a node parameter', (v, prev: string[]) => [...prev, v], [] as string[])
+  .option('--name <runName>', 'Optional label for this run round')
+  .option(
+    '--input <key=value>',
+    'Provide a workflow input value (repeatable)',
+    (v, prev: string[]) => [...prev, v],
+    [] as string[]
+  )
+  .option(
+    '--set <node.param=value>',
+    'Override a node parameter',
+    (v, prev: string[]) => [...prev, v],
+    [] as string[]
+  )
   .option('--keep-alive', 'Keep daemon processes alive until Ctrl+C', false)
   .action(
     async (
       workflowRef: string,
-      opts: { from?: string; set: string[]; keepAlive: boolean }
+      opts: { from?: string; name?: string; input: string[]; set: string[]; keepAlive: boolean }
     ) => {
       const store = new WorkflowStore();
       const doc = store.load(workflowRef);
@@ -115,8 +142,12 @@ program
       }
 
       const registry = new ToolRegistry(process.cwd());
+      const runStore = new RunStore();
       const engine = new ExecutionEngine(registry);
       const nodeTitleById = new Map(doc.nodes.map((n) => [n.id, n.title]));
+
+      const inputs = parseInputArgs(opts.input);
+      const run = runStore.create(doc, { name: opts.name, inputs });
 
       let cleaningUp = false;
       const cleanup = async () => {
@@ -140,14 +171,15 @@ program
 
       const startedNodes = new Set<string>();
       engine.on('node:state', (state: NodeRuntimeState) => {
-        const title = nodeTitleById.get(state.nodeId) || state.nodeId;
+        const title = state.resolvedTitle || nodeTitleById.get(state.nodeId) || state.nodeId;
         if (state.status === 'running' && !startedNodes.has(state.nodeId)) {
           startedNodes.add(state.nodeId);
           console.log(`[${title}] start: ${state.command || ''}`);
         } else if (state.status === 'ready') {
           console.log(`[${title}] ready (pid=${state.pid})`);
         } else if (state.status === 'waiting') {
-          console.log(`[${title}] waiting for input`);
+          const suffix = state.externalUrl ? ` (${state.externalUrl})` : '';
+          console.log(`[${title}] waiting${suffix}`);
         } else if (state.status === 'success') {
           console.log(`[${title}] success`);
         } else if (state.status === 'failed') {
@@ -167,10 +199,24 @@ program
 
       const overrides = parseSetOverrides(opts.set);
       const result = await engine.runWorkflow(doc, {
+        runId: run.id,
+        inputs: run.inputs,
         fromNodeId: opts.from,
         paramOverridesByNode: overrides,
         keepDaemons: opts.keepAlive,
       });
+
+      run.states = result.states;
+      run.status = result.status;
+      if (result.status !== 'waiting' && result.status !== 'running' && result.status !== 'ready') {
+        run.endedAt = new Date().toISOString();
+      }
+      runStore.save(run);
+
+      if (result.paused) {
+        console.log(`Run ${run.id} (${run.name}) is waiting. Resume it in tmind UI.`);
+        process.exit(0);
+      }
 
       if (opts.keepAlive) {
         console.log('Workflow finished. Daemons remain active (Ctrl+C to stop).');
