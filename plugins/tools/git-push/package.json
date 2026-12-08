@@ -1,0 +1,15 @@
+{
+  "name": "git-push-cli",
+  "version": "0.1.0",
+  "description": "Standalone CLI to push local Git branches to a remote repository with upstream tracking, safe force-with-lease, tags, and structured JSON output.",
+  "type": "module",
+  "bin": {
+    "git-push-cli": "./bin/git-push-cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

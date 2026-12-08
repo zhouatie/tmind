@@ -63,7 +63,7 @@
 | | 工作流保存与模板复用 | 支持将当前画布另存为工作流或存为模板；支持快速切换工作流、从模板新建工作流 |
 | | 实时输出抽屉 | 按需展开查看选中节点的实时输出、编辑参数、重跑、停止 |
 | | 工具管理面板 | 查看已安装工具状态、从本地路径安装工具、执行 CLI 安装命令、卸载工具 |
-| **内置通用插件** | `plugins/`（与核心解耦） | 提供 `project-dir`、`git-worktree`、`git-commit`、`git-merge`、`node-service`、`shell-command`、`t3-thread` 等内置插件清单供安装使用 |
+| **内置通用插件** | `plugins/`（与核心解耦） | 提供 `project-dir`、`git-worktree`、`git-commit`、`git-merge`、`git-push`、`node-service`、`shell-command`、`t3-thread` 等内置插件清单供安装使用 |
 
 ---
 

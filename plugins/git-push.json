@@ -1,0 +1,138 @@
+{
+  "id": "git-push",
+  "name": "Git 推送远程",
+  "description": "将本地分支推送到远程仓库，支持自动建立上游跟踪、安全强推、推送标签及无新提交跳过",
+  "category": "工作区",
+  "icon": "upload",
+  "mode": "oneshot",
+  "applicableParents": ["capability:cwd", "*"],
+  "provides": {
+    "cwd": "{{output.json.cwd}}",
+    "branch": "{{output.json.branch}}",
+    "repoRoot": "{{output.json.repoRoot}}",
+    "commit": "{{output.json.commit}}",
+    "remote": "{{output.json.remote}}",
+    "remoteBranch": "{{output.json.remoteBranch}}"
+  },
+  "externalUrl": "{{output.json.pullRequestUrl || output.json.remoteWebUrl}}",
+  "titleTemplate": "{{output.json.branch || params.branch || context.branch || '当前分支'}} → {{output.json.remoteTarget || params.remote || 'origin'}}",
+  "params": [
+    {
+      "key": "remote",
+      "label": "远程仓库",
+      "type": "text",
+      "required": false,
+      "placeholder": "留空自动识别（默认 origin）"
+    },
+    {
+      "key": "branch",
+      "label": "本地分支",
+      "type": "text",
+      "required": false,
+      "placeholder": "留空推送当前所在分支"
+    },
+    {
+      "key": "remoteBranch",
+      "label": "远程分支",
+      "type": "text",
+      "required": false,
+      "placeholder": "留空与本地分支同名"
+    },
+    {
+      "key": "setUpstream",
+      "label": "自动建立上游跟踪 (-u)",
+      "type": "boolean",
+      "required": false,
+      "default": true
+    },
+    {
+      "key": "forceMode",
+      "label": "强制推送",
+      "type": "select",
+      "required": false,
+      "default": "none",
+      "advanced": true,
+      "options": [
+        {
+          "label": "常规推送（安全）",
+          "value": "none"
+        },
+        {
+          "label": "安全强推 (--force-with-lease)",
+          "value": "force-with-lease"
+        },
+        {
+          "label": "强制覆盖 (--force)",
+          "value": "force"
+        }
+      ]
+    },
+    {
+      "key": "tags",
+      "label": "推送标签",
+      "type": "select",
+      "required": false,
+      "default": "none",
+      "advanced": true,
+      "options": [
+        {
+          "label": "不推送标签",
+          "value": "none"
+        },
+        {
+          "label": "跟随可达附注标签 (--follow-tags)",
+          "value": "follow"
+        },
+        {
+          "label": "推送全部本地标签 (--tags)",
+          "value": "all"
+        }
+      ]
+    },
+    {
+      "key": "ifUpToDate",
+      "label": "无新提交时",
+      "type": "select",
+      "required": false,
+      "default": "skip",
+      "advanced": true,
+      "options": [
+        {
+          "label": "跳过并继续",
+          "value": "skip"
+        },
+        {
+          "label": "报错中断",
+          "value": "fail"
+        }
+      ]
+    },
+    {
+      "key": "noVerify",
+      "label": "跳过 pre-push 钩子",
+      "type": "boolean",
+      "required": false,
+      "default": false,
+      "advanced": true
+    },
+    {
+      "key": "dryRun",
+      "label": "仅演练 (--dry-run)",
+      "type": "boolean",
+      "required": false,
+      "default": false,
+      "advanced": true
+    },
+    {
+      "key": "repoPath",
+      "label": "仓库目录",
+      "type": "directory",
+      "required": false,
+      "placeholder": "留空继承上游目录",
+      "advanced": true
+    }
+  ],
+  "command": "REPO_DIR={{shell:params.repoPath || shell:context.cwd}}; [ -n \"$REPO_DIR\" ] || REPO_DIR=\"$PWD\"; set -- push --repo \"$REPO_DIR\"; if [ -z {{shell:params.repoPath}} ] && [ -n {{shell:context.repoRoot}} ]; then set -- \"$@\" --repo-root {{shell:context.repoRoot}}; fi; if [ -n {{shell:params.remote}} ]; then set -- \"$@\" --remote {{shell:params.remote}}; fi; if [ -n {{shell:params.branch}} ]; then set -- \"$@\" --branch {{shell:params.branch}}; fi; if [ -n {{shell:params.remoteBranch}} ]; then set -- \"$@\" --remote-branch {{shell:params.remoteBranch}}; fi; if [ {{shell:params.setUpstream}} = \"false\" ]; then set -- \"$@\" --no-set-upstream; else set -- \"$@\" --set-upstream; fi; if [ -n {{shell:params.forceMode}} ] && [ {{shell:params.forceMode}} != \"none\" ]; then set -- \"$@\" --force-mode {{shell:params.forceMode}}; fi; if [ -n {{shell:params.tags}} ] && [ {{shell:params.tags}} != \"none\" ]; then set -- \"$@\" --tags {{shell:params.tags}}; fi; if [ -n {{shell:params.ifUpToDate}} ]; then set -- \"$@\" --if-up-to-date {{shell:params.ifUpToDate}}; fi; if [ {{shell:params.noVerify}} = \"true\" ]; then set -- \"$@\" --no-verify; fi; if [ {{shell:params.dryRun}} = \"true\" ]; then set -- \"$@\" --dry-run; fi; git-push-cli \"$@\"",
+  "checkCommand": "which git-push-cli && which git",
+  "installCommand": "if [ -d ./plugins/tools/git-push ]; then npm install -g ./plugins/tools/git-push; else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/git-push' >&2; exit 1; fi"
+}
