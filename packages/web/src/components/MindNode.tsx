@@ -14,6 +14,7 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     displayTitle,
     displayDetail,
     hasChildren,
+    layoutDirection,
     tool,
     runtime,
     rootParams,
@@ -38,6 +39,7 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     onClickRootParam,
   } = data;
   const isRoot = node.kind === 'root';
+  const isVertical = layoutDirection === 'vertical';
   const visibleRootParams = isRoot && rootParams ? rootParams.slice(0, 5) : [];
   const hiddenRootParams =
     isRoot && rootParams && rootParams.length > 5 ? rootParams.slice(5) : [];
@@ -97,13 +99,15 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
           ? 'is-param-dimmed'
           : '';
 
+  const hasDetail = !isRoot && Boolean(displayDetail);
+
   const nodePill = (
     <div
-      className={`mind-node ${isRoot ? 'is-root' : ''} ${selected ? 'is-selected' : ''} ${isMultiSelected ? 'is-multi-selected' : ''} ${isWaiting ? 'is-waiting' : ''} ${paramRoleClass}`}
+      className={`mind-node ${isRoot ? 'is-root' : ''} ${isVertical ? 'is-vertical' : ''} ${hasDetail ? 'has-detail' : ''} ${selected ? 'is-selected' : ''} ${isMultiSelected ? 'is-multi-selected' : ''} ${isWaiting ? 'is-waiting' : ''} ${paramRoleClass}`}
       data-node-id={node.id}
       onContextMenu={handleContextMenu}
     >
-      {!isRoot && <Handle type="target" position={Position.Left} />}
+      {!isRoot && <Handle type="target" position={isVertical ? Position.Top : Position.Left} />}
 
       <Icon
         name={isRoot ? 'hierarchy' : tool?.icon || 'command'}
@@ -111,8 +115,10 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
       />
 
       <span className="mind-node-label">
-        <span className="mind-node-title">{displayTitle}</span>
-        {!isRoot && displayDetail && (
+        <span className="mind-node-title" title={displayTitle}>
+          {displayTitle}
+        </span>
+        {hasDetail && (
           <span className="mind-node-detail" title={displayDetail}>
             {displayDetail}
           </span>
@@ -250,13 +256,13 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
         )}
       </div>
 
-      <Handle type="source" position={Position.Right} />
+      <Handle type="source" position={isVertical ? Position.Bottom : Position.Right} />
     </div>
   );
 
   if (isRoot && visibleRootParams.length > 0) {
     return (
-      <div className="mind-node-root-wrap">
+      <div className={`mind-node-root-wrap ${isVertical ? 'is-vertical' : ''}`}>
         <div
           className="root-inputs-anchor"
           onClick={(e) => {

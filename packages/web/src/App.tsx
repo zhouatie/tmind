@@ -5,20 +5,33 @@ import {
   SelectionMode,
   useReactFlow,
   useStoreApi,
+  useUpdateNodeInternals,
   type NodeMouseHandler,
   type OnNodesChange,
+  type Viewport,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import { api } from './api';
 import {
   buildMindmapGraph,
   findNextMindmapNode,
+  findPrimaryActiveNodeId,
   isToolApplicableClient,
+  recommendLayoutDirection,
   resolveClientNodeContext,
+  type LayoutDirection,
+  type MindNodeData,
   type NavDirection,
   type NodeParamHighlightRole,
 } from './layout';
 import { resolveNodeDisplay } from './node-display';
+import {
+  computeGraphBounds,
+  computeSmartViewport,
+  MIN_OVERVIEW_ZOOM,
+  readLayoutDirectionPreference,
+  writeLayoutDirectionPreference,
+} from './canvas-viewport';
 import type {
   GlobalRunItem,
   InstalledTool,
@@ -96,8 +109,11 @@ const nodeTypes = {
   mindNode: MindNode,
 };
 
-const FIT_VIEW_OPTIONS = { padding: 0.35, maxZoom: 1 };
 const BLUEPRINT_VIEW_VALUE = '__blueprint__';
+
+function resolveWorkflowLayoutDirection(doc: WorkflowDocument): LayoutDirection {
+  return readLayoutDirectionPreference(doc.id) ?? recommendLayoutDirection(doc);
+}
 
 interface ContextMenuState {
   x: number;
@@ -126,7 +142,8 @@ interface EditingNodeState {
 }
 
 const WorkspaceCanvas: React.FC = () => {
-  const { fitView, getViewport, setViewport } = useReactFlow();
+  const { getViewport, setViewport } = useReactFlow();
+  const updateNodeInternals = useUpdateNodeInternals();
   const store = useStoreApi();
 
   const [workflows, setWorkflows] = useState<WorkflowDocument[]>([]);
@@ -168,6 +185,22 @@ const WorkspaceCanvas: React.FC = () => {
   const [deletingWorkflowBusy, setDeletingWorkflowBusy] = useState(false);
   const [deleteWorkflowError, setDeleteWorkflowError] = useState<string | null>(null);
   const [fontsReady, setFontsReady] = useState(false);
+  const [layoutDirection, setLayoutDirection] = useState<LayoutDirection>('horizontal');
+  const [currentZoom, setCurrentZoom] = useState<number>(1);
+  const [isOverviewMode, setIsOverviewMode] = useState<boolean>(false);
+  const [isViewportInteracting, setIsViewportInteracting] = useState<boolean>(false);
+
+  const canvasStageRef = useRef<HTMLDivElement>(null);
+  const layoutDirectionRef = useRef<LayoutDirection>(layoutDirection);
+  layoutDirectionRef.current = layoutDirection;
+  const isOverviewModeRef = useRef<boolean>(isOverviewMode);
+  isOverviewModeRef.current = isOverviewMode;
+  const viewportTimerRef = useRef<number | null>(null);
+  const dockActiveTimerRef = useRef<number | null>(null);
+  const lastAutoFocusedActiveNodeIdRef = useRef<string | null>(null);
+  const graphNodesRef = useRef<Array<{ id: string; position: { x: number; y: number }; data: MindNodeData }>>([]);
+  const primaryActiveNodeIdRef = useRef<string | null>(null);
+  const selectedNodeRef = useRef<WorkflowNode | null>(null);
 
   const activeWorkflowIdRef = useRef<string | null>(null);
   activeWorkflowIdRef.current = activeWorkflow?.id ?? null;
@@ -212,6 +245,12 @@ const WorkspaceCanvas: React.FC = () => {
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
+      if (viewportTimerRef.current !== null) {
+        window.clearTimeout(viewportTimerRef.current);
+      }
+      if (dockActiveTimerRef.current !== null) {
+        window.clearTimeout(dockActiveTimerRef.current);
+      }
     };
   }, []);
 
@@ -244,6 +283,106 @@ const WorkspaceCanvas: React.FC = () => {
     () => (activeRunId ? activeRun?.states || {} : blueprintStates),
     [activeRunId, activeRun, blueprintStates]
   );
+
+  const primaryActiveNodeId = useMemo(
+    () => findPrimaryActiveNodeId(activeWorkflow, states),
+    [activeWorkflow, states]
+  );
+  primaryActiveNodeIdRef.current = primaryActiveNodeId;
+
+  const applySmartViewport = useCallback(
+    (
+      mode: 'smart' | 'overview' = 'smart',
+      options: { duration?: number; focusNodeId?: string | null } = {}
+    ) => {
+      const stageEl = canvasStageRef.current;
+      if (!stageEl) return;
+      const rect = stageEl.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+
+      const rawNodes = graphNodesRef.current;
+      if (rawNodes.length === 0) return;
+
+      const nodeLookup = store.getState().nodeLookup;
+      const enriched = rawNodes.map((n) => {
+        const existing = nodeLookup.get(n.id)?.measured ?? measuredByIdRef.current.get(n.id);
+        return {
+          ...n,
+          measured:
+            existing && existing.width && existing.height
+              ? { width: existing.width, height: existing.height }
+              : undefined,
+        };
+      });
+
+      const bounds = computeGraphBounds(enriched);
+      if (!bounds) return;
+
+      const targetFocusId =
+        options.focusNodeId !== undefined
+          ? options.focusNodeId
+          : mode === 'smart'
+            ? primaryActiveNodeIdRef.current
+            : null;
+
+      let focusRect: { x: number; y: number; width: number; height: number } | null = null;
+      if (targetFocusId) {
+        const targetNode = enriched.find((n) => n.id === targetFocusId);
+        if (targetNode) {
+          focusRect = {
+            x: targetNode.position.x,
+            y: targetNode.position.y,
+            width: targetNode.measured?.width ?? targetNode.data.estimatedWidth ?? 160,
+            height: targetNode.measured?.height ?? targetNode.data.estimatedHeight ?? 42,
+          };
+        }
+      }
+
+      const result = computeSmartViewport(
+        bounds,
+        { width: rect.width, height: rect.height },
+        {
+          direction: layoutDirectionRef.current,
+          mode,
+          focusRect,
+        }
+      );
+
+      setCurrentZoom(result.zoom);
+      setIsOverviewMode(mode === 'overview' && result.isOverflowing);
+      void setViewport(
+        { x: result.x, y: result.y, zoom: result.zoom },
+        { duration: options.duration ?? 200 }
+      );
+    },
+    [setViewport, store]
+  );
+
+  const scheduleSmartViewport = useCallback(
+    (
+      mode: 'smart' | 'overview' = 'smart',
+      options: { duration?: number; focusNodeId?: string | null; delayMs?: number } = {}
+    ) => {
+      if (viewportTimerRef.current !== null) {
+        window.clearTimeout(viewportTimerRef.current);
+      }
+      viewportTimerRef.current = window.setTimeout(() => {
+        viewportTimerRef.current = null;
+        applySmartViewport(mode, {
+          duration: options.duration ?? 200,
+          focusNodeId: options.focusNodeId,
+        });
+      }, options.delayMs ?? 50);
+    },
+    [applySmartViewport]
+  );
+
+  const applyWorkflowLayoutDirection = useCallback((doc: WorkflowDocument) => {
+    const nextDir = resolveWorkflowLayoutDirection(doc);
+    measuredByIdRef.current.clear();
+    layoutDirectionRef.current = nextDir;
+    setLayoutDirection(nextDir);
+  }, []);
 
   const toolsById = useMemo(
     () => new Map(tools.map((t) => [t.manifest.id, t.manifest])),
@@ -291,6 +430,7 @@ const WorkspaceCanvas: React.FC = () => {
   const loadWorkflowById = useCallback(
     async (id: string, options: { autoSelectActiveRun?: boolean } = {}) => {
       const res = await api.getWorkflow(id);
+      applyWorkflowLayoutDirection(res.workflow);
       setActiveWorkflow(res.workflow);
       setBlueprintStates(res.states);
       setRuns(res.runs);
@@ -313,7 +453,7 @@ const WorkspaceCanvas: React.FC = () => {
         }
       }
     },
-    []
+    [applyWorkflowLayoutDirection]
   );
 
   const syncWorkflowsAfterChange = useCallback(async () => {
@@ -340,10 +480,7 @@ const WorkspaceCanvas: React.FC = () => {
       if (next) {
         activeWorkflowIdRef.current = next.id;
         await loadWorkflowById(next.id, { autoSelectActiveRun: true });
-        window.setTimeout(
-          () => void fitView({ padding: 0.35, maxZoom: 1, duration: 200 }),
-          40
-        );
+        scheduleSmartViewport('smart', { duration: 200 });
       } else {
         setActiveWorkflow(null);
         setBlueprintStates({});
@@ -352,7 +489,7 @@ const WorkspaceCanvas: React.FC = () => {
         setActiveRun(null);
       }
     }
-  }, [clearSelection, fitView, loadWorkflowById]);
+  }, [clearSelection, loadGlobalRuns, loadWorkflowById, scheduleSmartViewport]);
 
   const loadInitial = useCallback(async () => {
     const [wfRes, toolRes, tplRes, allRunsRes] = await Promise.all([
@@ -369,9 +506,9 @@ const WorkspaceCanvas: React.FC = () => {
       const first = wfRes.workflows[0];
       activeWorkflowIdRef.current = first.id;
       await loadWorkflowById(first.id, { autoSelectActiveRun: true });
-      window.setTimeout(() => void fitView({ padding: 0.35, maxZoom: 1, duration: 200 }), 40);
+      scheduleSmartViewport('smart', { duration: 0, delayMs: 60 });
     }
-  }, [clearSelection, fitView, loadWorkflowById]);
+  }, [loadWorkflowById, scheduleSmartViewport]);
 
   useEffect(() => {
     void loadInitial();
@@ -993,6 +1130,7 @@ const WorkspaceCanvas: React.FC = () => {
 
         const res = await api.getWorkflow(item.workflowId);
         if (activeWorkflowIdRef.current !== item.workflowId) return;
+        applyWorkflowLayoutDirection(res.workflow);
         setActiveWorkflow(res.workflow);
         setBlueprintStates(res.states);
         setRuns(res.runs);
@@ -1007,17 +1145,14 @@ const WorkspaceCanvas: React.FC = () => {
           setActiveRun(null);
           await loadRunDetail(item.workflowId, item.id);
         }
-        window.setTimeout(
-          () => void fitView({ padding: 0.35, maxZoom: 1, duration: 200 }),
-          40
-        );
+        scheduleSmartViewport('smart', { duration: 200 });
       }
 
       if (!sidebarPinnedRef.current) {
         setSidebarOpen(false);
       }
     },
-    [clearSelection, fitView, handleSwitchRunView, loadRunDetail]
+    [applyWorkflowLayoutDirection, clearSelection, handleSwitchRunView, loadRunDetail, scheduleSmartViewport]
   );
 
   const handleStopGlobalRun = useCallback(
@@ -1047,16 +1182,16 @@ const WorkspaceCanvas: React.FC = () => {
   }, []);
 
   const ensureNodeVisible = useCallback(
-    (nodeId: string, willShowDrawer: boolean) => {
+    (nodeId: string, willShowDrawer: boolean, duration = 180) => {
       const nodeEl = document.querySelector<HTMLElement>(
         `.mind-node[data-node-id="${CSS.escape(nodeId)}"]`
       );
       if (!nodeEl) return;
       const rect = nodeEl.getBoundingClientRect();
       const padLeft = sidebarOpenRef.current && sidebarPinnedRef.current ? 296 : 24;
-      const padTop = 72;
+      const padTop = 76;
       const padRight = willShowDrawer ? 412 : 24;
-      const padBottom = 24;
+      const padBottom = 72;
 
       let dx = 0;
       let dy = 0;
@@ -1073,7 +1208,7 @@ const WorkspaceCanvas: React.FC = () => {
 
       if (dx !== 0 || dy !== 0) {
         const vp = getViewport();
-        void setViewport({ x: vp.x + dx, y: vp.y + dy, zoom: vp.zoom }, { duration: 150 });
+        void setViewport({ x: vp.x + dx, y: vp.y + dy, zoom: vp.zoom }, { duration });
       }
     },
     [getViewport, setViewport]
@@ -1157,6 +1292,7 @@ const WorkspaceCanvas: React.FC = () => {
       {
         rootParams: rootDisplayParams,
         isRunMode: Boolean(activeRunId),
+        direction: layoutDirection,
       }
     );
   }, [
@@ -1166,6 +1302,7 @@ const WorkspaceCanvas: React.FC = () => {
     fontsReady,
     rootDisplayParams,
     activeRunId,
+    layoutDirection,
     handleOpenMenu,
     handleOpenPicker,
     handleRunNode,
@@ -1179,6 +1316,63 @@ const WorkspaceCanvas: React.FC = () => {
     handleHoverRootParam,
     handleClickRootParam,
   ]);
+  graphNodesRef.current = graph.nodes;
+
+  useEffect(() => {
+    const ids = graph.nodes.map((n) => n.id);
+    if (ids.length > 0) {
+      updateNodeInternals(ids);
+    }
+  }, [layoutDirection, activeWorkflow?.id, graph.nodes.length, updateNodeInternals]);
+
+  useEffect(() => {
+    lastAutoFocusedActiveNodeIdRef.current = null;
+  }, [activeWorkflow?.id, activeRunId]);
+
+  useEffect(() => {
+    if (!primaryActiveNodeId) return;
+    if (lastAutoFocusedActiveNodeIdRef.current === primaryActiveNodeId) return;
+    lastAutoFocusedActiveNodeIdRef.current = primaryActiveNodeId;
+    if (isOverviewModeRef.current) return;
+    const timer = window.setTimeout(() => {
+      ensureNodeVisible(primaryActiveNodeId, Boolean(selectedNodeRef.current), 240);
+    }, 80);
+    return () => window.clearTimeout(timer);
+  }, [primaryActiveNodeId, ensureNodeVisible]);
+
+  const handleToggleLayoutDirection = useCallback(() => {
+    if (!activeWorkflow) return;
+    const next: LayoutDirection =
+      layoutDirectionRef.current === 'vertical' ? 'horizontal' : 'vertical';
+    writeLayoutDirectionPreference(activeWorkflow.id, next);
+    measuredByIdRef.current.clear();
+    layoutDirectionRef.current = next;
+    setLayoutDirection(next);
+    scheduleSmartViewport('smart', { duration: 220, delayMs: 60 });
+  }, [activeWorkflow, scheduleSmartViewport]);
+
+  const handleViewportMove = useCallback((_event: unknown, viewport: Viewport) => {
+    setCurrentZoom(viewport.zoom);
+    setIsViewportInteracting(true);
+    if (dockActiveTimerRef.current !== null) {
+      window.clearTimeout(dockActiveTimerRef.current);
+      dockActiveTimerRef.current = null;
+    }
+  }, []);
+
+  const handleViewportMoveEnd = useCallback((_event: unknown, viewport: Viewport) => {
+    setCurrentZoom(viewport.zoom);
+    if (viewport.zoom >= 0.78) {
+      setIsOverviewMode(false);
+    }
+    if (dockActiveTimerRef.current !== null) {
+      window.clearTimeout(dockActiveTimerRef.current);
+    }
+    dockActiveTimerRef.current = window.setTimeout(() => {
+      dockActiveTimerRef.current = null;
+      setIsViewportInteracting(false);
+    }, 1200);
+  }, []);
 
   const handleNodesChange: OnNodesChange = useCallback((changes) => {
     const selectChanges: Array<{ id: string; selected: boolean }> = [];
@@ -1466,7 +1660,7 @@ const WorkspaceCanvas: React.FC = () => {
     lastVisitedChildByParentRef.current.clear();
     activeWorkflowIdRef.current = id;
     await loadWorkflowById(id, { autoSelectActiveRun: true });
-    window.setTimeout(() => void fitView({ padding: 0.35, maxZoom: 1, duration: 200 }), 40);
+    scheduleSmartViewport('smart', { duration: 200 });
   };
 
   const handleCreateWorkflow = async (e: React.FormEvent) => {
@@ -1479,6 +1673,7 @@ const WorkspaceCanvas: React.FC = () => {
       : await api.createWorkflow(name);
 
     setWorkflows((prev) => [res.workflow, ...prev]);
+    applyWorkflowLayoutDirection(res.workflow);
     setActiveWorkflow(res.workflow);
     activeWorkflowIdRef.current = res.workflow.id;
     setBlueprintStates({});
@@ -1494,7 +1689,7 @@ const WorkspaceCanvas: React.FC = () => {
     setNewWorkflowName('');
     setSelectedTemplateId('');
     setShowNewWorkflowModal(false);
-    window.setTimeout(() => void fitView({ padding: 0.35, maxZoom: 1, duration: 200 }), 40);
+    scheduleSmartViewport('smart', { duration: 200 });
   };
 
   const handleSaveCurrentWorkflow = async (name: string) => {
@@ -1516,6 +1711,7 @@ const WorkspaceCanvas: React.FC = () => {
     if (!activeWorkflow) return;
     const res = await api.saveWorkflowAs(activeWorkflow.id, name);
     setWorkflows((prev) => [res.workflow, ...prev]);
+    applyWorkflowLayoutDirection(res.workflow);
     setActiveWorkflow(res.workflow);
     activeWorkflowIdRef.current = res.workflow.id;
     setBlueprintStates({});
@@ -1524,7 +1720,7 @@ const WorkspaceCanvas: React.FC = () => {
     activeRunIdRef.current = null;
     setActiveRun(null);
     clearSelection();
-    window.setTimeout(() => void fitView({ padding: 0.35, maxZoom: 1, duration: 200 }), 40);
+    scheduleSmartViewport('smart', { duration: 200 });
   };
 
   const handleSaveAsTemplate = async (name: string, clearParams: boolean) => {
@@ -1613,6 +1809,7 @@ const WorkspaceCanvas: React.FC = () => {
         : null,
     [activeWorkflow, singleSelectedNodeId]
   );
+  selectedNodeRef.current = selectedNode;
 
   const selectedToolNodeIds = useMemo(() => {
     if (!activeWorkflow || selectedNodeIds.size === 0) return [] as string[];
@@ -1782,7 +1979,8 @@ const WorkspaceCanvas: React.FC = () => {
           graph.nodes,
           navAnchorId,
           e.key as NavDirection,
-          lastVisitedChildByParentRef.current
+          lastVisitedChildByParentRef.current,
+          layoutDirectionRef.current
         );
         if (!nextId) return;
 
@@ -2034,7 +2232,7 @@ const WorkspaceCanvas: React.FC = () => {
             className="brand-mark-btn"
             title="tmind"
             aria-label="tmind"
-            onClick={() => void fitView({ ...FIT_VIEW_OPTIONS, duration: 200 })}
+            onClick={() => applySmartViewport('smart', { duration: 200 })}
           >
             <Logo size={36} />
           </button>
@@ -2196,7 +2394,7 @@ const WorkspaceCanvas: React.FC = () => {
         </div>
       </header>
 
-      <div className="canvas-stage">
+      <div className="canvas-stage" ref={canvasStageRef}>
         <ReactFlow
           nodes={flowNodes}
           edges={flowEdges}
@@ -2209,20 +2407,77 @@ const WorkspaceCanvas: React.FC = () => {
           onPaneContextMenu={(e) => e.preventDefault()}
           onSelectionStart={handleSelectionStart}
           onSelectionEnd={handleSelectionEnd}
+          onMove={handleViewportMove}
+          onMoveEnd={handleViewportMoveEnd}
           selectionOnDrag
           selectionMode={SelectionMode.Partial}
           panOnScroll
           panOnDrag={[1, 2]}
           multiSelectionKeyCode={['Meta', 'Control', 'Shift']}
-          fitView
-          fitViewOptions={FIT_VIEW_OPTIONS}
-          minZoom={0.3}
+          minZoom={MIN_OVERVIEW_ZOOM}
           maxZoom={1.4}
           nodesDraggable={false}
           nodesConnectable={false}
           deleteKeyCode={null}
           proOptions={{ hideAttribution: true }}
         />
+
+        {activeWorkflow && (
+          <div
+            className={`canvas-view-dock ${isViewportInteracting || isOverviewMode ? 'is-active' : ''}`}
+            role="toolbar"
+            aria-label="画布视图控制"
+          >
+            <button
+              type="button"
+              className="canvas-dock-btn"
+              title={layoutDirection === 'vertical' ? '切换为横向布局' : '切换为纵向布局'}
+              aria-label={layoutDirection === 'vertical' ? '切换为横向布局' : '切换为纵向布局'}
+              onClick={handleToggleLayoutDirection}
+            >
+              <Icon
+                name={layoutDirection === 'vertical' ? 'layout-vertical' : 'layout-horizontal'}
+              />
+            </button>
+
+            <button
+              type="button"
+              className="canvas-dock-btn canvas-dock-zoom"
+              title="恢复默认可读视角"
+              aria-label="恢复默认可读视角"
+              onClick={() => applySmartViewport('smart', { duration: 200 })}
+            >
+              {Math.round(currentZoom * 100)}%
+            </button>
+
+            <button
+              type="button"
+              className={`canvas-dock-btn ${isOverviewMode ? 'is-accent' : ''}`}
+              title="总览全图"
+              aria-label="总览全图"
+              onClick={() => applySmartViewport('overview', { duration: 200 })}
+            >
+              <Icon name="fit-overview" color={isOverviewMode ? '#0071E3' : undefined} />
+            </button>
+
+            {primaryActiveNodeId && (
+              <button
+                type="button"
+                className="canvas-dock-btn is-accent"
+                title="定位当前执行节点"
+                aria-label="定位当前执行节点"
+                onClick={() =>
+                  applySmartViewport('smart', {
+                    focusNodeId: primaryActiveNodeId,
+                    duration: 220,
+                  })
+                }
+              >
+                <Icon name="focus-target" color="#0071E3" />
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {selectedNodeIds.size > 1 && (

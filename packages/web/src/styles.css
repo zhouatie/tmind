@@ -443,6 +443,7 @@ button {
   align-items: center;
   gap: 8px;
   min-width: 128px;
+  max-width: 240px;
   width: max-content;
   padding: 8px 12px;
   border-radius: 12px;
@@ -455,6 +456,18 @@ button {
     box-shadow 150ms ease;
   cursor: pointer;
   user-select: none;
+}
+
+.mind-node.is-vertical {
+  max-width: 320px;
+}
+
+.mind-node.has-detail {
+  max-width: 448px;
+}
+
+.mind-node.has-detail.is-vertical {
+  max-width: 528px;
 }
 
 .mind-node:hover {
@@ -494,8 +507,13 @@ button {
 }
 
 .mind-node.is-root {
+  max-width: 280px;
   background: var(--text-primary);
   color: #ffffff;
+}
+
+.mind-node.is-root.is-vertical {
+  max-width: 340px;
 }
 
 .mind-node.is-root .mind-node-title {
@@ -513,10 +531,15 @@ button {
   box-shadow: 0 0 0 2px rgba(0, 113, 227, 0.24);
 }
 
-/* Root Node Left-side Minimal Inputs Strip (in-flow so fitView includes full bounds) */
+/* Root Node Minimal Inputs Strip (left in horizontal mode, top in vertical mode) */
 .mind-node-root-wrap {
   position: relative;
   display: flex;
+  align-items: center;
+}
+
+.mind-node-root-wrap.is-vertical {
+  flex-direction: column;
   align-items: center;
 }
 
@@ -527,11 +550,25 @@ button {
   flex-shrink: 0;
 }
 
+.mind-node-root-wrap.is-vertical .root-inputs-anchor {
+  flex-direction: column;
+  align-items: center;
+}
+
 .root-inputs-list {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
   gap: 4px;
+}
+
+.mind-node-root-wrap.is-vertical .root-inputs-list {
+  flex-direction: row;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  max-width: 520px;
+  gap: 8px;
 }
 
 .root-input-item {
@@ -632,6 +669,11 @@ button {
   transition: background-color 140ms ease;
 }
 
+.mind-node-root-wrap.is-vertical .root-inputs-connector {
+  width: 1.5px;
+  height: 16px;
+}
+
 .root-inputs-connector.is-highlighted {
   background: var(--accent);
 }
@@ -645,11 +687,23 @@ button {
 }
 
 .mind-node-title {
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  min-width: 0;
   font-size: 14px;
   font-weight: 500;
   color: var(--text-primary);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mind-node.has-detail .mind-node-title {
+  flex-shrink: 0;
+  max-width: 166px;
+}
+
+.mind-node.has-detail.is-vertical .mind-node-title {
+  max-width: 246px;
 }
 
 .mind-node-detail {
@@ -710,6 +764,7 @@ button {
   position: absolute;
   top: -36px;
   right: 0;
+  z-index: 10;
   display: flex;
   align-items: center;
   gap: 4px;
@@ -721,6 +776,11 @@ button {
   pointer-events: none;
   transform: translateY(4px);
   transition: opacity 140ms ease, transform 140ms ease;
+}
+
+.react-flow__node:hover,
+.react-flow__node.selected {
+  z-index: 10 !important;
 }
 
 .mind-node:not(.is-multi-selected):hover .mind-node-actions,
@@ -786,6 +846,62 @@ button {
 
 .react-flow__pane.selection {
   cursor: default;
+}
+
+/* Minimal Floating Canvas Viewport & Layout Dock (bottom-left inside .canvas-stage) */
+.canvas-view-dock {
+  position: absolute;
+  left: 16px;
+  bottom: 16px;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid var(--border-subtle);
+  opacity: 0.68;
+  transition: opacity 160ms ease, border-color 160ms ease;
+}
+
+.canvas-view-dock:hover,
+.canvas-view-dock:focus-within,
+.canvas-view-dock.is-active {
+  opacity: 1;
+}
+
+.canvas-dock-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 32px;
+  height: 32px;
+  padding: 0 4px;
+  border-radius: 8px;
+  color: var(--text-secondary);
+  font-size: 13px;
+  font-weight: 500;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.canvas-dock-btn:hover {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.canvas-dock-btn.is-accent {
+  color: var(--accent);
+  background: rgba(0, 113, 227, 0.08);
+}
+
+.canvas-dock-zoom {
+  min-width: 48px;
+  padding: 0 8px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.01em;
 }
 
 /* Intent-based Multi-selection Floating Action Bar (4px grid, flat surface) */
