@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { api } from '../api';
 import type { InstalledTool, ToolParamField } from '../types';
+import { Dropdown } from './Dropdown';
 import { Icon } from './Icon';
 
 export interface ParamModalProps {
@@ -129,18 +130,17 @@ export const ParamModal: React.FC<ParamModalProps> = ({
                     autoFocus
                   />
                 ) : field.type === 'select' ? (
-                  <select
+                  <Dropdown
                     id={`field-${field.key}`}
-                    className="select-input"
                     value={String(values[field.key] ?? '')}
-                    onChange={(e) => setField(field.key, e.target.value)}
-                  >
-                    {(field.options || []).map((opt) => (
-                      <option key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </option>
-                    ))}
-                  </select>
+                    options={(field.options || []).map((opt) => ({
+                      value: opt.value,
+                      label: opt.label,
+                    }))}
+                    onChange={(val) => setField(field.key, val)}
+                    ariaLabel={field.label}
+                    variant="field"
+                  />
                 ) : field.type === 'boolean' ? (
                   <input
                     id={`field-${field.key}`}

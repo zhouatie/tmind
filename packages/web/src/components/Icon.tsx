@@ -2,6 +2,7 @@ import React from 'react';
 import {
   Add,
   Box,
+  Check,
   ChevronDown,
   ChevronRight,
   Code,
@@ -29,6 +30,7 @@ import {
 const ICON_MAP: Record<string, IconComponent> = {
   add: Add,
   box: Box,
+  check: Check,
   'chevron-down': ChevronDown,
   'chevron-right': ChevronRight,
   code: Code,

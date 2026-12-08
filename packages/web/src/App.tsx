@@ -29,6 +29,7 @@ import { ParamModal } from './components/ParamModal';
 import { OutputDrawer } from './components/OutputDrawer';
 import { ToolsModal } from './components/ToolsModal';
 import { SaveModal } from './components/SaveModal';
+import { Dropdown } from './components/Dropdown';
 import { Icon } from './components/Icon';
 
 const nodeTypes = {
@@ -360,6 +361,7 @@ const WorkspaceCanvas: React.FC = () => {
   };
 
   const handleSwitchWorkflow = async (id: string) => {
+    if (id === activeWorkflow?.id) return;
     setSelectedNodeId(null);
     setContextMenu(null);
     lastVisitedChildByParentRef.current.clear();
@@ -497,9 +499,10 @@ const WorkspaceCanvas: React.FC = () => {
 
       const targetEl = e.target as HTMLElement | null;
       if (
-        targetEl &&
-        (targetEl.closest('input, textarea, select, [contenteditable="true"]') ||
-          targetEl.closest('.topbar'))
+        document.querySelector('.dropdown-menu') ||
+        (targetEl &&
+          (targetEl.closest('input, textarea, select, [contenteditable="true"]') ||
+            targetEl.closest('.topbar, .dropdown-menu, [role="combobox"]')))
       ) {
         return;
       }
@@ -664,26 +667,24 @@ const WorkspaceCanvas: React.FC = () => {
     return { config, canFollowUp: hasRequiredContext };
   }, [selectedNode, activeWorkflow, toolsById, states]);
 
+  const workflowOptions = useMemo(
+    () => workflows.map((wf) => ({ value: wf.id, label: wf.name })),
+    [workflows]
+  );
+
   return (
     <div className="app-shell">
       <header className="topbar">
         <div className="topbar-group">
           {activeWorkflow && (
-            <div className="workflow-select-wrap">
-              <select
-                className="workflow-select"
-                value={activeWorkflow.id}
-                onChange={(e) => void handleSwitchWorkflow(e.target.value)}
-                aria-label="选择工作流"
-              >
-                {workflows.map((wf) => (
-                  <option key={wf.id} value={wf.id}>
-                    {wf.name}
-                  </option>
-                ))}
-              </select>
-              <Icon name="chevron-down" color="#6A6A6A" />
-            </div>
+            <Dropdown
+              value={activeWorkflow.id}
+              options={workflowOptions}
+              placeholder={activeWorkflow.name}
+              onChange={(id) => void handleSwitchWorkflow(id)}
+              ariaLabel="选择工作流"
+              variant="topbar"
+            />
           )}
 
           <button
