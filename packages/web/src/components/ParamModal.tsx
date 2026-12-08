@@ -1,5 +1,11 @@
 import React, { useMemo, useState } from 'react';
 import { api } from '../api';
+import {
+  buildInitialParamValues,
+  collectVisibleParamValues,
+  isParamFieldModified,
+  isParamFieldVisible,
+} from '../param-visibility';
 import { formatToolMeta, renderCommandPreview } from '../preview';
 import type { InstalledTool, ToolParamField } from '../types';
 import { extractReferencedInputKeys, suggestInputKey } from '../workflow-inputs';
@@ -35,23 +41,22 @@ export const ParamModal: React.FC<ParamModalProps> = ({
   onSave,
 }) => {
   const fields = tool.manifest.params || [];
-  const [values, setValues] = useState<Record<string, unknown>>(() => {
-    const initial: Record<string, unknown> = {};
-    for (const f of fields) {
-      if (initialValues && initialValues[f.key] !== undefined) {
-        initial[f.key] = initialValues[f.key];
-      } else if (f.default !== undefined) {
-        initial[f.key] = f.default;
-      } else if (f.type === 'boolean') {
-        initial[f.key] = false;
-      } else {
-        initial[f.key] = '';
-      }
-    }
-    return initial;
-  });
+  const [values, setValues] = useState<Record<string, unknown>>(() =>
+    buildInitialParamValues(fields, initialValues)
+  );
 
   const [pauseAfter, setPauseAfter] = useState<boolean>(initialPauseAfter);
+  const [advancedOpen, setAdvancedOpen] = useState<boolean>(() => {
+    if (mode !== 'edit') return false;
+    const initial = buildInitialParamValues(fields, initialValues);
+    return fields.some(
+      (f) =>
+        Boolean(f.advanced) &&
+        isParamFieldVisible(f, initial, fields) &&
+        isParamFieldModified(f, initial[f.key])
+    );
+  });
+  const [commandOpen, setCommandOpen] = useState<boolean>(false);
   const [pendingInputs, setPendingInputs] = useState<ToolParamField[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [pickingKey, setPickingKey] = useState<string | null>(null);
@@ -60,6 +65,32 @@ export const ParamModal: React.FC<ParamModalProps> = ({
   const allWorkflowInputs = useMemo(
     () => [...workflowInputs, ...pendingInputs],
     [workflowInputs, pendingInputs]
+  );
+
+  const visibleFields = useMemo(
+    () => fields.filter((f) => isParamFieldVisible(f, values, fields)),
+    [fields, values]
+  );
+
+  const primaryFields = useMemo(
+    () => visibleFields.filter((f) => !f.advanced),
+    [visibleFields]
+  );
+
+  const advancedFields = useMemo(
+    () => visibleFields.filter((f) => Boolean(f.advanced)),
+    [visibleFields]
+  );
+
+  const modifiedAdvancedCount = useMemo(
+    () =>
+      advancedFields.filter((f) => isParamFieldModified(f, values[f.key])).length,
+    [advancedFields, values]
+  );
+
+  const effectiveValues = useMemo(
+    () => collectVisibleParamValues(fields, values),
+    [fields, values]
   );
 
   const previewMeta = useMemo(
@@ -72,19 +103,19 @@ export const ParamModal: React.FC<ParamModalProps> = ({
       renderCommandPreview(
         tool.manifest,
         parentContext,
-        values,
+        effectiveValues,
         allWorkflowInputs,
         inputValues
       ),
-    [tool.manifest, parentContext, values, allWorkflowInputs, inputValues]
+    [tool.manifest, parentContext, effectiveValues, allWorkflowInputs, inputValues]
   );
 
   const usesInputTemplate = useMemo(
     () =>
-      Object.values(values).some(
+      Object.values(effectiveValues).some(
         (v) => typeof v === 'string' && /\{\{\s*inputs\./.test(v)
       ),
-    [values]
+    [effectiveValues]
   );
 
   const preferSaveOnly = usesInputTemplate && !inputValues;
@@ -142,10 +173,13 @@ export const ParamModal: React.FC<ParamModalProps> = ({
   };
 
   const validateAndSubmit = async (autoRun: boolean) => {
-    for (const f of fields) {
+    for (const f of visibleFields) {
       if (f.required) {
         const val = values[f.key];
         if (val === undefined || val === null || String(val).trim() === '') {
+          if (f.advanced) {
+            setAdvancedOpen(true);
+          }
           setError(`请填写 ${f.label}`);
           return;
         }
@@ -154,8 +188,9 @@ export const ParamModal: React.FC<ParamModalProps> = ({
     setSubmitting(true);
     setError(null);
     try {
+      const submittedValues = collectVisibleParamValues(fields, values);
       const referencedKeys = new Set<string>();
-      for (const v of Object.values(values)) {
+      for (const v of Object.values(submittedValues)) {
         if (typeof v === 'string') {
           for (const k of extractReferencedInputKeys(v)) {
             referencedKeys.add(k);
@@ -164,7 +199,7 @@ export const ParamModal: React.FC<ParamModalProps> = ({
       }
       const createdInputs = pendingInputs.filter((inp) => referencedKeys.has(inp.key));
       await onSave(
-        values,
+        submittedValues,
         pauseAfter,
         autoRun,
         createdInputs.length > 0 ? createdInputs : undefined
@@ -180,6 +215,123 @@ export const ParamModal: React.FC<ParamModalProps> = ({
     void validateAndSubmit(!preferSaveOnly);
   };
 
+  const renderField = (field: ToolParamField, shouldAutoFocus: boolean) => {
+    if (field.type === 'boolean') {
+      return (
+        <label key={field.key} className="toggle-row" htmlFor={`field-${field.key}`}>
+          <span className="toggle-label">{field.label}</span>
+          <span className="toggle-control">
+            <input
+              id={`field-${field.key}`}
+              type="checkbox"
+              className="toggle-input"
+              checked={Boolean(values[field.key])}
+              onChange={(e) => setField(field.key, e.target.checked)}
+            />
+            <span className="toggle-track" aria-hidden="true" />
+          </span>
+        </label>
+      );
+    }
+
+    const supportsInputTemplate =
+      field.type === 'text' ||
+      field.type === 'textarea' ||
+      field.type === 'directory' ||
+      field.type === 'file';
+    const fieldValStr = String(values[field.key] ?? '');
+    const alreadyUsesInput = /\{\{\s*inputs\./.test(fieldValStr);
+
+    return (
+      <div key={field.key} className="field-group">
+        <div className="field-label-row">
+          <label className="field-label" htmlFor={`field-${field.key}`}>
+            {field.label}
+          </label>
+          {supportsInputTemplate && (
+            <div className="input-chip-list">
+              {allWorkflowInputs.map((inp) => (
+                <button
+                  key={inp.key}
+                  type="button"
+                  className="input-chip"
+                  title={`插入 {{inputs.${inp.key}}}`}
+                  onClick={() => insertInputToken(field.key, inp.key)}
+                >
+                  {inp.label || inp.key}
+                </button>
+              ))}
+              {!alreadyUsesInput && (
+                <button
+                  type="button"
+                  className="input-chip input-chip--accent"
+                  title="设为工作流执行时的入口输入"
+                  onClick={() => promoteFieldToInput(field)}
+                >
+                  + 设为输入
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+
+        {field.type === 'directory' ? (
+          <div className="field-row">
+            <input
+              id={`field-${field.key}`}
+              type="text"
+              className="text-input"
+              value={String(values[field.key] ?? '')}
+              placeholder={field.placeholder || ''}
+              onChange={(e) => setField(field.key, e.target.value)}
+              autoFocus={shouldAutoFocus}
+            />
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => handlePickDirectory(field)}
+              disabled={pickingKey === field.key}
+            >
+              <Icon name="folder" />
+              <span>选择</span>
+            </button>
+          </div>
+        ) : field.type === 'textarea' ? (
+          <textarea
+            id={`field-${field.key}`}
+            className="textarea-input"
+            value={String(values[field.key] ?? '')}
+            placeholder={field.placeholder || ''}
+            onChange={(e) => setField(field.key, e.target.value)}
+            autoFocus={shouldAutoFocus}
+          />
+        ) : field.type === 'select' ? (
+          <Dropdown
+            id={`field-${field.key}`}
+            value={String(values[field.key] ?? '')}
+            options={(field.options || []).map((opt) => ({
+              value: opt.value,
+              label: opt.label,
+            }))}
+            onChange={(val) => setField(field.key, val)}
+            ariaLabel={field.label}
+            variant="field"
+          />
+        ) : (
+          <input
+            id={`field-${field.key}`}
+            type={field.type === 'number' ? 'number' : 'text'}
+            className="text-input"
+            value={String(values[field.key] ?? '')}
+            placeholder={field.placeholder || ''}
+            onChange={(e) => setField(field.key, e.target.value)}
+            autoFocus={shouldAutoFocus}
+          />
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className="modal-backdrop" onMouseDown={onCancel}>
       <div className="modal-panel" onMouseDown={(e) => e.stopPropagation()}>
@@ -192,126 +344,70 @@ export const ParamModal: React.FC<ParamModalProps> = ({
 
         <form onSubmit={handleFormSubmit}>
           <div className="form-stack">
-            {fields.map((field, idx) => {
-              const supportsInputTemplate =
-                field.type === 'text' ||
-                field.type === 'textarea' ||
-                field.type === 'directory' ||
-                field.type === 'file';
-              const fieldValStr = String(values[field.key] ?? '');
-              const alreadyUsesInput = /\{\{\s*inputs\./.test(fieldValStr);
+            {primaryFields.map((field, idx) =>
+              renderField(
+                field,
+                idx === 0 && field.type !== 'select' && field.type !== 'boolean'
+              )
+            )}
 
-              return (
-                <div key={field.key} className="field-group">
-                  <div className="field-label-row">
-                    <label className="field-label" htmlFor={`field-${field.key}`}>
-                      {field.label}
-                    </label>
-                    {supportsInputTemplate && (
-                      <div className="input-chip-list">
-                        {allWorkflowInputs.map((inp) => (
-                          <button
-                            key={inp.key}
-                            type="button"
-                            className="input-chip"
-                            title={`插入 {{inputs.${inp.key}}}`}
-                            onClick={() => insertInputToken(field.key, inp.key)}
-                          >
-                            {inp.label || inp.key}
-                          </button>
-                        ))}
-                        {!alreadyUsesInput && (
-                          <button
-                            type="button"
-                            className="input-chip input-chip--accent"
-                            title="设为工作流执行时的入口输入"
-                            onClick={() => promoteFieldToInput(field)}
-                          >
-                            + 设为输入
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-
-                  {field.type === 'directory' ? (
-                    <div className="field-row">
-                      <input
-                        id={`field-${field.key}`}
-                        type="text"
-                        className="text-input"
-                        value={String(values[field.key] ?? '')}
-                        placeholder={field.placeholder || ''}
-                        onChange={(e) => setField(field.key, e.target.value)}
-                        autoFocus={idx === 0}
-                      />
-                      <button
-                        type="button"
-                        className="icon-btn"
-                        onClick={() => handlePickDirectory(field)}
-                        disabled={pickingKey === field.key}
-                      >
-                        <Icon name="folder" />
-                        <span>选择</span>
-                      </button>
-                    </div>
-                  ) : field.type === 'textarea' ? (
-                    <textarea
-                      id={`field-${field.key}`}
-                      className="textarea-input"
-                      value={String(values[field.key] ?? '')}
-                      placeholder={field.placeholder || ''}
-                      onChange={(e) => setField(field.key, e.target.value)}
-                      autoFocus={idx === 0}
-                    />
-                  ) : field.type === 'select' ? (
-                    <Dropdown
-                      id={`field-${field.key}`}
-                      value={String(values[field.key] ?? '')}
-                      options={(field.options || []).map((opt) => ({
-                        value: opt.value,
-                        label: opt.label,
-                      }))}
-                      onChange={(val) => setField(field.key, val)}
-                      ariaLabel={field.label}
-                      variant="field"
-                    />
-                  ) : field.type === 'boolean' ? (
-                    <input
-                      id={`field-${field.key}`}
-                      type="checkbox"
-                      checked={Boolean(values[field.key])}
-                      onChange={(e) => setField(field.key, e.target.checked)}
-                    />
-                  ) : (
-                    <input
-                      id={`field-${field.key}`}
-                      type={field.type === 'number' ? 'number' : 'text'}
-                      className="text-input"
-                      value={String(values[field.key] ?? '')}
-                      placeholder={field.placeholder || ''}
-                      onChange={(e) => setField(field.key, e.target.value)}
-                      autoFocus={idx === 0}
-                    />
-                  )}
-                </div>
-              );
-            })}
-
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={pauseAfter}
-                onChange={(e) => setPauseAfter(e.target.checked)}
-              />
-              <span>执行后暂停</span>
+            <label className="toggle-row">
+              <span className="toggle-label">执行后暂停</span>
+              <span className="toggle-control">
+                <input
+                  type="checkbox"
+                  className="toggle-input"
+                  checked={pauseAfter}
+                  onChange={(e) => setPauseAfter(e.target.checked)}
+                />
+                <span className="toggle-track" aria-hidden="true" />
+              </span>
             </label>
           </div>
 
-          <div className="command-preview">
-            <div className="command-preview-meta">{previewMeta}</div>
-            <div className="command-preview-code">$ {commandPreview}</div>
+          <div className="modal-disclosure-bar">
+            {advancedFields.length > 0 && (
+              <button
+                type="button"
+                className={`disclosure-btn ${advancedOpen ? 'is-open' : ''}`}
+                aria-expanded={advancedOpen}
+                onClick={() => setAdvancedOpen((prev) => !prev)}
+              >
+                <span className={`disclosure-chevron ${advancedOpen ? 'is-open' : ''}`}>
+                  <Icon name="chevron-right" />
+                </span>
+                <span>高级选项</span>
+                {!advancedOpen && modifiedAdvancedCount > 0 && (
+                  <span className="disclosure-dot" aria-hidden="true" />
+                )}
+              </button>
+            )}
+
+            <button
+              type="button"
+              className={`disclosure-btn ${commandOpen ? 'is-open' : ''}`}
+              aria-expanded={commandOpen}
+              onClick={() => setCommandOpen((prev) => !prev)}
+            >
+              <span className={`disclosure-chevron ${commandOpen ? 'is-open' : ''}`}>
+                <Icon name="chevron-right" />
+              </span>
+              <span>命令</span>
+            </button>
           </div>
+
+          {advancedOpen && advancedFields.length > 0 && (
+            <div className="form-stack modal-advanced-stack">
+              {advancedFields.map((field) => renderField(field, false))}
+            </div>
+          )}
+
+          {commandOpen && (
+            <div className="command-preview">
+              <div className="command-preview-meta">{previewMeta}</div>
+              <div className="command-preview-code">$ {commandPreview}</div>
+            </div>
+          )}
 
           {error && <p className="error-text">{error}</p>}
 

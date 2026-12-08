@@ -1,4 +1,5 @@
 import { resolveClientNodeContext } from './layout';
+import { buildInitialParamValues, isParamFieldVisible } from './param-visibility';
 import type {
   NodeRuntimeState,
   ToolManifest,
@@ -314,10 +315,12 @@ export function analyzeWorkflowRequiredInputs(
       ? resolveClientNodeContext(doc, node.parentId, toolsById, states).capabilities
       : new Set<string>();
     const hasUpstreamToolParent = parentNode?.kind === 'tool';
+    const effectiveNodeParams = buildInitialParamValues(manifest.params, node.params);
 
     for (const field of manifest.params) {
       if (!field.required) continue;
       if (field.type === 'boolean') continue;
+      if (!isParamFieldVisible(field, effectiveNodeParams, manifest.params)) continue;
 
       const rawVal = node.params?.[field.key];
       if (hasNonEmptyValue(rawVal)) continue;

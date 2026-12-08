@@ -10,7 +10,7 @@ export const EXIT_CODES = {
 };
 
 export const VALID_STRATEGIES = new Set(['merge', 'no-ff', 'squash']);
-export const VALID_AI_PROVIDERS = new Set(['auto', 'claude', 'codex', 'custom', 'none']);
+export const VALID_AI_PROVIDERS = new Set(['auto', 't3', 'claude', 'codex', 'custom', 'none']);
 export const VALID_DELETE_MODES = new Set(['local', 'local-and-remote', 'keep']);
 
 const LOCK_STALE_ALIVE_MS = 30 * 60_000;
@@ -31,7 +31,7 @@ export function formatHelp() {
   --source, -s <branch>         可选：开发分支名（留空自动取当前目录所在分支）
   --target, -t <branch>         可选：目标主干分支名（留空自动识别 origin/HEAD、main 或 master）
   --strategy <mode>             可选：合并策略：merge（默认）| no-ff | squash
-  --ai <provider>               可选：冲突解决 AI：auto（默认，优先 claude 其次 codex）| claude | codex | custom | none
+  --ai <provider>               可选：冲突解决 AI：t3 | auto（默认，优先 t3，其次 claude/codex）| claude | codex | custom | none
   --ai-cmd <cmd>                可选：--ai custom 时执行的自定义命令（可通过 GIT_MERGE_* 环境变量获取上下文）
   --ai-prompt <text>            可选：追加给 AI 的额外冲突解决指令或业务上下文
   --delete-source <mode>        可选：合并后清理开发分支：local（默认，含关联 worktree）| local-and-remote | keep
@@ -596,7 +596,7 @@ export async function resolveAiProvider(requested, aiCmd, deps) {
     }
     return 'custom';
   }
-  if (mode === 'claude' || mode === 'codex') {
+  if (mode === 't3' || mode === 'claude' || mode === 'codex') {
     const ok = await isBinaryAvailable(mode, deps);
     if (!ok) {
       throw new Error(`未检测到 AI CLI "${mode}"，请先安装或切换 --ai 选项`);
@@ -604,14 +604,13 @@ export async function resolveAiProvider(requested, aiCmd, deps) {
     return mode;
   }
   if (mode === 'auto') {
-    if (await isBinaryAvailable('claude', deps)) {
-      return 'claude';
-    }
-    if (await isBinaryAvailable('codex', deps)) {
-      return 'codex';
+    for (const candidate of ['t3', 'claude', 'codex']) {
+      if (await isBinaryAvailable(candidate, deps)) {
+        return candidate;
+      }
     }
     throw new Error(
-      '遇到合并冲突，但未检测到可用的 AI CLI（claude / codex）。请安装 Claude Code 或 Codex，或通过 --ai custom --ai-cmd 指定自定义命令'
+      '遇到合并冲突，但未检测到可用的 AI CLI（t3 / claude / codex）。请安装 T3 Code，或通过 --ai custom --ai-cmd 指定自定义命令'
     );
   }
   throw new Error(`不支持的 AI 模式: ${mode}`);
@@ -659,14 +658,64 @@ export function buildConflictPrompt(ctx) {
     `2. 彻底清除所有冲突标记（<<<<<<<、|||||||、=======、>>>>>>>），确保文件语法正确、逻辑完整。`,
     `3. 解决每个文件后，立即执行 git add <file>（若冲突结论是删除该文件则执行 git rm <file>），使所有未合并条目全部清零。`,
     `4. 严禁执行 git commit、git push、git merge --abort、git reset --hard 或切换分支；合并提交由外层脚本校验通过后统一完成。`,
-    `5. 仅修改与冲突解决直接相关的文件，不要做无关重构。`
+    `5. 仅修改与冲突解决直接相关的文件，不要做无关重构。`,
+    `6. 这是自动合并流程，请直接做出合理判断并完成文件编辑与 git add，不要向用户提问或等待确认。`
   );
 
   return lines.join('\n');
 }
 
+export function parseT3JsonOutput(raw) {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) return null;
+
+  const tryParse = (text) => {
+    try {
+      const parsed = JSON.parse(text);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const direct = tryParse(trimmed);
+  if (direct) return direct;
+
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (lines[i].startsWith('{')) {
+      const parsed = tryParse(lines[i]);
+      if (parsed) return parsed;
+    }
+  }
+
+  if (trimmed.endsWith('}')) {
+    let idx = trimmed.lastIndexOf('\n{');
+    while (idx >= 0) {
+      const parsed = tryParse(trimmed.slice(idx + 1));
+      if (parsed) return parsed;
+      idx = trimmed.lastIndexOf('\n{', idx - 1);
+    }
+  }
+
+  return null;
+}
+
+function pickNonEmptyString(...values) {
+  for (const val of values) {
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim();
+    }
+  }
+  return '';
+}
+
 async function invokeAiResolver(provider, ctx, deps) {
   const fsImpl = deps.fs || fs;
+  const log = deps.log || (() => {});
   const prompt = buildConflictPrompt(ctx);
 
   if (typeof deps.runAiResolver === 'function') {
@@ -675,6 +724,73 @@ async function invokeAiResolver(provider, ctx, deps) {
 
   const baseEnv = { ...process.env };
   delete baseEnv.CLAUDECODE;
+
+  if (provider === 't3') {
+    // Ensure merge directory is registered in T3 Code (best-effort)
+    await deps
+      .execCmd('t3', ['project', 'add', ctx.mergeCwd], {
+        cwd: ctx.mergeCwd,
+        env: baseEnv,
+        allowNonZero: true,
+      })
+      .catch(() => {});
+
+    const title = `解决合并冲突: ${ctx.sourceBranch} → ${ctx.targetBranch}`;
+    const args = [
+      'thread',
+      'start',
+      '--wait',
+      '--json',
+      '--title',
+      title,
+      ctx.mergeCwd,
+      '-',
+    ];
+    const res = await deps.execCmd('t3', args, {
+      cwd: ctx.mergeCwd,
+      env: baseEnv,
+      input: prompt,
+      forwardStderr: true,
+      allowNonZero: true,
+    });
+
+    const parsed = parseT3JsonOutput(res?.stdout);
+    const thread =
+      parsed?.thread && typeof parsed.thread === 'object' ? parsed.thread : null;
+    const t3ThreadLink = pickNonEmptyString(parsed?.link, thread?.link);
+    const t3ThreadId = pickNonEmptyString(
+      parsed?.threadId,
+      parsed?.id,
+      thread?.threadId,
+      thread?.id
+    );
+    const reply = pickNonEmptyString(
+      parsed?.reply,
+      parsed?.text,
+      parsed?.message,
+      parsed?.response,
+      parsed?.result,
+      typeof parsed?.output === 'string' ? parsed.output : ''
+    );
+
+    if (t3ThreadLink) {
+      log(`[git-merge] T3 会话: ${t3ThreadLink}`);
+    }
+    if (reply) {
+      log(`[git-merge] T3 回复: ${reply.slice(0, 600)}`);
+    } else if (!parsed && res?.stdout?.trim()) {
+      log(res.stdout.trim());
+    }
+    if (res?.exitCode === 2) {
+      log('[git-merge] T3 返回等待输入状态（退出码 2），继续校验当前冲突解决结果...');
+    }
+
+    return {
+      ...res,
+      ...(t3ThreadLink ? { t3ThreadLink } : {}),
+      ...(t3ThreadId ? { t3ThreadId } : {}),
+    };
+  }
 
   if (provider === 'claude') {
     const args = [
@@ -870,6 +986,7 @@ export async function runMerge(opts, deps) {
       let hadConflicts = false;
       let conflictFiles = [];
       let usedAiResolver = null;
+      let aiThreadLink = '';
       let aiAttempts = 0;
       let action = 'merged';
       let mergeCommit = '';
@@ -1043,6 +1160,10 @@ export async function runMerge(opts, deps) {
                 },
                 deps
               );
+
+              if (aiRes && aiRes.t3ThreadLink) {
+                aiThreadLink = aiRes.t3ThreadLink;
+              }
 
               if (aiRes && aiRes.exitCode !== 0) {
                 log(`[git-merge] AI (${provider}) 返回非零退出码: ${aiRes.exitCode}`);
@@ -1302,6 +1423,7 @@ export async function runMerge(opts, deps) {
         hadConflicts,
         conflictFiles,
         aiResolver: usedAiResolver,
+        ...(aiThreadLink ? { aiThreadLink } : {}),
         aiAttempts,
         pushed,
         sourceWorktreeRemoved,
