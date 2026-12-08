@@ -11,10 +11,12 @@ export interface MindNodeData extends Record<string, unknown> {
   runtime?: NodeRuntimeState;
   rootParams?: RootDisplayParamItem[];
   isRunMode?: boolean;
+  isMultiSelected?: boolean;
   onOpenMenu: (node: WorkflowNode, x: number, y: number) => void;
   onRun: (nodeId: string) => void;
   onContinue: (nodeId: string) => void;
   onStop: (nodeId: string) => void;
+  onCopy: (nodeId: string) => void;
   onDelete: (nodeId: string) => void;
   onOpenExternal: (url: string) => void;
   onEditInputs: () => void;
@@ -107,6 +109,7 @@ export function buildMindmapGraph(
     onRun: (nodeId: string) => void;
     onContinue: (nodeId: string) => void;
     onStop: (nodeId: string) => void;
+    onCopy: (nodeId: string) => void;
     onDelete: (nodeId: string) => void;
     onOpenExternal: (url: string) => void;
     onEditInputs: () => void;

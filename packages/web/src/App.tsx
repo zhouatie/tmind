@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   ReactFlow,
   ReactFlowProvider,
+  SelectionMode,
   useReactFlow,
   useStoreApi,
   type NodeMouseHandler,
@@ -44,12 +45,26 @@ import {
   type MissingNodeParamItem,
 } from './workflow-inputs';
 import {
+  getCopyShortcutLabel,
+  getCutShortcutLabel,
+  getDeleteShortcutLabel,
   getNewRunShortcutLabel,
+  isDrawerTarget,
   isEditableTarget,
   isTopbarOrPopoverTarget,
   NEW_RUN_ARIA_KEYSHORTCUTS,
   resolveCanvasShortcutAction,
 } from './shortcuts';
+import {
+  buildClipboardEnvelope,
+  parseClipboardEnvelope,
+  readClipboardStorage,
+  resolvePasteTargetParentId,
+  TMIND_CLIPBOARD_STORAGE_KEY,
+  writeClipboardStorage,
+  writeSystemClipboard,
+  type NodeClipboardEnvelope,
+} from './clipboard';
 
 const nodeTypes = {
   mindNode: MindNode,
@@ -62,6 +77,7 @@ interface ContextMenuState {
   x: number;
   y: number;
   node: WorkflowNode;
+  isMultiSelect?: boolean;
   openedByKeyboard?: boolean;
   openedAt: number;
 }
@@ -89,7 +105,11 @@ const WorkspaceCanvas: React.FC = () => {
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [activeRun, setActiveRun] = useState<WorkflowRun | null>(null);
 
-  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [selectedNodeIds, setSelectedNodeIds] = useState<Set<string>>(() => new Set());
+  const [clipboard, setClipboard] = useState<NodeClipboardEnvelope | null>(() =>
+    readClipboardStorage()
+  );
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [pendingTool, setPendingTool] = useState<PendingToolState | null>(null);
   const [editingNode, setEditingNode] = useState<EditingNodeState | null>(null);
@@ -111,6 +131,11 @@ const WorkspaceCanvas: React.FC = () => {
   activeWorkflowIdRef.current = activeWorkflow?.id ?? null;
   const activeRunIdRef = useRef<string | null>(null);
   activeRunIdRef.current = activeRunId;
+  const selectedNodeIdsRef = useRef<Set<string>>(selectedNodeIds);
+  selectedNodeIdsRef.current = selectedNodeIds;
+  const clipboardRef = useRef<NodeClipboardEnvelope | null>(clipboard);
+  clipboardRef.current = clipboard;
+  const toastTimerRef = useRef<number | null>(null);
   const deletingWorkflowIdRef = useRef<string | null>(null);
   const startingRunRef = useRef(false);
   const hoveredNodeIdRef = useRef<string | null>(null);
@@ -118,6 +143,53 @@ const WorkspaceCanvas: React.FC = () => {
   const measuredByIdRef = useRef<Map<string, { width: number; height: number }>>(new Map());
 
   const newRunShortcutLabel = useMemo(() => getNewRunShortcutLabel(), []);
+  const copyShortcutLabel = useMemo(() => getCopyShortcutLabel(), []);
+  const cutShortcutLabel = useMemo(() => getCutShortcutLabel(), []);
+  const deleteShortcutLabel = useMemo(() => getDeleteShortcutLabel(), []);
+
+  const showToast = useCallback((message: string) => {
+    setToastMessage(message);
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      toastTimerRef.current = null;
+      setToastMessage(null);
+    }, 1800);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Sync clipboard across tabs via storage event
+  useEffect(() => {
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key === TMIND_CLIPBOARD_STORAGE_KEY) {
+        setClipboard(parseClipboardEnvelope(e.newValue));
+      }
+    };
+    window.addEventListener('storage', handleStorage);
+    return () => window.removeEventListener('storage', handleStorage);
+  }, []);
+
+  const clearSelection = useCallback(() => {
+    setSelectedNodeIds((prev) => (prev.size === 0 ? prev : new Set()));
+  }, []);
+
+  const selectSingleNode = useCallback((nodeId: string | null) => {
+    if (!nodeId) {
+      setSelectedNodeIds((prev) => (prev.size === 0 ? prev : new Set()));
+      return;
+    }
+    setSelectedNodeIds((prev) =>
+      prev.size === 1 && prev.has(nodeId) ? prev : new Set([nodeId])
+    );
+  }, []);
 
   const states = useMemo<Record<string, NodeRuntimeState>>(
     () => (activeRunId ? activeRun?.states || {} : blueprintStates),
@@ -192,7 +264,7 @@ const WorkspaceCanvas: React.FC = () => {
 
     const currentId = activeWorkflowIdRef.current;
     if (!currentId || !listRes.workflows.some((w) => w.id === currentId)) {
-      setSelectedNodeId(null);
+      clearSelection();
       setContextMenu(null);
       setPendingTool(null);
       setEditingNode(null);
@@ -218,7 +290,7 @@ const WorkspaceCanvas: React.FC = () => {
         setActiveRun(null);
       }
     }
-  }, [fitView, loadWorkflowById]);
+  }, [clearSelection, fitView, loadWorkflowById]);
 
   const loadInitial = useCallback(async () => {
     const [wfRes, toolRes, tplRes] = await Promise.all([
@@ -235,7 +307,7 @@ const WorkspaceCanvas: React.FC = () => {
       await loadWorkflowById(first.id, { autoSelectActiveRun: true });
       window.setTimeout(() => void fitView({ padding: 0.35, maxZoom: 1, duration: 200 }), 40);
     }
-  }, [fitView, loadWorkflowById]);
+  }, [clearSelection, fitView, loadWorkflowById]);
 
   useEffect(() => {
     void loadInitial();
@@ -358,11 +430,45 @@ const WorkspaceCanvas: React.FC = () => {
     };
   }, [loadTools, loadWorkflowById, syncWorkflowsAfterChange]);
 
+  // Prune stale selected node IDs whenever the workflow node list updates
+  useEffect(() => {
+    if (!activeWorkflow) {
+      setSelectedNodeIds((prev) => (prev.size === 0 ? prev : new Set()));
+      return;
+    }
+    const existingIds = new Set(activeWorkflow.nodes.map((n) => n.id));
+    setSelectedNodeIds((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (existingIds.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [activeWorkflow]);
+
   const handleOpenMenu = useCallback(
     (node: WorkflowNode, x: number, y: number, openedByKeyboard = false) => {
-      setContextMenu({ node, x, y, openedByKeyboard, openedAt: Date.now() });
+      const currentSelected = selectedNodeIdsRef.current;
+      const isMultiSelect =
+        !openedByKeyboard && currentSelected.size > 1 && currentSelected.has(node.id);
+      if (!isMultiSelect && (!currentSelected.has(node.id) || currentSelected.size > 1)) {
+        selectSingleNode(node.id);
+      }
+      setContextMenu({
+        node,
+        x,
+        y,
+        isMultiSelect,
+        openedByKeyboard,
+        openedAt: Date.now(),
+      });
     },
-    []
+    [selectSingleNode]
   );
 
   const handleOpenExternal = useCallback((url: string) => {
@@ -442,29 +548,35 @@ const WorkspaceCanvas: React.FC = () => {
     void handleCreateAndStartRun();
   }, [activeWorkflow, requiredInputs.totalCount, handleCreateAndStartRun]);
 
-  const handleRunNode = useCallback(async (nodeId: string) => {
-    const wfId = activeWorkflowIdRef.current;
-    if (!wfId) return;
-    setSelectedNodeId(nodeId);
-    const runId = activeRunIdRef.current;
-    if (runId) {
-      await api.runRunNode(wfId, runId, nodeId);
-    } else {
-      await api.runNode(wfId, nodeId);
-    }
-  }, []);
+  const handleRunNode = useCallback(
+    async (nodeId: string) => {
+      const wfId = activeWorkflowIdRef.current;
+      if (!wfId) return;
+      selectSingleNode(nodeId);
+      const runId = activeRunIdRef.current;
+      if (runId) {
+        await api.runRunNode(wfId, runId, nodeId);
+      } else {
+        await api.runNode(wfId, nodeId);
+      }
+    },
+    [selectSingleNode]
+  );
 
-  const handleContinueNode = useCallback(async (nodeId: string) => {
-    const wfId = activeWorkflowIdRef.current;
-    if (!wfId) return;
-    setSelectedNodeId(nodeId);
-    const runId = activeRunIdRef.current;
-    if (runId) {
-      await api.continueRunNode(wfId, runId, nodeId);
-    } else {
-      await api.continueNode(wfId, nodeId);
-    }
-  }, []);
+  const handleContinueNode = useCallback(
+    async (nodeId: string) => {
+      const wfId = activeWorkflowIdRef.current;
+      if (!wfId) return;
+      selectSingleNode(nodeId);
+      const runId = activeRunIdRef.current;
+      if (runId) {
+        await api.continueRunNode(wfId, runId, nodeId);
+      } else {
+        await api.continueNode(wfId, nodeId);
+      }
+    },
+    [selectSingleNode]
+  );
 
   const handleStopNode = useCallback(async (nodeId: string) => {
     const wfId = activeWorkflowIdRef.current;
@@ -503,8 +615,100 @@ const WorkspaceCanvas: React.FC = () => {
     if (!activeWorkflowIdRef.current) return;
     const res = await api.deleteNode(activeWorkflowIdRef.current, nodeId);
     setActiveWorkflow(res.workflow);
-    setSelectedNodeId((prev) => (prev === nodeId ? null : prev));
+    const remainingIds = new Set(res.workflow.nodes.map((n) => n.id));
+    setSelectedNodeIds((prev) => {
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (remainingIds.has(id)) next.add(id);
+      }
+      return next;
+    });
   }, []);
+
+  const handleBatchDeleteNodes = useCallback(
+    async (nodeIds: Iterable<string>) => {
+      const wfId = activeWorkflowIdRef.current;
+      if (!wfId) return;
+      const ids = Array.from(nodeIds).filter((id) => id !== 'root');
+      if (ids.length === 0) return;
+      const res = await api.batchDeleteNodes(wfId, ids);
+      setActiveWorkflow(res.workflow);
+      const deletedSet = new Set(res.deletedIds);
+      setSelectedNodeIds((prev) => {
+        const next = new Set<string>();
+        for (const id of prev) {
+          if (!deletedSet.has(id)) next.add(id);
+        }
+        return next;
+      });
+      if (res.deletedIds.length > 0) {
+        showToast(`已删除 ${res.deletedIds.length} 个节点`);
+      }
+    },
+    [showToast]
+  );
+
+  const handleCopyNodes = useCallback(
+    (nodeIds?: Iterable<string>) => {
+      if (!activeWorkflow) return false;
+      const targetIds = nodeIds ? Array.from(nodeIds) : Array.from(selectedNodeIdsRef.current);
+      const envelope = buildClipboardEnvelope(activeWorkflow, targetIds);
+      if (!envelope) return false;
+      setClipboard(envelope);
+      clipboardRef.current = envelope;
+      writeClipboardStorage(envelope);
+      writeSystemClipboard(envelope);
+      showToast(`已复制 ${envelope.nodes.length} 个节点`);
+      return true;
+    },
+    [activeWorkflow, showToast]
+  );
+
+  const handleCutNodes = useCallback(
+    async (nodeIds?: Iterable<string>) => {
+      if (!activeWorkflow) return;
+      const targetIds = nodeIds ? Array.from(nodeIds) : Array.from(selectedNodeIdsRef.current);
+      const envelope = buildClipboardEnvelope(activeWorkflow, targetIds);
+      if (!envelope) return;
+      setClipboard(envelope);
+      clipboardRef.current = envelope;
+      writeClipboardStorage(envelope);
+      writeSystemClipboard(envelope);
+
+      const res = await api.batchDeleteNodes(
+        activeWorkflow.id,
+        envelope.nodes.map((n) => n.id)
+      );
+      setActiveWorkflow(res.workflow);
+      clearSelection();
+      showToast(`已剪切 ${envelope.nodes.length} 个节点`);
+    },
+    [activeWorkflow, clearSelection, showToast]
+  );
+
+  const handlePasteNodes = useCallback(
+    async (explicitTargetParentId?: string, overrideEnvelope?: NodeClipboardEnvelope | null) => {
+      if (!activeWorkflow) return;
+      const envelope = overrideEnvelope || clipboardRef.current || readClipboardStorage();
+      if (!envelope || envelope.nodes.length === 0) return;
+
+      const targetParentId =
+        explicitTargetParentId ||
+        resolvePasteTargetParentId(activeWorkflow, selectedNodeIdsRef.current);
+      if (!targetParentId) return;
+
+      const res = await api.pasteNodes(activeWorkflow.id, {
+        parentId: targetParentId,
+        nodes: envelope.nodes,
+      });
+      setActiveWorkflow(res.workflow);
+      if (res.pastedRootIds.length > 0) {
+        setSelectedNodeIds(new Set(res.pastedRootIds));
+      }
+      showToast(`已粘贴 ${res.pastedNodes.length} 个节点`);
+    },
+    [activeWorkflow, showToast]
+  );
 
   const handleTogglePauseAfter = useCallback(async (node: WorkflowNode) => {
     if (!activeWorkflowIdRef.current || node.kind !== 'tool') return;
@@ -612,8 +816,8 @@ const WorkspaceCanvas: React.FC = () => {
 
   const handleSelectRoot = useCallback(() => {
     setContextMenu(null);
-    setSelectedNodeId('root');
-  }, []);
+    selectSingleNode('root');
+  }, [selectSingleNode]);
 
   const graph = useMemo(() => {
     if (!activeWorkflow) return { nodes: [], edges: [] };
@@ -627,6 +831,9 @@ const WorkspaceCanvas: React.FC = () => {
         onRun: (id) => void handleRunNode(id),
         onContinue: (id) => void handleContinueNode(id),
         onStop: (id) => void handleStopNode(id),
+        onCopy: (id) => {
+          handleCopyNodes([id]);
+        },
         onDelete: (id) => void handleDeleteNode(id),
         onOpenExternal: handleOpenExternal,
         onEditInputs: () => setShowInputsModal(true),
@@ -649,6 +856,7 @@ const WorkspaceCanvas: React.FC = () => {
     handleRunNode,
     handleContinueNode,
     handleStopNode,
+    handleCopyNodes,
     handleDeleteNode,
     handleOpenExternal,
     handleTriggerNewRun,
@@ -656,6 +864,7 @@ const WorkspaceCanvas: React.FC = () => {
   ]);
 
   const handleNodesChange: OnNodesChange = useCallback((changes) => {
+    const selectChanges: Array<{ id: string; selected: boolean }> = [];
     for (const change of changes) {
       if (
         change.type === 'dimensions' &&
@@ -667,7 +876,28 @@ const WorkspaceCanvas: React.FC = () => {
           width: change.dimensions.width,
           height: change.dimensions.height,
         });
+      } else if (change.type === 'select') {
+        selectChanges.push({ id: change.id, selected: change.selected });
       }
+    }
+
+    if (selectChanges.length > 0) {
+      setSelectedNodeIds((prev) => {
+        const next = new Set(prev);
+        let changed = false;
+        for (const sc of selectChanges) {
+          if (sc.selected) {
+            if (!next.has(sc.id)) {
+              next.add(sc.id);
+              changed = true;
+            }
+          } else if (next.has(sc.id)) {
+            next.delete(sc.id);
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
     }
   }, []);
 
@@ -679,6 +909,7 @@ const WorkspaceCanvas: React.FC = () => {
       }
     }
     const nodeLookup = store.getState().nodeLookup;
+    const isMultiSelection = selectedNodeIds.size > 1;
 
     return graph.nodes.map((n) => {
       let measured = measuredByIdRef.current.get(n.id);
@@ -695,20 +926,28 @@ const WorkspaceCanvas: React.FC = () => {
           measuredByIdRef.current.set(n.id, measured);
         }
       }
+      const isSelected = selectedNodeIds.has(n.id);
       return {
         ...n,
-        selected: n.id === selectedNodeId,
+        selected: isSelected,
+        data: {
+          ...n.data,
+          isMultiSelected: isSelected && isMultiSelection,
+        },
         ...(measured ? { measured } : {}),
       };
     });
-  }, [graph.nodes, selectedNodeId, store]);
+  }, [graph.nodes, selectedNodeIds, store]);
 
-  const handleNodeClick: NodeMouseHandler = (_e, node) => {
+  const handleNodeClick: NodeMouseHandler = (e, node) => {
     setContextMenu(null);
-    setSelectedNodeId(node.id);
-    const wfNode = activeWorkflow?.nodes.find((n) => n.id === node.id);
-    if (wfNode?.parentId) {
-      lastVisitedChildByParentRef.current.set(wfNode.parentId, wfNode.id);
+    const isAdditive = e.metaKey || e.ctrlKey || e.shiftKey;
+    if (!isAdditive) {
+      selectSingleNode(node.id);
+      const wfNode = activeWorkflow?.nodes.find((n) => n.id === node.id);
+      if (wfNode?.parentId) {
+        lastVisitedChildByParentRef.current.set(wfNode.parentId, wfNode.id);
+      }
     }
   };
 
@@ -724,8 +963,18 @@ const WorkspaceCanvas: React.FC = () => {
 
   const handlePaneClick = () => {
     setContextMenu(null);
-    setSelectedNodeId(null);
+    clearSelection();
   };
+
+  const handleSelectionStart = useCallback(() => {
+    setContextMenu(null);
+  }, []);
+
+  const handleSelectionEnd = useCallback(() => {
+    queueMicrotask(() => {
+      store.setState({ nodesSelectionActive: false });
+    });
+  }, [store]);
 
   const handleSelectToolFromMenu = async (tool: InstalledTool) => {
     if (!contextMenu || !activeWorkflow) return;
@@ -746,7 +995,7 @@ const WorkspaceCanvas: React.FC = () => {
       autoRun: shouldAutoRun,
     });
     setActiveWorkflow(res.workflow);
-    setSelectedNodeId(res.node.id);
+    selectSingleNode(res.node.id);
   };
 
   const handleSaveNewNode = async (
@@ -769,7 +1018,7 @@ const WorkspaceCanvas: React.FC = () => {
     });
     setActiveWorkflow(res.workflow);
     setPendingTool(null);
-    setSelectedNodeId(res.node.id);
+    selectSingleNode(res.node.id);
     if (autoRun && activeRunId) {
       await api.runRunNode(activeWorkflow.id, activeRunId, res.node.id);
     }
@@ -792,7 +1041,7 @@ const WorkspaceCanvas: React.FC = () => {
       autoRun: autoRun && !inRunMode,
     });
     setActiveWorkflow(res.workflow);
-    setSelectedNodeId(editingNode.node.id);
+    selectSingleNode(editingNode.node.id);
     const targetId = editingNode.node.id;
     setEditingNode(null);
     if (autoRun && activeRunId) {
@@ -802,7 +1051,7 @@ const WorkspaceCanvas: React.FC = () => {
 
   const handleSwitchWorkflow = async (id: string) => {
     if (id === activeWorkflow?.id) return;
-    setSelectedNodeId(null);
+    clearSelection();
     setContextMenu(null);
     lastVisitedChildByParentRef.current.clear();
     activeWorkflowIdRef.current = id;
@@ -827,7 +1076,7 @@ const WorkspaceCanvas: React.FC = () => {
     setActiveRunId(null);
     activeRunIdRef.current = null;
     setActiveRun(null);
-    setSelectedNodeId(null);
+    clearSelection();
     lastVisitedChildByParentRef.current.clear();
     setNewWorkflowName('');
     setSelectedTemplateId('');
@@ -858,7 +1107,7 @@ const WorkspaceCanvas: React.FC = () => {
     setActiveRunId(null);
     activeRunIdRef.current = null;
     setActiveRun(null);
-    setSelectedNodeId(null);
+    clearSelection();
     window.setTimeout(() => void fitView({ padding: 0.35, maxZoom: 1, duration: 200 }), 40);
   };
 
@@ -933,10 +1182,27 @@ const WorkspaceCanvas: React.FC = () => {
     }
   }, [waitingNodeIds, handleContinueNode]);
 
-  const selectedNode = useMemo(
-    () => activeWorkflow?.nodes.find((n) => n.id === selectedNodeId) || null,
-    [activeWorkflow, selectedNodeId]
+  const singleSelectedNodeId = useMemo(
+    () => (selectedNodeIds.size === 1 ? Array.from(selectedNodeIds)[0] : null),
+    [selectedNodeIds]
   );
+
+  const selectedNode = useMemo(
+    () =>
+      singleSelectedNodeId
+        ? activeWorkflow?.nodes.find((n) => n.id === singleSelectedNodeId) || null
+        : null,
+    [activeWorkflow, singleSelectedNodeId]
+  );
+
+  const selectedToolNodeIds = useMemo(() => {
+    if (!activeWorkflow || selectedNodeIds.size === 0) return [] as string[];
+    return activeWorkflow.nodes
+      .filter((n) => n.kind === 'tool' && selectedNodeIds.has(n.id))
+      .map((n) => n.id);
+  }, [activeWorkflow, selectedNodeIds]);
+
+  const hasClipboardNodes = Boolean(clipboard && clipboard.nodes.length > 0);
 
   const hasChildrenById = useMemo(() => {
     const map = new Set<string>();
@@ -1004,6 +1270,8 @@ const WorkspaceCanvas: React.FC = () => {
       const targetEl = e.target as HTMLElement | null;
       const hasOpenDropdown = Boolean(document.querySelector('.dropdown-menu'));
       const isEditable = isEditableTarget(targetEl);
+      const hasTextSelection = Boolean(window.getSelection?.()?.toString().trim());
+      const effectiveClipboard = clipboardRef.current || readClipboardStorage();
 
       const shortcutAction = resolveCanvasShortcutAction(e, {
         hasActiveWorkflow: Boolean(activeWorkflow),
@@ -1011,6 +1279,12 @@ const WorkspaceCanvas: React.FC = () => {
         hasOpenDropdown,
         isEditable,
         selectedNodeKind: selectedNode?.kind ?? null,
+        selectedCount: selectedNodeIds.size,
+        hasSelectedToolNodes: selectedToolNodeIds.length > 0,
+        hasClipboardNodes: Boolean(effectiveClipboard && effectiveClipboard.nodes.length > 0),
+        hasTextSelection,
+        isTopbarOrPopover: isTopbarOrPopoverTarget(targetEl),
+        isDrawerTarget: isDrawerTarget(targetEl),
       });
 
       if (shortcutAction === 'new-run') {
@@ -1032,6 +1306,48 @@ const WorkspaceCanvas: React.FC = () => {
         return;
       }
 
+      if (shortcutAction === 'copy') {
+        e.preventDefault();
+        e.stopPropagation();
+        handleCopyNodes();
+        return;
+      }
+
+      if (shortcutAction === 'cut') {
+        e.preventDefault();
+        e.stopPropagation();
+        void handleCutNodes();
+        return;
+      }
+
+      if (shortcutAction === 'paste') {
+        e.preventDefault();
+        e.stopPropagation();
+        void handlePasteNodes();
+        return;
+      }
+
+      if (shortcutAction === 'select-all') {
+        e.preventDefault();
+        e.stopPropagation();
+        const toolIds = activeWorkflow.nodes
+          .filter((n) => n.kind === 'tool')
+          .map((n) => n.id);
+        if (toolIds.length > 0) {
+          setSelectedNodeIds(new Set(toolIds));
+        } else if (activeWorkflow.nodes.length > 0) {
+          setSelectedNodeIds(new Set([activeWorkflow.nodes[0].id]));
+        }
+        return;
+      }
+
+      if (shortcutAction === 'delete') {
+        e.preventDefault();
+        e.stopPropagation();
+        void handleBatchDeleteNodes(selectedToolNodeIds);
+        return;
+      }
+
       if (hasOpenDropdown || isEditable || isTopbarOrPopoverTarget(targetEl)) {
         return;
       }
@@ -1046,10 +1362,12 @@ const WorkspaceCanvas: React.FC = () => {
         e.key === 'ArrowLeft' ||
         e.key === 'ArrowRight'
       ) {
+        const navAnchorId =
+          singleSelectedNodeId || (selectedNodeIds.size > 0 ? Array.from(selectedNodeIds)[0] : null);
         const nextId = findNextMindmapNode(
           activeWorkflow,
           graph.nodes,
-          selectedNodeId,
+          navAnchorId,
           e.key as NavDirection,
           lastVisitedChildByParentRef.current
         );
@@ -1058,7 +1376,7 @@ const WorkspaceCanvas: React.FC = () => {
         e.preventDefault();
         e.stopPropagation();
 
-        setSelectedNodeId(nextId);
+        selectSingleNode(nextId);
         ensureNodeVisible(nextId, true);
         const flowNodeEl = document.querySelector<HTMLElement>(
           `.react-flow__node[data-id="${CSS.escape(nextId)}"]`
@@ -1067,14 +1385,14 @@ const WorkspaceCanvas: React.FC = () => {
         return;
       }
 
-      if (e.key === 'Escape' && selectedNodeId) {
+      if (e.key === 'Escape' && selectedNodeIds.size > 0) {
         e.preventDefault();
         e.stopPropagation();
-        setSelectedNodeId(null);
+        clearSelection();
         return;
       }
 
-      if (e.key !== 'Tab') {
+      if (e.key !== 'Tab' || selectedNodeIds.size > 1) {
         return;
       }
 
@@ -1113,16 +1431,50 @@ const WorkspaceCanvas: React.FC = () => {
       handleOpenMenu(targetNode, x, y, true);
     };
 
+    const handleWindowPaste = (e: ClipboardEvent) => {
+      const hasBlockingOverlay = Boolean(
+        contextMenu ||
+          pendingTool ||
+          editingNode ||
+          showToolsModal ||
+          showSaveModal ||
+          showInputsModal ||
+          showStartRunModal ||
+          showNewWorkflowModal ||
+          deletingWorkflow
+      );
+      if (!activeWorkflow || hasBlockingOverlay) return;
+      const targetEl = e.target as HTMLElement | null;
+      if (
+        isEditableTarget(targetEl) ||
+        isTopbarOrPopoverTarget(targetEl) ||
+        Boolean(document.querySelector('.dropdown-menu'))
+      ) {
+        return;
+      }
+      const parsed = parseClipboardEnvelope(e.clipboardData?.getData('text/plain'));
+      if (!parsed) return;
+      e.preventDefault();
+      setClipboard(parsed);
+      clipboardRef.current = parsed;
+      writeClipboardStorage(parsed);
+      void handlePasteNodes(undefined, parsed);
+    };
+
     window.addEventListener('keydown', handleCanvasKeyDown, true);
+    window.addEventListener('paste', handleWindowPaste);
     return () => {
       window.removeEventListener('keydown', handleCanvasKeyDown, true);
+      window.removeEventListener('paste', handleWindowPaste);
     };
   }, [
     activeWorkflow,
     graph.nodes,
     states,
-    selectedNodeId,
+    selectedNodeIds,
+    singleSelectedNodeId,
     selectedNode,
+    selectedToolNodeIds,
     contextMenu,
     pendingTool,
     editingNode,
@@ -1132,10 +1484,16 @@ const WorkspaceCanvas: React.FC = () => {
     showStartRunModal,
     showNewWorkflowModal,
     deletingWorkflow,
+    selectSingleNode,
+    clearSelection,
     handleOpenMenu,
     handleRunNode,
     handleContinueNode,
     handleTriggerNewRun,
+    handleCopyNodes,
+    handleCutNodes,
+    handlePasteNodes,
+    handleBatchDeleteNodes,
     ensureNodeVisible,
   ]);
 
@@ -1383,6 +1741,14 @@ const WorkspaceCanvas: React.FC = () => {
         onNodeMouseEnter={handleNodeMouseEnter}
         onNodeMouseLeave={handleNodeMouseLeave}
         onPaneClick={handlePaneClick}
+        onPaneContextMenu={(e) => e.preventDefault()}
+        onSelectionStart={handleSelectionStart}
+        onSelectionEnd={handleSelectionEnd}
+        selectionOnDrag
+        selectionMode={SelectionMode.Partial}
+        panOnScroll
+        panOnDrag={[1, 2]}
+        multiSelectionKeyCode={['Meta', 'Control', 'Shift']}
         fitView
         fitViewOptions={FIT_VIEW_OPTIONS}
         minZoom={0.3}
@@ -1393,9 +1759,60 @@ const WorkspaceCanvas: React.FC = () => {
         proOptions={{ hideAttribution: true }}
       />
 
+      {selectedNodeIds.size > 1 && (
+        <div className="selection-toolbar" role="toolbar" aria-label="多选操作">
+          <span className="selection-toolbar-count">已选 {selectedNodeIds.size}</span>
+          {selectedToolNodeIds.length > 0 && (
+            <>
+              <button
+                type="button"
+                className="icon-btn"
+                title={`复制 (${copyShortcutLabel})`}
+                onClick={() => handleCopyNodes()}
+              >
+                <Icon name="copy" />
+                <span>复制</span>
+              </button>
+              <button
+                type="button"
+                className="icon-btn"
+                title={`剪切 (${cutShortcutLabel})`}
+                onClick={() => void handleCutNodes()}
+              >
+                <Icon name="cut" />
+                <span>剪切</span>
+              </button>
+              <button
+                type="button"
+                className="icon-btn selection-toolbar-danger"
+                title={`删除 (${deleteShortcutLabel})`}
+                onClick={() => void handleBatchDeleteNodes(selectedToolNodeIds)}
+              >
+                <Icon name="trash" color="#D70015" />
+                <span>删除</span>
+              </button>
+            </>
+          )}
+          <button
+            type="button"
+            className="node-action-btn"
+            title="取消选择 (Esc)"
+            onClick={clearSelection}
+          >
+            <Icon name="close" />
+          </button>
+        </div>
+      )}
+
+      {toastMessage && (
+        <div className="canvas-toast" role="status" aria-live="polite">
+          {toastMessage}
+        </div>
+      )}
+
       {contextMenu && (
         <ContextMenu
-          key={`${contextMenu.node.id}-${contextMenu.openedAt}`}
+          key={`${contextMenu.node.id}-${contextMenu.isMultiSelect ? 'multi' : 'single'}-${contextMenu.openedAt}`}
           x={contextMenu.x}
           y={contextMenu.y}
           targetNode={contextMenu.node}
@@ -1411,6 +1828,9 @@ const WorkspaceCanvas: React.FC = () => {
             states[contextMenu.node.id]?.status === 'ready'
           }
           canEditNode={canEditNode(contextMenu.node)}
+          canPaste={hasClipboardNodes}
+          isMultiSelect={Boolean(contextMenu.isMultiSelect)}
+          multiSelectToolCount={selectedToolNodeIds.length}
           openedByKeyboard={contextMenu.openedByKeyboard}
           onSelectTool={(t) => void handleSelectToolFromMenu(t)}
           onEditNode={handleStartEditNode}
@@ -1421,7 +1841,23 @@ const WorkspaceCanvas: React.FC = () => {
           onStopNode={(id) => void handleStopNode(id)}
           onTogglePauseAfter={(node) => void handleTogglePauseAfter(node)}
           onOpenExternal={handleOpenExternal}
+          onCopyNodes={() => {
+            if (contextMenu.isMultiSelect) {
+              handleCopyNodes();
+            } else {
+              handleCopyNodes([contextMenu.node.id]);
+            }
+          }}
+          onCutNodes={() => {
+            if (contextMenu.isMultiSelect) {
+              void handleCutNodes();
+            } else {
+              void handleCutNodes([contextMenu.node.id]);
+            }
+          }}
+          onPasteNodes={(parentId) => void handlePasteNodes(parentId)}
           onDeleteNode={(id) => void handleDeleteNode(id)}
+          onDeleteSelectedNodes={() => void handleBatchDeleteNodes(selectedToolNodeIds)}
           onOpenToolsModal={() => setShowToolsModal(true)}
           onClose={() => setContextMenu(null)}
         />
@@ -1465,7 +1901,7 @@ const WorkspaceCanvas: React.FC = () => {
           onEditNode={handleStartEditNode}
           onPromoteMissingParam={handlePromoteMissingParam}
           onDeclareInferredInput={handleDeclareInferredInput}
-          onClose={() => setSelectedNodeId(null)}
+          onClose={clearSelection}
         />
       )}
 
@@ -1484,7 +1920,7 @@ const WorkspaceCanvas: React.FC = () => {
           onStop={() => void handleStopNode(selectedNode.id)}
           onOpenExternal={handleOpenExternal}
           onFollowUp={(input) => handleFollowUpNode(selectedNode.id, input)}
-          onClose={() => setSelectedNodeId(null)}
+          onClose={clearSelection}
         />
       )}
 

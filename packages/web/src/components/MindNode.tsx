@@ -1,7 +1,11 @@
 import React from 'react';
 import { Handle, Position, type NodeProps, type Node } from '@xyflow/react';
 import type { MindNodeData } from '../layout';
-import { getNewRunShortcutLabel, NEW_RUN_ARIA_KEYSHORTCUTS } from '../shortcuts';
+import {
+  getCopyShortcutLabel,
+  getNewRunShortcutLabel,
+  NEW_RUN_ARIA_KEYSHORTCUTS,
+} from '../shortcuts';
 import { Icon } from './Icon';
 
 export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, selected }) => {
@@ -13,10 +17,12 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     runtime,
     rootParams,
     isRunMode,
+    isMultiSelected,
     onOpenMenu,
     onRun,
     onContinue,
     onStop,
+    onCopy,
     onDelete,
     onOpenExternal,
     onEditInputs,
@@ -62,7 +68,7 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
 
   const nodePill = (
     <div
-      className={`mind-node ${isRoot ? 'is-root' : ''} ${selected ? 'is-selected' : ''} ${isWaiting ? 'is-waiting' : ''}`}
+      className={`mind-node ${isRoot ? 'is-root' : ''} ${selected ? 'is-selected' : ''} ${isMultiSelected ? 'is-multi-selected' : ''} ${isWaiting ? 'is-waiting' : ''}`}
       data-node-id={node.id}
       onContextMenu={handleContextMenu}
     >
@@ -174,6 +180,20 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
             }}
           >
             <Icon name="stop" />
+          </button>
+        )}
+
+        {!isRoot && (
+          <button
+            type="button"
+            className="node-action-btn"
+            title={`复制 (${getCopyShortcutLabel()})`}
+            onClick={(e) => {
+              e.stopPropagation();
+              onCopy(node.id);
+            }}
+          >
+            <Icon name="copy" />
           </button>
         )}
 

@@ -144,6 +144,38 @@ export const api = {
       { method: 'DELETE' }
     );
   },
+  batchDeleteNodes(
+    workflowId: string,
+    nodeIds: string[]
+  ): Promise<{ workflow: WorkflowDocument; deletedIds: string[] }> {
+    return request(`/api/workflows/${encodeURIComponent(workflowId)}/nodes/batch-delete`, {
+      method: 'POST',
+      body: JSON.stringify({ nodeIds }),
+    });
+  },
+  pasteNodes(
+    workflowId: string,
+    payload: {
+      parentId: string;
+      nodes: Array<{
+        id: string;
+        parentId: string | null;
+        toolId: string;
+        title: string;
+        params: Record<string, unknown>;
+        pauseAfter?: boolean;
+      }>;
+    }
+  ): Promise<{
+    workflow: WorkflowDocument;
+    pastedRootIds: string[];
+    pastedNodes: WorkflowNode[];
+  }> {
+    return request(`/api/workflows/${encodeURIComponent(workflowId)}/nodes/paste`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
   runNode(workflowId: string, nodeId: string): Promise<{ ok: boolean }> {
     return request(
       `/api/workflows/${encodeURIComponent(workflowId)}/nodes/${encodeURIComponent(nodeId)}/run`,
