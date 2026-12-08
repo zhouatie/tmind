@@ -75,8 +75,21 @@ program
       openBrowser(running.url);
     }
 
+    let shuttingDown = false;
     const shutdown = async () => {
-      await running.close();
+      if (shuttingDown) {
+        process.exit(1);
+      }
+      shuttingDown = true;
+      const forceTimer = setTimeout(() => {
+        process.exit(1);
+      }, 3000);
+      forceTimer.unref?.();
+      try {
+        await running.close();
+      } finally {
+        clearTimeout(forceTimer);
+      }
       process.exit(0);
     };
     process.on('SIGINT', () => void shutdown());
@@ -105,8 +118,21 @@ program
       const engine = new ExecutionEngine(registry);
       const nodeTitleById = new Map(doc.nodes.map((n) => [n.id, n.title]));
 
+      let cleaningUp = false;
       const cleanup = async () => {
-        await engine.stopAll();
+        if (cleaningUp) {
+          process.exit(130);
+        }
+        cleaningUp = true;
+        const forceTimer = setTimeout(() => {
+          process.exit(130);
+        }, 3000);
+        forceTimer.unref?.();
+        try {
+          await engine.stopAll();
+        } finally {
+          clearTimeout(forceTimer);
+        }
         process.exit(130);
       };
       process.on('SIGINT', () => void cleanup());

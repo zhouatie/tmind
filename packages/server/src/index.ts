@@ -590,6 +590,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         });
 
         const url = `http://${host}:${info.port}`;
+        let closingPromise: Promise<void> | null = null;
         resolve({
           url,
           port: info.port,
@@ -597,12 +598,26 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           registry,
           store,
           templates,
-          close: async () => {
-            await engine.stopAll();
-            wss.close();
-            await new Promise<void>((res) => {
-              (httpServer as unknown as Server).close(() => res());
-            });
+          close: () => {
+            if (closingPromise) return closingPromise;
+            closingPromise = (async () => {
+              await engine.stopAll();
+              for (const ws of sockets) {
+                ws.terminate();
+              }
+              sockets.clear();
+              for (const client of wss.clients) {
+                client.terminate();
+              }
+              wss.close();
+              const rawServer = httpServer as unknown as Server;
+              await new Promise<void>((res) => {
+                rawServer.close(() => res());
+                rawServer.closeIdleConnections?.();
+                rawServer.closeAllConnections?.();
+              });
+            })();
+            return closingPromise;
           },
         });
       }
