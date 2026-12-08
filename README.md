@@ -130,6 +130,7 @@ node packages/cli/dist/index.js
 | `popo-doc` | 文档 | oneshot | 通过 `popo-cli` 读取 POPO 文档 |
 | `bugbash-doc` | 文档 | oneshot | 通过独立 CLI + `mws` + `popo-cli` 自动补全 Febase 发布单与客户端测试包二维码，在 POPO 个人空间「开发记录」目录创建或更新标准 Bugbash 文档 |
 | `music-test-pkg` | 测试 | oneshot | 通过独立 CLI + `mws` 获取最新云音乐 Android / iOS 测试环境安装包二维码、详情页与直链下载地址 |
+| `overmind-testcase` | 测试 | oneshot | 通过独立 CLI + `mws` 为 Overmind 任务自动查询或创建测试计划、添加 `TESTCASE_EXE` 用例、写入前置条件/步骤/预期/是否冒烟，默认支持 T3 Code 自动生成，以及手动/JSON/文件/上游输出导入、可选流转「测试通过」及回读校验 |
 | `febase-pretest-deploy` | 部署 | oneshot | 通过独立 CLI + `mws` 一键部署 Febase 预发测试环境（仅限 `PRETEST`） |
 
 示例插件都是普通 JSON，可按同一协议自建工具。
