@@ -52,6 +52,10 @@ import {
   type RootDisplayParamItem,
 } from './workflow-inputs';
 import {
+  resolveContextMenuSelection,
+  shouldClearSelectionOnOpenPicker,
+} from './selection';
+import {
   getCopyShortcutLabel,
   getCutShortcutLabel,
   getDeleteShortcutLabel,
@@ -475,10 +479,12 @@ const WorkspaceCanvas: React.FC = () => {
 
   const handleOpenMenu = useCallback(
     (node: WorkflowNode, x: number, y: number) => {
-      const currentSelected = selectedNodeIdsRef.current;
-      const isMultiSelect = currentSelected.size > 1 && currentSelected.has(node.id);
-      if (!isMultiSelect && (!currentSelected.has(node.id) || currentSelected.size > 1)) {
-        selectSingleNode(node.id);
+      const { isMultiSelect, shouldClearSelection } = resolveContextMenuSelection(
+        selectedNodeIdsRef.current,
+        node.id
+      );
+      if (shouldClearSelection) {
+        clearSelection();
       }
       setNodePicker(null);
       setContextMenu({
@@ -489,12 +495,14 @@ const WorkspaceCanvas: React.FC = () => {
         openedAt: Date.now(),
       });
     },
-    [selectSingleNode]
+    [clearSelection]
   );
 
   const handleOpenPicker = useCallback(
     (node: WorkflowNode, explicitAnchorRect?: PickerAnchorRect) => {
-      selectSingleNode(node.id);
+      if (shouldClearSelectionOnOpenPicker(selectedNodeIdsRef.current)) {
+        clearSelection();
+      }
       setContextMenu(null);
 
       let anchorRect = explicitAnchorRect;
@@ -523,7 +531,7 @@ const WorkspaceCanvas: React.FC = () => {
         openedAt: Date.now(),
       });
     },
-    [selectSingleNode]
+    [clearSelection]
   );
 
   const handleOpenExternal = useCallback((url: string) => {
