@@ -144,7 +144,23 @@ program
       const registry = new ToolRegistry(process.cwd());
       const runStore = new RunStore();
       const engine = new ExecutionEngine(registry);
-      const nodeTitleById = new Map(doc.nodes.map((n) => [n.id, n.title]));
+      const installedTools = await registry.listTools();
+      const toolNameById = new Map(
+        installedTools.map((t) => [t.manifest.id, t.manifest.name])
+      );
+      const nodeById = new Map(doc.nodes.map((n) => [n.id, n]));
+      const formatNodeLabel = (nodeId: string, resolvedTitle?: string): string => {
+        const node = nodeById.get(nodeId);
+        const toolName = node?.toolId ? toolNameById.get(node.toolId)?.trim() : undefined;
+        const summary = (resolvedTitle || node?.title || '').trim();
+        if (toolName) {
+          if (!summary || summary.toLowerCase() === toolName.toLowerCase()) {
+            return toolName;
+          }
+          return `${toolName} · ${summary}`;
+        }
+        return summary || nodeId;
+      };
 
       const inputs = parseInputArgs(opts.input);
       const overrides = parseSetOverrides(opts.set);
@@ -175,8 +191,12 @@ program
       process.on('SIGTERM', () => void cleanup());
 
       const startedNodes = new Set<string>();
+      const latestTitleByNodeId = new Map<string, string>();
       engine.on('node:state', (state: NodeRuntimeState) => {
-        const title = state.resolvedTitle || nodeTitleById.get(state.nodeId) || state.nodeId;
+        if (state.resolvedTitle) {
+          latestTitleByNodeId.set(state.nodeId, state.resolvedTitle);
+        }
+        const title = formatNodeLabel(state.nodeId, state.resolvedTitle);
         if (state.status === 'running' && !startedNodes.has(state.nodeId)) {
           startedNodes.add(state.nodeId);
           console.log(`[${title}] start: ${state.command || ''}`);
@@ -193,7 +213,7 @@ program
       });
 
       engine.on('node:log', (log: NodeLogEvent) => {
-        const title = nodeTitleById.get(log.nodeId) || log.nodeId;
+        const title = formatNodeLabel(log.nodeId, latestTitleByNodeId.get(log.nodeId));
         const lines = log.chunk.replace(/\r\n/g, '\n').split('\n');
         for (const line of lines) {
           if (!line) continue;

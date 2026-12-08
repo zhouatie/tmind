@@ -14,6 +14,7 @@ import { Icon } from './Icon';
 export interface OutputDrawerProps {
   node: WorkflowNode;
   displayTitle: string;
+  displayDetail?: string;
   hasChildren: boolean;
   runtime?: NodeRuntimeState;
   canEdit?: boolean;
@@ -31,6 +32,7 @@ export interface OutputDrawerProps {
 export const OutputDrawer: React.FC<OutputDrawerProps> = ({
   node,
   displayTitle,
+  displayDetail,
   hasChildren,
   runtime,
   canEdit,
@@ -256,7 +258,13 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
   return (
     <aside className="output-drawer">
       <div className="drawer-header">
-        <h2 className="drawer-title">{displayTitle}</h2>
+        <h2
+          className="drawer-title"
+          title={displayDetail ? `${displayTitle} · ${displayDetail}` : displayTitle}
+        >
+          <span>{displayTitle}</span>
+          {displayDetail && <span className="drawer-title-detail">{displayDetail}</span>}
+        </h2>
         <div className="drawer-actions">
           {externalUrl && onOpenExternal && !isWaiting && (
             <button

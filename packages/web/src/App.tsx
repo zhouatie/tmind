@@ -18,6 +18,7 @@ import {
   type NavDirection,
   type NodeParamHighlightRole,
 } from './layout';
+import { resolveNodeDisplay } from './node-display';
 import type {
   GlobalRunItem,
   InstalledTool,
@@ -2399,24 +2400,35 @@ const WorkspaceCanvas: React.FC = () => {
         />
       )}
 
-      {selectedNode && selectedNode.kind === 'tool' && (
-        <OutputDrawer
-          node={selectedNode}
-          displayTitle={states[selectedNode.id]?.resolvedTitle || selectedNode.title}
-          hasChildren={hasChildrenById.has(selectedNode.id)}
-          runtime={states[selectedNode.id]}
-          canEdit={canEditNode(selectedNode)}
-          followUp={selectedNodeFollowUp.config}
-          canFollowUp={selectedNodeFollowUp.canFollowUp}
-          onEdit={() => handleStartEditNode(selectedNode)}
-          onRun={() => void handleRunNode(selectedNode.id)}
-          onContinue={() => void handleContinueNode(selectedNode.id)}
-          onStop={() => void handleStopNode(selectedNode.id)}
-          onOpenExternal={handleOpenExternal}
-          onFollowUp={(input) => handleFollowUpNode(selectedNode.id, input)}
-          onClose={clearSelection}
-        />
-      )}
+      {selectedNode &&
+        selectedNode.kind === 'tool' &&
+        (() => {
+          const selectedDisplay = resolveNodeDisplay(
+            selectedNode,
+            selectedNode.toolId ? toolsById.get(selectedNode.toolId) : undefined,
+            states[selectedNode.id],
+            activeWorkflow?.inputs
+          );
+          return (
+            <OutputDrawer
+              node={selectedNode}
+              displayTitle={selectedDisplay.primary}
+              displayDetail={selectedDisplay.detail}
+              hasChildren={hasChildrenById.has(selectedNode.id)}
+              runtime={states[selectedNode.id]}
+              canEdit={canEditNode(selectedNode)}
+              followUp={selectedNodeFollowUp.config}
+              canFollowUp={selectedNodeFollowUp.canFollowUp}
+              onEdit={() => handleStartEditNode(selectedNode)}
+              onRun={() => void handleRunNode(selectedNode.id)}
+              onContinue={() => void handleContinueNode(selectedNode.id)}
+              onStop={() => void handleStopNode(selectedNode.id)}
+              onOpenExternal={handleOpenExternal}
+              onFollowUp={(input) => handleFollowUpNode(selectedNode.id, input)}
+              onClose={clearSelection}
+            />
+          );
+        })()}
 
       {showInputsModal && activeWorkflow && (
         <WorkflowInputsModal

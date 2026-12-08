@@ -636,12 +636,31 @@ button {
   background: var(--accent);
 }
 
-.mind-node-title {
+.mind-node-label {
   flex: 1;
+  min-width: 0;
+  display: inline-flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.mind-node-title {
+  flex-shrink: 0;
   font-size: 14px;
   font-weight: 500;
   color: var(--text-primary);
   white-space: nowrap;
+}
+
+.mind-node-detail {
+  max-width: 200px;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 400;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .status-dot {
@@ -1689,12 +1708,20 @@ button {
 }
 
 .drawer-title {
+  min-width: 0;
   font-size: 18px;
   font-weight: 600;
   color: var(--text-primary);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.drawer-title-detail {
+  margin-left: 8px;
+  font-size: 14px;
+  font-weight: 400;
+  color: var(--text-secondary);
 }
 
 .drawer-actions {

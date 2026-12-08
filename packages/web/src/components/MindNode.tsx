@@ -12,6 +12,7 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
   const {
     node,
     displayTitle,
+    displayDetail,
     hasChildren,
     tool,
     runtime,
@@ -109,7 +110,14 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
         color={isRoot ? '#FFFFFF' : '#181818'}
       />
 
-      <span className="mind-node-title">{displayTitle}</span>
+      <span className="mind-node-label">
+        <span className="mind-node-title">{displayTitle}</span>
+        {!isRoot && displayDetail && (
+          <span className="mind-node-detail" title={displayDetail}>
+            {displayDetail}
+          </span>
+        )}
+      </span>
 
       {!isRoot && node.pauseAfter && (
         <span className="mind-node-pause" title="执行后暂停">

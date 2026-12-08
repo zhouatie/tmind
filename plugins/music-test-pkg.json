@@ -20,7 +20,7 @@
     "packageUrl": "{{output.json.url}}"
   },
   "externalUrl": "{{output.json.url}}",
-  "titleTemplate": "{{output.json.summary || '获取云音乐测试包'}}",
+  "titleTemplate": "{{output.json.summary}}",
   "params": [
     {
       "key": "platform",
