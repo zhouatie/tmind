@@ -24,6 +24,7 @@ export interface OutputDrawerProps {
   onRun: () => void;
   onContinue: () => void;
   onStop: () => void;
+  onCleanup?: () => void;
   onOpenExternal?: (url: string) => void;
   onFollowUp?: (input: string) => Promise<void>;
   onClose: () => void;
@@ -42,6 +43,7 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
   onRun,
   onContinue,
   onStop,
+  onCleanup,
   onOpenExternal,
   onFollowUp,
   onClose,
@@ -74,6 +76,13 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
   const isWaiting = status === 'waiting';
   const externalUrl = runtime?.externalUrl;
   const showComposer = Boolean(followUp && canFollowUp && onFollowUp);
+  const showHeaderCleanup =
+    node.kind === 'tool' &&
+    Boolean(onCleanup) &&
+    (runtime?.cleanupStatus === 'pending' ||
+      runtime?.cleanupStatus === 'needs_force' ||
+      runtime?.cleanupStatus === 'failed');
+  const isCleaning = runtime?.cleanupStatus === 'cleaning';
   const showHeaderContinue =
     node.kind === 'tool' &&
     !isRunning &&
@@ -284,6 +293,17 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
               onClick={onContinue}
             >
               <Icon name="continue" />
+            </button>
+          )}
+          {showHeaderCleanup && onCleanup && (
+            <button
+              type="button"
+              className="node-action-btn"
+              title="清理资源"
+              disabled={isCleaning}
+              onClick={onCleanup}
+            >
+              <Icon name="cleanup" />
             </button>
           )}
           {canEdit && onEdit && (

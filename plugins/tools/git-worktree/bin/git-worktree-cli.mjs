@@ -84,6 +84,7 @@ async function main() {
       execGit,
       execCmd,
       execShell,
+      contextFile: process.env.TMIND_CONTEXT_FILE || '',
       log: (line) => process.stderr.write(`${line}\n`),
     });
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);

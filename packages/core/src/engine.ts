@@ -6,14 +6,20 @@ import { ensureDir } from './paths.js';
 import { parseOutputJson, renderTemplate } from './template.js';
 import { ToolRegistry } from './tool-registry.js';
 import {
+  collectSubtreesIds,
+  computeCleanupResourceLabel,
   computeNodeTitle,
   extractExternalUrl,
   extractRuntimeProvides,
+  isNodeContextCleanable,
   resolveNodeContext,
   resolveWorkflowInputs,
 } from './workflow-store.js';
 import { computeRunStatus, getRunDir } from './run-store.js';
 import type {
+  CleanupBlockedNode,
+  CleanupFailedNode,
+  CleanupResult,
   NodeLogEvent,
   NodeRuntimeState,
   RunWorkflowResult,
@@ -53,6 +59,24 @@ export interface ContinueNodeOptions {
   inputs?: Record<string, unknown>;
   paramOverridesByNode?: Record<string, Record<string, unknown>>;
   keepDaemons?: boolean;
+}
+
+export interface CleanupNodesOptions {
+  runId?: string;
+  nodeIds?: string[];
+  inputs?: Record<string, unknown>;
+  paramOverridesByNode?: Record<string, Record<string, unknown>>;
+  force?: boolean;
+}
+
+interface ActiveNodeMeta {
+  manifest: ToolManifest;
+  node: WorkflowNode;
+  contextFile: string;
+  mergedParams: Record<string, unknown>;
+  baseContext: Record<string, string>;
+  inputs: Record<string, unknown>;
+  previousResolvedContext?: Record<string, string>;
 }
 
 function normalizeRunId(runId?: string): string {
@@ -142,10 +166,56 @@ function readContextFile(filePath: string): Record<string, string> | undefined {
   }
 }
 
+function getNodeDepth(doc: WorkflowDocument, nodeId: string): number {
+  const byId = new Map(doc.nodes.map((n) => [n.id, n]));
+  let depth = 0;
+  let cursor = byId.get(nodeId);
+  const seen = new Set<string>();
+  while (cursor?.parentId && !seen.has(cursor.id)) {
+    seen.add(cursor.id);
+    depth += 1;
+    cursor = byId.get(cursor.parentId);
+  }
+  return depth;
+}
+
+function extractCleanupMessage(stdoutText: string, stderrText: string, fallback: string): string {
+  const parsed = stdoutText ? parseOutputJson(stdoutText) : undefined;
+  if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+    const obj = parsed as Record<string, unknown>;
+    if (typeof obj.reason === 'string' && obj.reason.trim()) {
+      return obj.reason.trim();
+    }
+    if (typeof obj.error === 'string' && obj.error.trim()) {
+      return obj.error.trim();
+    }
+  }
+  const errLine = stderrText
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .pop();
+  if (errLine) {
+    return errLine.slice(0, 300);
+  }
+  const outLine = stdoutText
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .pop();
+  if (outLine && !outLine.startsWith('{')) {
+    return outLine.slice(0, 300);
+  }
+  return fallback;
+}
+
 export class ExecutionEngine extends EventEmitter {
   private readonly registry: ToolRegistry;
   private readonly states = new Map<string, NodeRuntimeState>();
   private readonly children = new Map<string, ChildProcess>();
+  private readonly activeMeta = new Map<string, ActiveNodeMeta>();
 
   constructor(registry: ToolRegistry) {
     super();
@@ -212,15 +282,82 @@ export class ExecutionEngine extends EventEmitter {
     this.emit('node:log', event);
   }
 
+  private applyCleanupAvailability(
+    state: NodeRuntimeState,
+    manifest: ToolManifest,
+    node: WorkflowNode,
+    mergedParams: Record<string, unknown>,
+    baseContext: Record<string, string>,
+    inputs: Record<string, unknown>
+  ): void {
+    if (
+      state.cleanupStatus !== 'cleaned' &&
+      isNodeContextCleanable(manifest, state.resolvedContext)
+    ) {
+      state.cleanupStatus = 'pending';
+      const label = computeCleanupResourceLabel(
+        manifest,
+        node,
+        mergedParams,
+        { ...baseContext, ...(state.resolvedContext || {}) },
+        inputs
+      );
+      if (label) {
+        state.cleanupResourceLabel = label;
+      }
+    }
+  }
+
+  private captureEarlyContext(meta: ActiveNodeMeta, state: NodeRuntimeState): boolean {
+    const fileContext = readContextFile(meta.contextFile);
+    if (!fileContext) return false;
+
+    const extracted = extractRuntimeProvides(
+      meta.manifest,
+      meta.node,
+      meta.mergedParams,
+      meta.baseContext,
+      '',
+      fileContext,
+      meta.inputs
+    );
+    const merged = {
+      ...(meta.previousResolvedContext || {}),
+      ...(state.resolvedContext || {}),
+      ...extracted,
+    };
+    if (Object.keys(merged).length === 0) return false;
+
+    const prevJson = JSON.stringify(state.resolvedContext || {});
+    const prevCleanupStatus = state.cleanupStatus;
+    state.resolvedContext = merged;
+    this.applyCleanupAvailability(
+      state,
+      meta.manifest,
+      meta.node,
+      meta.mergedParams,
+      meta.baseContext,
+      meta.inputs
+    );
+    return (
+      JSON.stringify(state.resolvedContext) !== prevJson ||
+      state.cleanupStatus !== prevCleanupStatus
+    );
+  }
+
   async stopNode(workflowId: string, nodeId: string, runId?: string): Promise<void> {
     const normalized = normalizeRunId(runId);
     const key = stateKey(workflowId, normalized, nodeId);
     const child = this.children.get(key);
+    const meta = this.activeMeta.get(key);
     const current = this.states.get(key);
     const hadChild = Boolean(child);
 
     if (child) {
       this.children.delete(key);
+    }
+    if (meta) {
+      this.activeMeta.delete(key);
     }
 
     if (
@@ -229,16 +366,31 @@ export class ExecutionEngine extends EventEmitter {
         current.status === 'ready' ||
         (hadChild && current.status === 'waiting'))
     ) {
-      this.emitState({
+      const stoppedState: NodeRuntimeState = {
         ...current,
         status: 'stopped',
         waitingReason: undefined,
         endedAt: new Date().toISOString(),
-      });
+      };
+      if (meta) {
+        this.captureEarlyContext(meta, stoppedState);
+      }
+      this.emitState(stoppedState);
     }
 
     if (child && child.pid) {
       await killProcessGroup(child.pid);
+    }
+
+    // Re-check contextFile after process exits in case resource creation flushed just before termination
+    if (meta) {
+      const latest = this.states.get(key);
+      if (latest && latest.status === 'stopped') {
+        const nextState: NodeRuntimeState = { ...latest };
+        if (this.captureEarlyContext(meta, nextState)) {
+          this.emitState(nextState);
+        }
+      }
     }
   }
 
@@ -615,6 +767,14 @@ export class ExecutionEngine extends EventEmitter {
       initialExternalUrl: prevState?.externalUrl,
       previousResolvedContext:
         Object.keys(previousResolvedContext).length > 0 ? previousResolvedContext : undefined,
+      preservedCleanup: prevState?.cleanupStatus
+        ? {
+            cleanupStatus: prevState.cleanupStatus,
+            cleanupReason: prevState.cleanupReason,
+            cleanupResourceLabel: prevState.cleanupResourceLabel,
+            cleanedAt: prevState.cleanedAt,
+          }
+        : undefined,
       inputEnv: input,
       isFollowUp: true,
     });
@@ -663,6 +823,10 @@ export class ExecutionEngine extends EventEmitter {
     initialResolvedTitle?: string;
     initialExternalUrl?: string;
     previousResolvedContext?: Record<string, string>;
+    preservedCleanup?: Pick<
+      NodeRuntimeState,
+      'cleanupStatus' | 'cleanupReason' | 'cleanupResourceLabel' | 'cleanedAt'
+    >;
     inputEnv?: string;
     isFollowUp?: boolean;
   }): Promise<NodeRuntimeState> {
@@ -684,6 +848,7 @@ export class ExecutionEngine extends EventEmitter {
       initialResolvedTitle,
       initialExternalUrl,
       previousResolvedContext,
+      preservedCleanup,
       inputEnv,
       isFollowUp,
     } = opts;
@@ -706,6 +871,12 @@ export class ExecutionEngine extends EventEmitter {
       ...(initialResolvedTitle ? { resolvedTitle: initialResolvedTitle } : {}),
       ...(initialExternalUrl ? { externalUrl: initialExternalUrl } : {}),
       ...(previousResolvedContext ? { resolvedContext: { ...previousResolvedContext } } : {}),
+      ...(preservedCleanup?.cleanupStatus ? { cleanupStatus: preservedCleanup.cleanupStatus } : {}),
+      ...(preservedCleanup?.cleanupReason ? { cleanupReason: preservedCleanup.cleanupReason } : {}),
+      ...(preservedCleanup?.cleanupResourceLabel
+        ? { cleanupResourceLabel: preservedCleanup.cleanupResourceLabel }
+        : {}),
+      ...(preservedCleanup?.cleanedAt ? { cleanedAt: preservedCleanup.cleanedAt } : {}),
     };
     this.emitState({ ...state });
 
@@ -727,6 +898,16 @@ export class ExecutionEngine extends EventEmitter {
 
       const key = stateKey(doc.id, runId, node.id);
       this.children.set(key, child);
+      const nodeMeta: ActiveNodeMeta = {
+        manifest,
+        node,
+        contextFile,
+        mergedParams,
+        baseContext,
+        inputs,
+        previousResolvedContext,
+      };
+      this.activeMeta.set(key, nodeMeta);
       state.pid = child.pid;
       this.emitState({ ...state });
 
@@ -755,6 +936,7 @@ export class ExecutionEngine extends EventEmitter {
         if (Object.keys(merged).length > 0) {
           state.resolvedContext = merged;
         }
+        this.applyCleanupAvailability(state, manifest, node, mergedParams, baseContext, inputs);
 
         const parsedJson = stdoutText ? parseOutputJson(stdoutText) : undefined;
         const computedTitle = computeNodeTitle(
@@ -844,6 +1026,7 @@ export class ExecutionEngine extends EventEmitter {
         const isCurrentChild = this.children.get(key) === child;
         if (isCurrentChild) {
           this.children.delete(key);
+          this.activeMeta.delete(key);
         } else {
           const latest = this.states.get(key);
           settle(
@@ -871,6 +1054,7 @@ export class ExecutionEngine extends EventEmitter {
         const isCurrentChild = this.children.get(key) === child;
         if (isCurrentChild) {
           this.children.delete(key);
+          this.activeMeta.delete(key);
         } else {
           const latest = this.states.get(key);
           settle(
@@ -911,6 +1095,7 @@ export class ExecutionEngine extends EventEmitter {
           } else {
             state.status = 'failed';
             state.waitingReason = undefined;
+            this.captureEarlyContext(nodeMeta, state);
           }
         }
         this.emitState({ ...state });
@@ -1135,5 +1320,397 @@ export class ExecutionEngine extends EventEmitter {
     };
     this.emit('workflow:done', result);
     return result;
+  }
+
+  async getBlueprintStatesWithCleanup(
+    doc: WorkflowDocument
+  ): Promise<Record<string, NodeRuntimeState>> {
+    const states = this.getWorkflowStates(doc.id);
+    const installedTools = await this.registry.listTools();
+    const toolsById = new Map<string, ToolManifest>(
+      installedTools.map((t) => [t.manifest.id, t.manifest])
+    );
+
+    for (const node of doc.nodes) {
+      if (node.kind !== 'tool' || !node.toolId) continue;
+      const manifest = toolsById.get(node.toolId);
+      if (!manifest?.cleanup?.command) continue;
+
+      const existing = states[node.id];
+      if (existing) {
+        if (
+          !existing.cleanupStatus &&
+          isNodeContextCleanable(manifest, existing.resolvedContext)
+        ) {
+          const parentContext = node.parentId
+            ? resolveNodeContext(doc, node.parentId, toolsById, true, states)
+            : {};
+          const label = computeCleanupResourceLabel(
+            manifest,
+            node,
+            node.params,
+            { ...parentContext, ...(existing.resolvedContext || {}) }
+          );
+          const next: NodeRuntimeState = {
+            ...existing,
+            cleanupStatus: 'pending',
+            ...(label ? { cleanupResourceLabel: label } : {}),
+          };
+          states[node.id] = next;
+        }
+        continue;
+      }
+
+      if (isNodeContextCleanable(manifest, node.resolvedContext)) {
+        const parentContext = node.parentId
+          ? resolveNodeContext(doc, node.parentId, toolsById, true, states)
+          : {};
+        const label = computeCleanupResourceLabel(
+          manifest,
+          node,
+          node.params,
+          { ...parentContext, ...(node.resolvedContext || {}) }
+        );
+        states[node.id] = {
+          workflowId: doc.id,
+          nodeId: node.id,
+          status: 'success',
+          output: '',
+          resolvedContext: { ...node.resolvedContext },
+          cleanupStatus: 'pending',
+          ...(label ? { cleanupResourceLabel: label } : {}),
+        };
+      }
+    }
+
+    return states;
+  }
+
+  async cleanupRun(
+    doc: WorkflowDocument,
+    runId?: string,
+    options: Omit<CleanupNodesOptions, 'runId'> = {}
+  ): Promise<CleanupResult> {
+    return this.cleanupNodes(doc, { ...options, runId });
+  }
+
+  async cleanupNodes(
+    doc: WorkflowDocument,
+    options: CleanupNodesOptions = {}
+  ): Promise<CleanupResult> {
+    const runId = normalizeRunId(options.runId);
+    const publicRunId = runId === DEFAULT_RUN_ID ? undefined : runId;
+    const effectiveInputs = resolveWorkflowInputs(doc, options.inputs);
+    const force = Boolean(options.force);
+
+    // 1. Stop any running processes in scope (including descendants) so file handles are released
+    if (options.nodeIds && options.nodeIds.length > 0) {
+      const stopIds = collectSubtreesIds(doc, options.nodeIds);
+      await Promise.all(
+        Array.from(stopIds).map((id) => this.stopNode(doc.id, id, runId))
+      );
+    } else {
+      await this.stopRun(doc.id, runId);
+    }
+
+    const installedTools = await this.registry.listTools();
+    const toolsById = new Map<string, ToolManifest>(
+      installedTools.map((t) => [t.manifest.id, t.manifest])
+    );
+
+    const targetIds =
+      options.nodeIds && options.nodeIds.length > 0
+        ? new Set(options.nodeIds)
+        : new Set(doc.nodes.filter((n) => n.kind === 'tool').map((n) => n.id));
+
+    const scopedDoc = stripBlueprintResolvedContext(doc, runId);
+    const liveStates = this.getWorkflowStates(doc.id, runId);
+
+    interface CleanupCandidate {
+      node: WorkflowNode;
+      manifest: ToolManifest;
+      ownContext: Record<string, string>;
+      existingState?: NodeRuntimeState;
+      depth: number;
+      startedAt: string;
+    }
+
+    const candidates: CleanupCandidate[] = [];
+    for (const node of doc.nodes) {
+      if (node.kind !== 'tool' || !node.toolId || !targetIds.has(node.id)) {
+        continue;
+      }
+      const manifest = toolsById.get(node.toolId);
+      if (!manifest?.cleanup?.command) {
+        continue;
+      }
+
+      const existingState = liveStates[node.id];
+      if (existingState?.cleanupStatus === 'cleaned') {
+        continue;
+      }
+
+      const ownContext =
+        existingState?.resolvedContext ||
+        (runId === DEFAULT_RUN_ID ? node.resolvedContext : undefined);
+
+      if (!isNodeContextCleanable(manifest, ownContext)) {
+        continue;
+      }
+
+      candidates.push({
+        node,
+        manifest,
+        ownContext: { ...ownContext! },
+        existingState,
+        depth: getNodeDepth(doc, node.id),
+        startedAt: existingState?.startedAt || '',
+      });
+    }
+
+    // Reverse topological order: deepest child nodes first, then most recently started
+    candidates.sort((a, b) => {
+      if (b.depth !== a.depth) return b.depth - a.depth;
+      return b.startedAt.localeCompare(a.startedAt);
+    });
+
+    const cleanedNodeIds: string[] = [];
+    const blockedNodes: CleanupBlockedNode[] = [];
+    const failedNodes: CleanupFailedNode[] = [];
+    const shell = process.env.SHELL || '/bin/zsh';
+
+    for (const item of candidates) {
+      const { node, manifest, ownContext } = item;
+      const cleanupCfg = manifest.cleanup!;
+      const latestLiveStates = this.getWorkflowStates(doc.id, runId);
+      const parentContext = node.parentId
+        ? resolveNodeContext(
+            scopedDoc,
+            node.parentId,
+            toolsById,
+            true,
+            latestLiveStates,
+            effectiveInputs
+          )
+        : {};
+      const mergedContext: Record<string, string> = {
+        ...parentContext,
+        ...ownContext,
+      };
+
+      const rawMergedParams: Record<string, unknown> = {
+        ...node.params,
+        ...(options.paramOverridesByNode?.[node.id] || {}),
+      };
+      const mergedParams: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(rawMergedParams)) {
+        mergedParams[k] =
+          typeof v === 'string'
+            ? renderTemplate(v, {
+                params: {},
+                inputs: effectiveInputs,
+                context: mergedContext,
+                parent: { output: '', outputFile: '' },
+                node: { id: node.id, title: node.title },
+              })
+            : v;
+      }
+
+      const resourceLabel =
+        item.existingState?.cleanupResourceLabel ||
+        computeCleanupResourceLabel(manifest, node, mergedParams, mergedContext, effectiveInputs);
+
+      const templateCmd =
+        force && cleanupCfg.forceCommand ? cleanupCfg.forceCommand : cleanupCfg.command;
+      const renderedCommand = renderTemplate(templateCmd, {
+        params: mergedParams,
+        inputs: effectiveInputs,
+        context: mergedContext,
+        parent: { output: '', outputFile: '' },
+        node: { id: node.id, title: node.title },
+      });
+
+      let cleanupCwd = process.cwd();
+      if (cleanupCfg.cwd) {
+        const renderedCwd = renderTemplate(cleanupCfg.cwd, {
+          params: mergedParams,
+          inputs: effectiveInputs,
+          context: mergedContext,
+          parent: { output: '', outputFile: '' },
+          node: { id: node.id, title: node.title },
+        }).trim();
+        if (renderedCwd && fs.existsSync(renderedCwd)) {
+          cleanupCwd = renderedCwd;
+        }
+      } else if (parentContext.cwd && fs.existsSync(parentContext.cwd)) {
+        cleanupCwd = parentContext.cwd;
+      }
+
+      const baseState: NodeRuntimeState = item.existingState
+        ? { ...item.existingState }
+        : {
+            workflowId: doc.id,
+            ...(publicRunId ? { runId: publicRunId } : {}),
+            nodeId: node.id,
+            status: 'stopped',
+            output: '',
+            resolvedContext: ownContext,
+          };
+
+      const cleaningState: NodeRuntimeState = {
+        ...baseState,
+        resolvedContext: baseState.resolvedContext || ownContext,
+        cleanupStatus: 'cleaning',
+        cleanupReason: undefined,
+        ...(resourceLabel ? { cleanupResourceLabel: resourceLabel } : {}),
+      };
+      this.emitState(cleaningState);
+
+      const headerLine = `${cleaningState.output && !cleaningState.output.endsWith('\n') ? '\n' : ''}\n[cleanup${force ? ':force' : ''}] ${resourceLabel || node.title}\n`;
+      if (cleaningState.logFile && fs.existsSync(path.dirname(cleaningState.logFile))) {
+        try {
+          fs.appendFileSync(cleaningState.logFile, headerLine, 'utf-8');
+        } catch {
+          // ignore log append error
+        }
+      }
+      cleaningState.output = (cleaningState.output + headerLine).slice(-MAX_OUTPUT_CHARS);
+      this.emitLog({
+        workflowId: doc.id,
+        ...(publicRunId ? { runId: publicRunId } : {}),
+        nodeId: node.id,
+        stream: 'system',
+        chunk: headerLine,
+        timestamp: new Date().toISOString(),
+      });
+      this.emitState({ ...cleaningState });
+
+      const execResult = await new Promise<{
+        exitCode: number | null;
+        stdout: string;
+        stderr: string;
+        error?: string;
+      }>((resolve) => {
+        const child = spawn(shell, ['-c', renderedCommand], {
+          cwd: cleanupCwd,
+          env: {
+            ...process.env,
+            TMIND_WORKFLOW_ID: doc.id,
+            ...(publicRunId ? { TMIND_RUN_ID: publicRunId } : {}),
+            TMIND_NODE_ID: node.id,
+            TMIND_CLEANUP_FORCE: force ? '1' : '0',
+          },
+          detached: true,
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+
+        let stdout = '';
+        let stderr = '';
+
+        const onChunk = (stream: 'stdout' | 'stderr', buf: Buffer) => {
+          const chunk = buf.toString('utf-8');
+          if (stream === 'stdout') {
+            stdout = (stdout + chunk).slice(-MAX_OUTPUT_CHARS);
+          } else {
+            stderr = (stderr + chunk).slice(-MAX_OUTPUT_CHARS);
+          }
+          if (cleaningState.logFile && fs.existsSync(path.dirname(cleaningState.logFile))) {
+            try {
+              fs.appendFileSync(cleaningState.logFile, chunk, 'utf-8');
+            } catch {
+              // ignore log append error
+            }
+          }
+          cleaningState.output = (cleaningState.output + chunk).slice(-MAX_OUTPUT_CHARS);
+          this.emitLog({
+            workflowId: doc.id,
+            ...(publicRunId ? { runId: publicRunId } : {}),
+            nodeId: node.id,
+            stream,
+            chunk,
+            timestamp: new Date().toISOString(),
+          });
+          this.emitState({ ...cleaningState });
+        };
+
+        child.stdout?.on('data', (buf: Buffer) => onChunk('stdout', buf));
+        child.stderr?.on('data', (buf: Buffer) => onChunk('stderr', buf));
+        child.on('error', (err) => {
+          resolve({ exitCode: 1, stdout, stderr, error: err.message });
+        });
+        child.on('close', (code) => {
+          resolve({ exitCode: code, stdout, stderr });
+        });
+      });
+
+      const confirmForceCodes = new Set(cleanupCfg.confirmForceExitCodes || []);
+      const nodeTitle = cleaningState.resolvedTitle || node.title;
+
+      if (execResult.exitCode === 0) {
+        const cleanedState: NodeRuntimeState = {
+          ...cleaningState,
+          cleanupStatus: 'cleaned',
+          cleanupReason: undefined,
+          cleanedAt: new Date().toISOString(),
+        };
+        this.emitState(cleanedState);
+        cleanedNodeIds.push(node.id);
+      } else if (
+        !force &&
+        execResult.exitCode !== null &&
+        confirmForceCodes.has(execResult.exitCode) &&
+        cleanupCfg.forceCommand
+      ) {
+        const reason = extractCleanupMessage(
+          execResult.stdout,
+          execResult.stderr,
+          '资源存在未保存改动，需要确认强制清理'
+        );
+        const blockedState: NodeRuntimeState = {
+          ...cleaningState,
+          cleanupStatus: 'needs_force',
+          cleanupReason: reason,
+        };
+        this.emitState(blockedState);
+        blockedNodes.push({
+          nodeId: node.id,
+          nodeTitle,
+          ...(resourceLabel ? { resourceLabel } : {}),
+          reason,
+        });
+      } else {
+        const errMsg =
+          execResult.error ||
+          extractCleanupMessage(
+            execResult.stdout,
+            execResult.stderr,
+            `清理失败 (退出码 ${execResult.exitCode ?? 1})`
+          );
+        const failedState: NodeRuntimeState = {
+          ...cleaningState,
+          cleanupStatus: 'failed',
+          cleanupReason: errMsg,
+        };
+        this.emitState(failedState);
+        failedNodes.push({
+          nodeId: node.id,
+          nodeTitle,
+          ...(resourceLabel ? { resourceLabel } : {}),
+          error: errMsg,
+        });
+      }
+    }
+
+    const states = this.getWorkflowStates(doc.id, runId);
+    return {
+      workflowId: doc.id,
+      ...(publicRunId ? { runId: publicRunId } : {}),
+      ok: blockedNodes.length === 0 && failedNodes.length === 0,
+      needsForce: blockedNodes.length > 0,
+      cleanedNodeIds,
+      blockedNodes,
+      failedNodes,
+      states,
+    };
   }
 }

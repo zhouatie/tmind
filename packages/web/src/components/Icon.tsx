@@ -3,6 +3,7 @@ import {
   Add,
   ArrowUpRight,
   Box,
+  Broom,
   Check,
   ChevronDown,
   ChevronRight,
@@ -47,6 +48,7 @@ import {
 const ICON_MAP: Record<string, IconComponent> = {
   add: Add,
   box: Box,
+  cleanup: Broom,
   check: Check,
   'chevron-down': ChevronDown,
   'chevron-right': ChevronRight,

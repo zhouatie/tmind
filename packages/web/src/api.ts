@@ -1,4 +1,7 @@
 import type {
+  CleanupBlockedNode,
+  CleanupFailedNode,
+  CleanupResult,
   GlobalRunItem,
   InstalledTool,
   NodeRuntimeState,
@@ -10,6 +13,27 @@ import type {
   WorkflowRunSummary,
 } from './types';
 
+export class CleanupConflictError extends Error {
+  readonly needsForce: boolean;
+  readonly blockedNodes: CleanupBlockedNode[];
+  readonly failedNodes: CleanupFailedNode[];
+
+  constructor(
+    message: string,
+    payload: {
+      needsForce?: boolean;
+      blockedNodes?: CleanupBlockedNode[];
+      failedNodes?: CleanupFailedNode[];
+    }
+  ) {
+    super(message);
+    this.name = 'CleanupConflictError';
+    this.needsForce = Boolean(payload.needsForce);
+    this.blockedNodes = payload.blockedNodes || [];
+    this.failedNodes = payload.failedNodes || [];
+  }
+}
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
@@ -17,7 +41,19 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    throw new Error((data as { error?: string }).error || `Request failed: ${res.status}`);
+    const obj = data as {
+      error?: string;
+      needsForce?: boolean;
+      blockedNodes?: CleanupBlockedNode[];
+      failedNodes?: CleanupFailedNode[];
+    };
+    if (
+      res.status === 409 &&
+      (obj.needsForce || (Array.isArray(obj.blockedNodes) && obj.blockedNodes.length > 0) || (Array.isArray(obj.failedNodes) && obj.failedNodes.length > 0))
+    ) {
+      throw new CleanupConflictError(obj.error || `Request failed: ${res.status}`, obj);
+    }
+    throw new Error(obj.error || `Request failed: ${res.status}`);
   }
   return data as T;
 }
@@ -145,19 +181,32 @@ export const api = {
       }
     );
   },
-  deleteNode(workflowId: string, nodeId: string): Promise<{ workflow: WorkflowDocument }> {
+  deleteNode(
+    workflowId: string,
+    nodeId: string,
+    options?: { cleanup?: boolean; force?: boolean }
+  ): Promise<{ workflow: WorkflowDocument }> {
+    const params = new URLSearchParams();
+    if (options?.cleanup) params.set('cleanup', '1');
+    if (options?.force) params.set('force', '1');
+    const qs = params.toString() ? `?${params.toString()}` : '';
     return request(
-      `/api/workflows/${encodeURIComponent(workflowId)}/nodes/${encodeURIComponent(nodeId)}`,
+      `/api/workflows/${encodeURIComponent(workflowId)}/nodes/${encodeURIComponent(nodeId)}${qs}`,
       { method: 'DELETE' }
     );
   },
   batchDeleteNodes(
     workflowId: string,
-    nodeIds: string[]
+    nodeIds: string[],
+    options?: { cleanup?: boolean; force?: boolean }
   ): Promise<{ workflow: WorkflowDocument; deletedIds: string[] }> {
     return request(`/api/workflows/${encodeURIComponent(workflowId)}/nodes/batch-delete`, {
       method: 'POST',
-      body: JSON.stringify({ nodeIds }),
+      body: JSON.stringify({
+        nodeIds,
+        ...(options?.cleanup ? { cleanup: true } : {}),
+        ...(options?.force ? { force: true } : {}),
+      }),
     });
   },
   pasteNodes(
@@ -221,6 +270,15 @@ export const api = {
       method: 'POST',
     });
   },
+  cleanupWorkflow(
+    workflowId: string,
+    payload: { force?: boolean; nodeIds?: string[] } = {}
+  ): Promise<CleanupResult> {
+    return request(`/api/workflows/${encodeURIComponent(workflowId)}/cleanup`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
 
   // Global Runs Summary API
   listAllRuns(): Promise<{
@@ -260,9 +318,17 @@ export const api = {
       `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}`
     );
   },
-  deleteRun(workflowId: string, runId: string): Promise<{ ok: boolean }> {
+  deleteRun(
+    workflowId: string,
+    runId: string,
+    options?: { cleanup?: boolean; force?: boolean }
+  ): Promise<{ ok: boolean }> {
+    const params = new URLSearchParams();
+    if (options?.cleanup) params.set('cleanup', '1');
+    if (options?.force) params.set('force', '1');
+    const qs = params.toString() ? `?${params.toString()}` : '';
     return request(
-      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}`,
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}${qs}`,
       { method: 'DELETE' }
     );
   },
@@ -270,6 +336,19 @@ export const api = {
     return request(
       `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/stop`,
       { method: 'POST' }
+    );
+  },
+  cleanupRun(
+    workflowId: string,
+    runId: string,
+    payload: { force?: boolean; nodeIds?: string[] } = {}
+  ): Promise<CleanupResult> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/cleanup`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
     );
   },
   runRunNode(workflowId: string, runId: string, nodeId: string): Promise<{ ok: boolean }> {

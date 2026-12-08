@@ -110,7 +110,25 @@ export function deriveRunName(
   return `#${existingCount + 1}`;
 }
 
+export function countCleanableStates(
+  states: Record<string, NodeRuntimeState> | undefined
+): number {
+  if (!states) return 0;
+  let count = 0;
+  for (const st of Object.values(states)) {
+    if (
+      st.cleanupStatus === 'pending' ||
+      st.cleanupStatus === 'needs_force' ||
+      st.cleanupStatus === 'failed'
+    ) {
+      count += 1;
+    }
+  }
+  return count;
+}
+
 export function toRunSummary(run: WorkflowRun): WorkflowRunSummary {
+  const cleanableCount = countCleanableStates(run.states);
   return {
     id: run.id,
     workflowId: run.workflowId,
@@ -120,6 +138,7 @@ export function toRunSummary(run: WorkflowRun): WorkflowRunSummary {
     ...(run.paramOverridesByNode && Object.keys(run.paramOverridesByNode).length > 0
       ? { paramOverridesByNode: run.paramOverridesByNode }
       : {}),
+    ...(cleanableCount > 0 ? { cleanableCount } : {}),
     createdAt: run.createdAt,
     updatedAt: run.updatedAt,
     startedAt: run.startedAt,

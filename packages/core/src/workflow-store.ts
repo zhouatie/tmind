@@ -340,6 +340,44 @@ export function extractRuntimeProvides(
   return resolved;
 }
 
+export function isNodeContextCleanable(
+  manifest: ToolManifest | undefined,
+  ownContext: Record<string, string> | undefined
+): boolean {
+  if (!manifest?.cleanup?.command || !ownContext) {
+    return false;
+  }
+  const required = manifest.cleanup.requiresContext || [];
+  if (required.length === 0) {
+    return false;
+  }
+  return required.every((key) => {
+    const val = ownContext[key];
+    return typeof val === 'string' && val.trim().length > 0;
+  });
+}
+
+export function computeCleanupResourceLabel(
+  manifest: ToolManifest,
+  node: WorkflowNode,
+  params: Record<string, unknown>,
+  context: Record<string, string>,
+  inputs?: Record<string, unknown>
+): string | undefined {
+  const tpl = manifest.cleanup?.resourceLabel;
+  if (!tpl) {
+    return undefined;
+  }
+  const rendered = renderTemplate(tpl, {
+    params,
+    inputs,
+    context,
+    parent: { output: '', outputFile: '' },
+    node: { id: node.id, title: node.title },
+  }).trim();
+  return rendered || undefined;
+}
+
 export function collectSubtreeIds(doc: WorkflowDocument, rootId: string): Set<string> {
   const result = new Set<string>([rootId]);
   let changed = true;

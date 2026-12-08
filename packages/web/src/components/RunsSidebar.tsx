@@ -17,6 +17,7 @@ export interface RunsSidebarProps {
   activeRunId: string | null;
   onSelectRun: (item: GlobalRunItem) => void;
   onStopRun: (item: GlobalRunItem) => void;
+  onCleanupRun: (item: GlobalRunItem) => void;
   onDeleteRun: (item: GlobalRunItem) => void;
   onTogglePin: () => void;
   onClose: () => void;
@@ -30,6 +31,7 @@ export const RunsSidebar: React.FC<RunsSidebarProps> = ({
   activeRunId,
   onSelectRun,
   onStopRun,
+  onCleanupRun,
   onDeleteRun,
   onTogglePin,
   onClose,
@@ -138,13 +140,15 @@ export const RunsSidebar: React.FC<RunsSidebarProps> = ({
                       {group.runs.map((item) => {
                         const selected = isSelectedItem(item);
                         const canStop = item.status === 'running' || item.status === 'ready';
+                        const canCleanup = (item.cleanableCount || 0) > 0;
+                        const hasActions = canStop || canCleanup;
                         return (
                           <div
                             key={`${item.workflowId}:${item.id}`}
                             role="button"
                             tabIndex={0}
                             className={`runs-sidebar-item ${selected ? 'is-selected' : ''} ${
-                              canStop ? 'has-hover-action' : ''
+                              hasActions ? 'has-hover-action' : ''
                             }`}
                             onClick={() => onSelectRun(item)}
                             onKeyDown={(e) => {
@@ -167,19 +171,37 @@ export const RunsSidebar: React.FC<RunsSidebarProps> = ({
                               >
                                 {getRunStatusLabel(item.status)}
                               </span>
-                              {canStop && (
-                                <button
-                                  type="button"
-                                  className="node-action-btn runs-sidebar-item-action"
-                                  title="停止"
-                                  aria-label={`停止 ${item.name}`}
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    onStopRun(item);
-                                  }}
-                                >
-                                  <Icon name="stop" />
-                                </button>
+                              {hasActions && (
+                                <span className="runs-sidebar-item-actions">
+                                  {canCleanup && (
+                                    <button
+                                      type="button"
+                                      className="node-action-btn"
+                                      title="清理资源"
+                                      aria-label={`清理 ${item.name}`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onCleanupRun(item);
+                                      }}
+                                    >
+                                      <Icon name="cleanup" />
+                                    </button>
+                                  )}
+                                  {canStop && (
+                                    <button
+                                      type="button"
+                                      className="node-action-btn"
+                                      title="停止"
+                                      aria-label={`停止 ${item.name}`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onStopRun(item);
+                                      }}
+                                    >
+                                      <Icon name="stop" />
+                                    </button>
+                                  )}
+                                </span>
                               )}
                             </span>
                           </div>
@@ -251,18 +273,34 @@ export const RunsSidebar: React.FC<RunsSidebarProps> = ({
 
                     <span className="runs-sidebar-item-trailing">
                       <span className="runs-sidebar-item-time">{relTime}</span>
-                      <button
-                        type="button"
-                        className="node-action-btn danger runs-sidebar-item-action"
-                        title="删除轮次"
-                        aria-label={`删除 ${item.name}`}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          onDeleteRun(item);
-                        }}
-                      >
-                        <Icon name="trash" />
-                      </button>
+                      <span className="runs-sidebar-item-actions">
+                        {(item.cleanableCount || 0) > 0 && (
+                          <button
+                            type="button"
+                            className="node-action-btn"
+                            title="清理资源"
+                            aria-label={`清理 ${item.name}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onCleanupRun(item);
+                            }}
+                          >
+                            <Icon name="cleanup" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="node-action-btn danger"
+                          title="删除轮次"
+                          aria-label={`删除 ${item.name}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onDeleteRun(item);
+                          }}
+                        >
+                          <Icon name="trash" />
+                        </button>
+                      </span>
                     </span>
                   </div>
                 );

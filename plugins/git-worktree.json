@@ -7,9 +7,19 @@
   "mode": "oneshot",
   "applicableParents": ["root", "*"],
   "provides": {
-    "cwd": "{{output.json.cwd}}",
-    "branch": "{{output.json.branch}}",
-    "repoRoot": "{{output.json.repoRoot}}"
+    "cwd": "{{output.json.cwd || output.context.cwd}}",
+    "branch": "{{output.json.branch || output.context.branch}}",
+    "repoRoot": "{{output.json.repoRoot || output.context.repoRoot}}",
+    "createdWorktreePath": "{{output.json.createdWorktreePath || output.context.createdWorktreePath}}",
+    "createdWorktreeBranch": "{{output.json.createdWorktreeBranch || output.context.createdWorktreeBranch}}"
+  },
+  "cleanup": {
+    "requiresContext": ["createdWorktreePath", "repoRoot"],
+    "cwd": "{{context.repoRoot}}",
+    "resourceLabel": "{{context.branch || basename:context.createdWorktreePath}}",
+    "confirmForceExitCodes": [3],
+    "command": "set -- remove --repo {{shell:context.repoRoot}} --path {{shell:context.createdWorktreePath}} --if-exists; if [ -n {{shell:context.branch}} ]; then set -- \"$@\" --branch {{shell:context.branch}}; fi; if [ {{shell:context.createdWorktreeBranch}} = 'true' ]; then set -- \"$@\" --delete-branch; fi; git-worktree-cli \"$@\"",
+    "forceCommand": "set -- remove --repo {{shell:context.repoRoot}} --path {{shell:context.createdWorktreePath}} --if-exists --force; if [ -n {{shell:context.branch}} ]; then set -- \"$@\" --branch {{shell:context.branch}}; fi; if [ {{shell:context.createdWorktreeBranch}} = 'true' ]; then set -- \"$@\" --delete-branch; fi; git-worktree-cli \"$@\""
   },
   "titleTemplate": "{{output.json.branch || params.branch || basename:context.cwd}}",
   "params": [
