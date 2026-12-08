@@ -1413,7 +1413,10 @@ const WorkspaceCanvas: React.FC = () => {
   const anyRunning = useMemo(
     () =>
       Object.values(states).some(
-        (s) => s.status === 'running' || s.status === 'ready'
+        (s) =>
+          s.status === 'running' ||
+          s.status === 'ready' ||
+          (s.status === 'waiting' && !s.endedAt && Boolean(s.pid))
       ),
     [states]
   );
@@ -2065,7 +2068,10 @@ const WorkspaceCanvas: React.FC = () => {
           externalUrl={states[contextMenu.node.id]?.externalUrl}
           isRunning={
             states[contextMenu.node.id]?.status === 'running' ||
-            states[contextMenu.node.id]?.status === 'ready'
+            states[contextMenu.node.id]?.status === 'ready' ||
+            (states[contextMenu.node.id]?.status === 'waiting' &&
+              !states[contextMenu.node.id]?.endedAt &&
+              Boolean(states[contextMenu.node.id]?.pid))
           }
           canEditNode={canEditNode(contextMenu.node)}
           canPaste={hasClipboardNodes}

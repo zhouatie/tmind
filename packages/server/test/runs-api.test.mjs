@@ -180,3 +180,144 @@ test('server Run APIs support workflow inputs, pauseAfter, continue, and paralle
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('server Run APIs pause daemon node when pauseAfter is enabled and keep daemon alive across continue', async () => {
+  const prevHome = process.env.TMIND_HOME;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmind-server-daemon-test-'));
+  process.env.TMIND_HOME = tmpDir;
+
+  let server;
+  try {
+    server = await startServer({ port: 0, host: '127.0.0.1', workspaceCwd: tmpDir });
+    const base = server.url;
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'daemon-step',
+          name: 'Daemon Step',
+          category: 'Dev',
+          mode: 'daemon',
+          readyPattern: 'listening',
+          readyTimeoutMs: 5000,
+          command:
+            'node -e "console.log(\'listening on :9999\'); setTimeout(() => console.log(\'daemon-tick\'), 80); setInterval(() => {}, 1000);"',
+        },
+      }),
+    });
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'after-step',
+          name: 'After Step',
+          category: 'Test',
+          mode: 'oneshot',
+          command: 'printf "after-ok"',
+        },
+      }),
+    });
+
+    const wfRes = await (
+      await fetch(`${base}/api/workflows`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Daemon Pause Flow' }),
+      })
+    ).json();
+    const wfId = wfRes.workflow.id;
+
+    const daemonNodeRes = await (
+      await fetch(`${base}/api/workflows/${wfId}/nodes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          parentId: 'root',
+          toolId: 'daemon-step',
+          params: {},
+          pauseAfter: true,
+          autoRun: false,
+        }),
+      })
+    ).json();
+    const daemonNodeId = daemonNodeRes.node.id;
+
+    const afterNodeRes = await (
+      await fetch(`${base}/api/workflows/${wfId}/nodes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          parentId: daemonNodeId,
+          toolId: 'after-step',
+          params: {},
+          autoRun: false,
+        }),
+      })
+    ).json();
+    const afterNodeId = afterNodeRes.node.id;
+
+    const runRes = await (
+      await fetch(`${base}/api/workflows/${wfId}/runs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+    ).json();
+    const runId = runRes.run.id;
+
+    const pausedRun = await waitFor(async () => {
+      const r = await (await fetch(`${base}/api/workflows/${wfId}/runs/${runId}`)).json();
+      return r.run.status === 'waiting' ? r.run : null;
+    });
+    assert.equal(pausedRun.states[daemonNodeId].status, 'waiting');
+    assert.equal(pausedRun.states[daemonNodeId].waitingReason, 'pause');
+    assert.equal(pausedRun.states[afterNodeId], undefined);
+
+    // Wait for daemon-tick and confirm status stays waiting
+    await new Promise((r) => setTimeout(r, 200));
+    const stillPaused = await (await fetch(`${base}/api/workflows/${wfId}/runs/${runId}`)).json();
+    assert.equal(stillPaused.run.status, 'waiting');
+    assert.equal(stillPaused.run.states[daemonNodeId].status, 'waiting');
+    assert.match(stillPaused.run.states[daemonNodeId].output, /daemon-tick/);
+    assert.equal(stillPaused.run.states[afterNodeId], undefined);
+
+    // Continue downstream
+    const contResp = await fetch(
+      `${base}/api/workflows/${wfId}/runs/${runId}/nodes/${daemonNodeId}/continue`,
+      { method: 'POST' }
+    );
+    assert.equal(contResp.status, 200);
+
+    const resumedRun = await waitFor(async () => {
+      const r = await (await fetch(`${base}/api/workflows/${wfId}/runs/${runId}`)).json();
+      return r.run.states[afterNodeId]?.status === 'success' ? r.run : null;
+    });
+    assert.equal(resumedRun.status, 'ready');
+    assert.equal(resumedRun.states[daemonNodeId].status, 'ready');
+    assert.equal(resumedRun.states[afterNodeId].output.trim(), 'after-ok');
+
+    // Stop run cleanly
+    const stopResp = await fetch(`${base}/api/workflows/${wfId}/runs/${runId}/stop`, {
+      method: 'POST',
+    });
+    assert.equal(stopResp.status, 200);
+
+    const stoppedRun = await (await fetch(`${base}/api/workflows/${wfId}/runs/${runId}`)).json();
+    assert.equal(stoppedRun.run.status, 'stopped');
+    assert.equal(stoppedRun.run.states[daemonNodeId].status, 'stopped');
+  } finally {
+    if (server) {
+      await server.close();
+    }
+    if (prevHome === undefined) {
+      delete process.env.TMIND_HOME;
+    } else {
+      process.env.TMIND_HOME = prevHome;
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

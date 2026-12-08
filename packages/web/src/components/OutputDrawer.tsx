@@ -42,7 +42,8 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
   const [sendError, setSendError] = useState<string | null>(null);
 
   const status = runtime?.status || 'idle';
-  const isActive = status === 'running' || status === 'ready';
+  const isLiveWaiting = status === 'waiting' && !runtime?.endedAt && Boolean(runtime?.pid);
+  const isActive = status === 'running' || status === 'ready' || isLiveWaiting;
   const isRunning = status === 'running';
   const isWaiting = status === 'waiting';
   const externalUrl = runtime?.externalUrl;

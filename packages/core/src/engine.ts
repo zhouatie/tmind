@@ -113,7 +113,7 @@ function killProcessGroup(pid: number): Promise<void> {
     setTimeout(() => {
       clearTimeout(timer);
       resolve();
-    }, 250).unref?.();
+    }, 250);
   });
 }
 
@@ -217,18 +217,28 @@ export class ExecutionEngine extends EventEmitter {
     const key = stateKey(workflowId, normalized, nodeId);
     const child = this.children.get(key);
     const current = this.states.get(key);
+    const hadChild = Boolean(child);
 
-    if (child && child.pid) {
+    if (child) {
       this.children.delete(key);
-      await killProcessGroup(child.pid);
     }
 
-    if (current && (current.status === 'running' || current.status === 'ready')) {
+    if (
+      current &&
+      (current.status === 'running' ||
+        current.status === 'ready' ||
+        (hadChild && current.status === 'waiting'))
+    ) {
       this.emitState({
         ...current,
         status: 'stopped',
+        waitingReason: undefined,
         endedAt: new Date().toISOString(),
       });
+    }
+
+    if (child && child.pid) {
+      await killProcessGroup(child.pid);
     }
   }
 
@@ -782,7 +792,7 @@ export class ExecutionEngine extends EventEmitter {
       };
 
       const markDaemonReady = () => {
-        if (state.status !== 'running') return;
+        if (this.children.get(key) !== child || state.status !== 'running') return;
         applyRuntimeProvides();
         state.status = 'ready';
         this.emitState({ ...state });
@@ -799,12 +809,18 @@ export class ExecutionEngine extends EventEmitter {
       }
 
       const appendOutput = (stream: 'stdout' | 'stderr', buf: Buffer) => {
+        if (this.children.get(key) !== child) return;
         const chunk = buf.toString('utf-8');
         if (stream === 'stdout') {
           fs.appendFileSync(outputFile, chunk, 'utf-8');
           stdoutText = (stdoutText + chunk).slice(-MAX_STDOUT_CHARS);
         }
         fs.appendFileSync(logFile, chunk, 'utf-8');
+        const live = this.states.get(key);
+        if (live) {
+          state.status = live.status;
+          state.waitingReason = live.waitingReason;
+        }
         state.output = (state.output + chunk).slice(-MAX_OUTPUT_CHARS);
         this.emitLog({
           workflowId: doc.id,
@@ -825,10 +841,25 @@ export class ExecutionEngine extends EventEmitter {
       child.stderr?.on('data', (buf: Buffer) => appendOutput('stderr', buf));
 
       child.on('error', (err) => {
-        if (this.children.get(key) === child) {
+        const isCurrentChild = this.children.get(key) === child;
+        if (isCurrentChild) {
           this.children.delete(key);
+        } else {
+          const latest = this.states.get(key);
+          settle(
+            latest && latest.status === 'stopped'
+              ? latest
+              : {
+                  ...state,
+                  status: 'stopped',
+                  waitingReason: undefined,
+                  endedAt: new Date().toISOString(),
+                }
+          );
+          return;
         }
         state.status = 'failed';
+        state.waitingReason = undefined;
         state.error = err.message;
         state.endedAt = new Date().toISOString();
         state.exitCode = 1;
@@ -837,17 +868,42 @@ export class ExecutionEngine extends EventEmitter {
       });
 
       child.on('close', (code) => {
-        if (this.children.get(key) === child) {
+        const isCurrentChild = this.children.get(key) === child;
+        if (isCurrentChild) {
           this.children.delete(key);
+        } else {
+          const latest = this.states.get(key);
+          settle(
+            latest && latest.status === 'stopped'
+              ? latest
+              : {
+                  ...state,
+                  status: 'stopped',
+                  waitingReason: undefined,
+                  endedAt: new Date().toISOString(),
+                  exitCode: code,
+                }
+          );
+          return;
+        }
+
+        const live = this.states.get(key);
+        if (live) {
+          state.status = live.status;
+          state.waitingReason = live.waitingReason;
         }
         state.endedAt = new Date().toISOString();
         state.exitCode = code;
 
         if (state.status !== 'stopped') {
           if (code === 0) {
-            state.status = 'success';
-            state.waitingReason = undefined;
-            applyRuntimeProvides();
+            if (state.status === 'waiting' && state.waitingReason === 'pause') {
+              applyRuntimeProvides();
+            } else {
+              state.status = 'success';
+              state.waitingReason = undefined;
+              applyRuntimeProvides();
+            }
           } else if (code !== null && awaitInputCodes.has(code)) {
             state.status = 'waiting';
             state.waitingReason = 'input';
@@ -891,14 +947,16 @@ export class ExecutionEngine extends EventEmitter {
             paramOverrides: options.paramOverridesByNode?.[child.id],
           });
 
-          if (outcome.status === 'waiting') {
+          const latest = this.getNodeState(doc.id, child.id, options.runId) || outcome;
+
+          if (latest.status === 'waiting') {
             paused = true;
             return;
           }
 
-          if (outcome.status === 'success' && child.pauseAfter) {
+          if ((latest.status === 'success' || latest.status === 'ready') && child.pauseAfter) {
             const pausedState: NodeRuntimeState = {
-              ...outcome,
+              ...latest,
               status: 'waiting',
               waitingReason: 'pause',
             };
@@ -907,7 +965,7 @@ export class ExecutionEngine extends EventEmitter {
             return;
           }
 
-          const canContinue = outcome.status === 'success' || outcome.status === 'ready';
+          const canContinue = latest.status === 'success' || latest.status === 'ready';
           if (!canContinue) {
             allOk = false;
             return;
@@ -943,16 +1001,20 @@ export class ExecutionEngine extends EventEmitter {
         inputs: effectiveInputs,
         paramOverrides: options.paramOverridesByNode?.[startNode.id],
       });
-      if (outcome.status === 'waiting') {
+      const latest = this.getNodeState(doc.id, startNode.id, runId) || outcome;
+      if (latest.status === 'waiting') {
         paused = true;
-      } else if (outcome.status === 'success' && startNode.pauseAfter) {
+      } else if (
+        (latest.status === 'success' || latest.status === 'ready') &&
+        startNode.pauseAfter
+      ) {
         this.emitState({
-          ...outcome,
+          ...latest,
           status: 'waiting',
           waitingReason: 'pause',
         });
         paused = true;
-      } else if (outcome.status === 'success' || outcome.status === 'ready') {
+      } else if (latest.status === 'success' || latest.status === 'ready') {
         const sub = await this.runChildren(doc, startNode.id, {
           runId,
           inputs: effectiveInputs,
@@ -1041,11 +1103,12 @@ export class ExecutionEngine extends EventEmitter {
 
     // Waiting node: confirm completion (e.g. user finished conversation externally) and run children
     if (current.status === 'waiting') {
+      const isLiveChild = this.children.has(stateKey(doc.id, runId, node.id));
       this.emitState({
         ...current,
-        status: 'success',
+        status: isLiveChild ? 'ready' : 'success',
         waitingReason: undefined,
-        endedAt: new Date().toISOString(),
+        ...(isLiveChild ? {} : { endedAt: current.endedAt || new Date().toISOString() }),
       });
     }
 

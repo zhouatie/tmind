@@ -48,7 +48,8 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     highlightedRootParamIds && highlightedRootParamIds.size > 0
   );
   const status = runtime?.status || 'idle';
-  const isActive = status === 'running' || status === 'ready';
+  const isLiveWaiting = status === 'waiting' && !runtime?.endedAt && Boolean(runtime?.pid);
+  const isActive = status === 'running' || status === 'ready' || isLiveWaiting;
   const isRunning = status === 'running';
   const isWaiting = status === 'waiting';
   const externalUrl = runtime?.externalUrl;
