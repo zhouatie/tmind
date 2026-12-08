@@ -163,3 +163,16 @@ export interface WorkflowRunSummary {
   startedAt: string;
   endedAt?: string;
 }
+
+export interface GlobalRunItem {
+  id: string;
+  workflowId: string;
+  workflowName: string;
+  name: string;
+  status: RunStatus;
+  isBlueprint?: boolean;
+  createdAt: string;
+  updatedAt: string;
+  startedAt: string;
+  endedAt?: string;
+}

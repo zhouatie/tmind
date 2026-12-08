@@ -19,6 +19,7 @@ import {
   type NodeParamHighlightRole,
 } from './layout';
 import type {
+  GlobalRunItem,
   InstalledTool,
   NodeRuntimeState,
   TemplateDocument,
@@ -34,6 +35,7 @@ import { NodePicker, type PickerAnchorRect } from './components/NodePicker';
 import { ParamModal } from './components/ParamModal';
 import { OutputDrawer } from './components/OutputDrawer';
 import { WorkflowInputsDrawer } from './components/WorkflowInputsDrawer';
+import { RunsSidebar } from './components/RunsSidebar';
 import { ToolsModal } from './components/ToolsModal';
 import { SaveModal } from './components/SaveModal';
 import { WorkflowInputsModal } from './components/WorkflowInputsModal';
@@ -41,6 +43,16 @@ import { StartRunModal } from './components/StartRunModal';
 import { Dropdown, type DropdownOption } from './components/Dropdown';
 import { Icon } from './components/Icon';
 import { Logo } from './components/Logo';
+import {
+  getGlobalRunsTooltip,
+  readSidebarPinnedPreference,
+  removeGlobalRun,
+  removeWorkflowGlobalRuns,
+  renameWorkflowInGlobalRuns,
+  summarizeGlobalRuns,
+  upsertGlobalRun,
+  writeSidebarPinnedPreference,
+} from './runs-sidebar';
 import {
   analyzeWorkflowRequiredInputs,
   buildRootDisplayParams,
@@ -60,8 +72,10 @@ import {
   getCutShortcutLabel,
   getDeleteShortcutLabel,
   getNewRunShortcutLabel,
+  getToggleSidebarShortcutLabel,
   isDrawerTarget,
   isEditableTarget,
+  isToggleSidebarShortcut,
   isTopbarOrPopoverTarget,
   NEW_RUN_ARIA_KEYSHORTCUTS,
   resolveCanvasShortcutAction,
@@ -120,8 +134,13 @@ const WorkspaceCanvas: React.FC = () => {
   const [tools, setTools] = useState<InstalledTool[]>([]);
   const [blueprintStates, setBlueprintStates] = useState<Record<string, NodeRuntimeState>>({});
   const [runs, setRuns] = useState<WorkflowRunSummary[]>([]);
+  const [globalRuns, setGlobalRuns] = useState<GlobalRunItem[]>([]);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [activeRun, setActiveRun] = useState<WorkflowRun | null>(null);
+  const [sidebarPinned, setSidebarPinned] = useState<boolean>(() =>
+    readSidebarPinnedPreference()
+  );
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => readSidebarPinnedPreference());
 
   const [selectedNodeIds, setSelectedNodeIds] = useState<Set<string>>(() => new Set());
   const [hoveredParamId, setHoveredParamId] = useState<string | null>(null);
@@ -151,8 +170,14 @@ const WorkspaceCanvas: React.FC = () => {
 
   const activeWorkflowIdRef = useRef<string | null>(null);
   activeWorkflowIdRef.current = activeWorkflow?.id ?? null;
+  const workflowsRef = useRef<WorkflowDocument[]>(workflows);
+  workflowsRef.current = workflows;
   const activeRunIdRef = useRef<string | null>(null);
   activeRunIdRef.current = activeRunId;
+  const sidebarPinnedRef = useRef<boolean>(sidebarPinned);
+  sidebarPinnedRef.current = sidebarPinned;
+  const sidebarOpenRef = useRef<boolean>(sidebarOpen);
+  sidebarOpenRef.current = sidebarOpen;
   const selectedNodeIdsRef = useRef<Set<string>>(selectedNodeIds);
   selectedNodeIdsRef.current = selectedNodeIds;
   const clipboardRef = useRef<NodeClipboardEnvelope | null>(clipboard);
@@ -168,6 +193,7 @@ const WorkspaceCanvas: React.FC = () => {
   const copyShortcutLabel = useMemo(() => getCopyShortcutLabel(), []);
   const cutShortcutLabel = useMemo(() => getCutShortcutLabel(), []);
   const deleteShortcutLabel = useMemo(() => getDeleteShortcutLabel(), []);
+  const toggleSidebarShortcutLabel = useMemo(() => getToggleSidebarShortcutLabel(), []);
 
   const showToast = useCallback((message: string) => {
     setToastMessage(message);
@@ -238,6 +264,15 @@ const WorkspaceCanvas: React.FC = () => {
     setTemplates(res.templates);
   }, []);
 
+  const loadGlobalRuns = useCallback(async () => {
+    try {
+      const res = await api.listAllRuns();
+      setGlobalRuns(res.runs);
+    } catch {
+      // ignore transient errors; WS reconnect will resync
+    }
+  }, []);
+
   const loadRunDetail = useCallback(async (workflowId: string, runId: string) => {
     try {
       const res = await api.getRun(workflowId, runId);
@@ -281,7 +316,7 @@ const WorkspaceCanvas: React.FC = () => {
   );
 
   const syncWorkflowsAfterChange = useCallback(async () => {
-    const listRes = await api.listWorkflows();
+    const [listRes] = await Promise.all([api.listWorkflows(), loadGlobalRuns()]);
     setWorkflows(listRes.workflows);
 
     const currentId = activeWorkflowIdRef.current;
@@ -319,14 +354,16 @@ const WorkspaceCanvas: React.FC = () => {
   }, [clearSelection, fitView, loadWorkflowById]);
 
   const loadInitial = useCallback(async () => {
-    const [wfRes, toolRes, tplRes] = await Promise.all([
+    const [wfRes, toolRes, tplRes, allRunsRes] = await Promise.all([
       api.listWorkflows(),
       api.listTools(false),
       api.listTemplates(),
+      api.listAllRuns().catch(() => ({ runs: [] as GlobalRunItem[] })),
     ]);
     setWorkflows(wfRes.workflows);
     setTools(toolRes.tools);
     setTemplates(tplRes.templates);
+    setGlobalRuns(allRunsRes.runs);
     if (wfRes.workflows.length > 0) {
       const first = wfRes.workflows[0];
       activeWorkflowIdRef.current = first.id;
@@ -360,6 +397,10 @@ const WorkspaceCanvas: React.FC = () => {
       const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
       ws = new WebSocket(`${protocol}//${window.location.host}/ws`);
 
+      ws.onopen = () => {
+        void loadGlobalRuns();
+      };
+
       ws.onmessage = (event) => {
         try {
           const msg = JSON.parse(event.data as string) as {
@@ -369,6 +410,10 @@ const WorkspaceCanvas: React.FC = () => {
 
           if (msg.type === 'node:state') {
             const st = msg.payload as NodeRuntimeState;
+            if (!st.runId) {
+              // Blueprint execution state changed across any workflow: refresh global list
+              void loadGlobalRuns();
+            }
             if (st.workflowId !== activeWorkflowIdRef.current) return;
             if (st.runId) {
               if (st.runId === activeRunIdRef.current) {
@@ -386,6 +431,14 @@ const WorkspaceCanvas: React.FC = () => {
               workflowId: string;
               run: WorkflowRunSummary;
             };
+            const wf = workflowsRef.current.find((w) => w.id === payload.workflowId);
+            if (wf) {
+              setGlobalRuns((prev) =>
+                upsertGlobalRun(prev, payload.workflowId, wf.name, payload.run)
+              );
+            } else {
+              void loadGlobalRuns();
+            }
             if (payload.workflowId !== activeWorkflowIdRef.current) return;
             setRuns((prev) => {
               const filtered = prev.filter((r) => r.id !== payload.run.id);
@@ -411,6 +464,13 @@ const WorkspaceCanvas: React.FC = () => {
               workflowId: string;
               deletedRunId?: string;
             };
+            if (payload.deletedRunId) {
+              setGlobalRuns((prev) =>
+                removeGlobalRun(prev, payload.workflowId, payload.deletedRunId!)
+              );
+            } else {
+              void loadGlobalRuns();
+            }
             if (payload.workflowId !== activeWorkflowIdRef.current) return;
             if (payload.deletedRunId && payload.deletedRunId === activeRunIdRef.current) {
               setActiveRunId(null);
@@ -428,10 +488,14 @@ const WorkspaceCanvas: React.FC = () => {
             if (payload.workflowId === activeWorkflowIdRef.current) {
               void loadWorkflowById(payload.workflowId);
             }
+            void loadGlobalRuns();
           } else if (msg.type === 'workflows:updated') {
             const payload = msg.payload as { deletedId?: string } | undefined;
-            if (payload?.deletedId && deletingWorkflowIdRef.current === payload.deletedId) {
-              return;
+            if (payload?.deletedId) {
+              setGlobalRuns((prev) => removeWorkflowGlobalRuns(prev, payload.deletedId!));
+              if (deletingWorkflowIdRef.current === payload.deletedId) {
+                return;
+              }
             }
             void syncWorkflowsAfterChange();
           }
@@ -454,7 +518,7 @@ const WorkspaceCanvas: React.FC = () => {
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       ws?.close();
     };
-  }, [loadTools, loadWorkflowById, syncWorkflowsAfterChange]);
+  }, [loadGlobalRuns, loadTools, loadWorkflowById, syncWorkflowsAfterChange]);
 
   // Prune stale selected node IDs whenever the workflow node list updates
   useEffect(() => {
@@ -556,26 +620,31 @@ const WorkspaceCanvas: React.FC = () => {
           paramOverridesByNode: payload.paramOverridesByNode,
           start: true,
         });
+        const createdSummary: WorkflowRunSummary = {
+          id: res.run.id,
+          workflowId: res.run.workflowId,
+          name: res.run.name,
+          status: res.run.status,
+          inputs: res.run.inputs,
+          ...(res.run.paramOverridesByNode
+            ? { paramOverridesByNode: res.run.paramOverridesByNode }
+            : {}),
+          createdAt: res.run.createdAt,
+          updatedAt: res.run.updatedAt,
+          startedAt: res.run.startedAt,
+          endedAt: res.run.endedAt,
+        };
         setRuns((prev) => {
           const filtered = prev.filter((r) => r.id !== res.run.id);
-          return [
-            {
-              id: res.run.id,
-              workflowId: res.run.workflowId,
-              name: res.run.name,
-              status: res.run.status,
-              inputs: res.run.inputs,
-              ...(res.run.paramOverridesByNode
-                ? { paramOverridesByNode: res.run.paramOverridesByNode }
-                : {}),
-              createdAt: res.run.createdAt,
-              updatedAt: res.run.updatedAt,
-              startedAt: res.run.startedAt,
-              endedAt: res.run.endedAt,
-            },
-            ...filtered,
-          ];
+          return [createdSummary, ...filtered];
         });
+        const wfName =
+          workflowsRef.current.find((w) => w.id === wfId)?.name || '';
+        if (wfName) {
+          setGlobalRuns((prev) => upsertGlobalRun(prev, wfId, wfName, createdSummary));
+        } else {
+          void loadGlobalRuns();
+        }
         setActiveRunId(res.run.id);
         activeRunIdRef.current = res.run.id;
         setActiveRun(res.run);
@@ -583,7 +652,7 @@ const WorkspaceCanvas: React.FC = () => {
         startingRunRef.current = false;
       }
     },
-    []
+    [loadGlobalRuns]
   );
 
   const requiredInputs = useMemo(
@@ -887,10 +956,92 @@ const WorkspaceCanvas: React.FC = () => {
     if (!wfId || opt.value === BLUEPRINT_VIEW_VALUE) return;
     await api.deleteRun(wfId, opt.value);
     setRuns((prev) => prev.filter((r) => r.id !== opt.value));
+    setGlobalRuns((prev) => removeGlobalRun(prev, wfId, opt.value));
     if (activeRunIdRef.current === opt.value) {
       setActiveRunId(null);
       activeRunIdRef.current = null;
       setActiveRun(null);
+    }
+  }, []);
+
+  const handleToggleSidebar = useCallback(() => {
+    setSidebarOpen((prev) => !prev);
+  }, []);
+
+  const handleToggleSidebarPin = useCallback(() => {
+    setSidebarPinned((prev) => {
+      const next = !prev;
+      writeSidebarPinnedPreference(next);
+      return next;
+    });
+  }, []);
+
+  const handleSelectGlobalRun = useCallback(
+    async (item: GlobalRunItem) => {
+      if (item.workflowId === activeWorkflowIdRef.current) {
+        await handleSwitchRunView(item.isBlueprint ? BLUEPRINT_VIEW_VALUE : item.id);
+      } else {
+        clearSelection();
+        setPinnedParamId(null);
+        setHoveredParamId(null);
+        setHoveredToolNodeId(null);
+        setContextMenu(null);
+        setNodePicker(null);
+        lastVisitedChildByParentRef.current.clear();
+        activeWorkflowIdRef.current = item.workflowId;
+
+        const res = await api.getWorkflow(item.workflowId);
+        if (activeWorkflowIdRef.current !== item.workflowId) return;
+        setActiveWorkflow(res.workflow);
+        setBlueprintStates(res.states);
+        setRuns(res.runs);
+
+        if (item.isBlueprint) {
+          setActiveRunId(null);
+          activeRunIdRef.current = null;
+          setActiveRun(null);
+        } else {
+          setActiveRunId(item.id);
+          activeRunIdRef.current = item.id;
+          setActiveRun(null);
+          await loadRunDetail(item.workflowId, item.id);
+        }
+        window.setTimeout(
+          () => void fitView({ padding: 0.35, maxZoom: 1, duration: 200 }),
+          40
+        );
+      }
+
+      if (!sidebarPinnedRef.current) {
+        setSidebarOpen(false);
+      }
+    },
+    [clearSelection, fitView, handleSwitchRunView, loadRunDetail]
+  );
+
+  const handleStopGlobalRun = useCallback(
+    async (item: GlobalRunItem) => {
+      if (item.isBlueprint) {
+        await api.stopWorkflow(item.workflowId);
+      } else {
+        await api.stopRun(item.workflowId, item.id);
+      }
+      void loadGlobalRuns();
+    },
+    [loadGlobalRuns]
+  );
+
+  const handleDeleteGlobalRun = useCallback(async (item: GlobalRunItem) => {
+    if (item.isBlueprint) return;
+    await api.deleteRun(item.workflowId, item.id);
+    setGlobalRuns((prev) => removeGlobalRun(prev, item.workflowId, item.id));
+    if (item.workflowId === activeWorkflowIdRef.current) {
+      setRuns((prev) => prev.filter((r) => r.id !== item.id));
+      if (activeRunIdRef.current === item.id) {
+        setActiveRunId(null);
+        activeRunIdRef.current = null;
+        setActiveRun(null);
+      }
     }
   }, []);
 
@@ -901,7 +1052,7 @@ const WorkspaceCanvas: React.FC = () => {
       );
       if (!nodeEl) return;
       const rect = nodeEl.getBoundingClientRect();
-      const padLeft = 24;
+      const padLeft = sidebarOpenRef.current && sidebarPinnedRef.current ? 296 : 24;
       const padTop = 72;
       const padRight = willShowDrawer ? 412 : 24;
       const padBottom = 24;
@@ -1213,6 +1364,9 @@ const WorkspaceCanvas: React.FC = () => {
     setContextMenu(null);
     setNodePicker(null);
     setPinnedParamId(null);
+    if (sidebarOpenRef.current && !sidebarPinnedRef.current) {
+      setSidebarOpen(false);
+    }
     clearSelection();
   };
 
@@ -1351,6 +1505,9 @@ const WorkspaceCanvas: React.FC = () => {
     setActiveWorkflow(res.workflow);
     setWorkflows((prev) =>
       prev.map((w) => (w.id === res.workflow.id ? res.workflow : w))
+    );
+    setGlobalRuns((prev) =>
+      renameWorkflowInGlobalRuns(prev, res.workflow.id, res.workflow.name)
     );
   };
 
@@ -1499,6 +1656,27 @@ const WorkspaceCanvas: React.FC = () => {
       const targetEl = e.target as HTMLElement | null;
       const hasOpenDropdown = Boolean(document.querySelector('.dropdown-menu'));
       const isEditable = isEditableTarget(targetEl);
+
+      if (!isEditable && !hasOpenDropdown && isToggleSidebarShortcut(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleToggleSidebar();
+        return;
+      }
+
+      if (
+        e.key === 'Escape' &&
+        !isEditable &&
+        !hasOpenDropdown &&
+        sidebarOpenRef.current &&
+        !sidebarPinnedRef.current
+      ) {
+        e.preventDefault();
+        e.stopPropagation();
+        setSidebarOpen(false);
+        return;
+      }
+
       const hasTextSelection = Boolean(window.getSelection?.()?.toString().trim());
       const effectiveClipboard = clipboardRef.current || readClipboardStorage();
 
@@ -1577,7 +1755,12 @@ const WorkspaceCanvas: React.FC = () => {
         return;
       }
 
-      if (hasOpenDropdown || isEditable || isTopbarOrPopoverTarget(targetEl)) {
+      if (
+        hasOpenDropdown ||
+        isEditable ||
+        isTopbarOrPopoverTarget(targetEl) ||
+        isDrawerTarget(targetEl)
+      ) {
         return;
       }
 
@@ -1714,6 +1897,7 @@ const WorkspaceCanvas: React.FC = () => {
     handleCutNodes,
     handlePasteNodes,
     handleBatchDeleteNodes,
+    handleToggleSidebar,
     ensureNodeVisible,
   ]);
 
@@ -1816,12 +2000,32 @@ const WorkspaceCanvas: React.FC = () => {
     return opts;
   }, [runs]);
 
+  const globalSummary = useMemo(() => summarizeGlobalRuns(globalRuns), [globalRuns]);
+  const globalRunsTooltip = useMemo(
+    () => getGlobalRunsTooltip(globalSummary, toggleSidebarShortcutLabel),
+    [globalSummary, toggleSidebarShortcutLabel]
+  );
+  const isSidebarDocked = sidebarOpen && sidebarPinned;
+
   const hasWaiting = waitingNodeIds.length > 0;
   const runActionLabel =
     runs.length > 0 || requiredInputs.totalCount > 0 ? '新一轮' : '执行';
 
   return (
-    <div className="app-shell">
+    <div className={`app-shell ${isSidebarDocked ? 'is-sidebar-docked' : ''}`}>
+      <RunsSidebar
+        open={sidebarOpen}
+        pinned={sidebarPinned}
+        items={globalRuns}
+        activeWorkflowId={activeWorkflow?.id ?? null}
+        activeRunId={activeRunId}
+        onSelectRun={(item) => void handleSelectGlobalRun(item)}
+        onStopRun={(item) => void handleStopGlobalRun(item)}
+        onDeleteRun={(item) => void handleDeleteGlobalRun(item)}
+        onTogglePin={handleToggleSidebarPin}
+        onClose={() => setSidebarOpen(false)}
+      />
+
       <header className="topbar">
         <div className="topbar-group">
           <button
@@ -1832,6 +2036,35 @@ const WorkspaceCanvas: React.FC = () => {
             onClick={() => void fitView({ ...FIT_VIEW_OPTIONS, duration: 200 })}
           >
             <Logo size={36} />
+          </button>
+
+          <button
+            type="button"
+            className={`icon-btn runs-trigger-btn ${
+              globalSummary.activeCount > 0 ? 'has-active' : 'icon-btn-square'
+            } ${sidebarOpen ? 'is-open' : ''}`}
+            title={globalRunsTooltip}
+            aria-label={globalRunsTooltip}
+            aria-expanded={sidebarOpen}
+            onClick={handleToggleSidebar}
+          >
+            <Icon name="sidebar-left" color={sidebarOpen ? '#0071E3' : undefined} />
+            {globalSummary.activeCount > 0 && (
+              <>
+                <span
+                  className={`status-dot ${
+                    globalSummary.runningCount > 0
+                      ? 'running'
+                      : globalSummary.waitingCount > 0
+                        ? 'waiting'
+                        : 'ready'
+                  }`}
+                />
+                <span className="runs-trigger-label">
+                  {globalSummary.activeCount} 执行中
+                </span>
+              </>
+            )}
           </button>
 
           {activeWorkflow && (
@@ -1962,32 +2195,34 @@ const WorkspaceCanvas: React.FC = () => {
         </div>
       </header>
 
-      <ReactFlow
-        nodes={flowNodes}
-        edges={flowEdges}
-        nodeTypes={nodeTypes}
-        onNodesChange={handleNodesChange}
-        onNodeClick={handleNodeClick}
-        onNodeMouseEnter={handleNodeMouseEnter}
-        onNodeMouseLeave={handleNodeMouseLeave}
-        onPaneClick={handlePaneClick}
-        onPaneContextMenu={(e) => e.preventDefault()}
-        onSelectionStart={handleSelectionStart}
-        onSelectionEnd={handleSelectionEnd}
-        selectionOnDrag
-        selectionMode={SelectionMode.Partial}
-        panOnScroll
-        panOnDrag={[1, 2]}
-        multiSelectionKeyCode={['Meta', 'Control', 'Shift']}
-        fitView
-        fitViewOptions={FIT_VIEW_OPTIONS}
-        minZoom={0.3}
-        maxZoom={1.4}
-        nodesDraggable={false}
-        nodesConnectable={false}
-        deleteKeyCode={null}
-        proOptions={{ hideAttribution: true }}
-      />
+      <div className="canvas-stage">
+        <ReactFlow
+          nodes={flowNodes}
+          edges={flowEdges}
+          nodeTypes={nodeTypes}
+          onNodesChange={handleNodesChange}
+          onNodeClick={handleNodeClick}
+          onNodeMouseEnter={handleNodeMouseEnter}
+          onNodeMouseLeave={handleNodeMouseLeave}
+          onPaneClick={handlePaneClick}
+          onPaneContextMenu={(e) => e.preventDefault()}
+          onSelectionStart={handleSelectionStart}
+          onSelectionEnd={handleSelectionEnd}
+          selectionOnDrag
+          selectionMode={SelectionMode.Partial}
+          panOnScroll
+          panOnDrag={[1, 2]}
+          multiSelectionKeyCode={['Meta', 'Control', 'Shift']}
+          fitView
+          fitViewOptions={FIT_VIEW_OPTIONS}
+          minZoom={0.3}
+          maxZoom={1.4}
+          nodesDraggable={false}
+          nodesConnectable={false}
+          deleteKeyCode={null}
+          proOptions={{ hideAttribution: true }}
+        />
+      </div>
 
       {selectedNodeIds.size > 1 && (
         <div className="selection-toolbar" role="toolbar" aria-label="多选操作">

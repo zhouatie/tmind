@@ -321,3 +321,145 @@ test('server Run APIs pause daemon node when pauseAfter is enabled and keep daem
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('GET /api/runs aggregates active and completed runs across all workflows', async () => {
+  const prevHome = process.env.TMIND_HOME;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmind-global-runs-test-'));
+  process.env.TMIND_HOME = tmpDir;
+
+  let server;
+  try {
+    server = await startServer({ port: 0, host: '127.0.0.1', workspaceCwd: tmpDir });
+    const base = server.url;
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'quick-step',
+          name: 'Quick Step',
+          category: 'Test',
+          mode: 'oneshot',
+          command: 'printf "ok"',
+        },
+      }),
+    });
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'slow-step',
+          name: 'Slow Step',
+          category: 'Test',
+          mode: 'oneshot',
+          command: 'node -e "setTimeout(() => console.log(\'done\'), 5000)"',
+        },
+      }),
+    });
+
+    // Workflow 1: one waiting run + one finished run
+    const wf1 = (
+      await (
+        await fetch(`${base}/api/workflows`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Workflow Alpha' }),
+        })
+      ).json()
+    ).workflow;
+
+    await fetch(`${base}/api/workflows/${wf1.id}/nodes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        parentId: 'root',
+        toolId: 'quick-step',
+        pauseAfter: true,
+        autoRun: false,
+      }),
+    });
+
+    const wf1Run = (
+      await (
+        await fetch(`${base}/api/workflows/${wf1.id}/runs`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'alpha-wait' }),
+        })
+      ).json()
+    ).run;
+
+    await waitFor(async () => {
+      const r = await (await fetch(`${base}/api/workflows/${wf1.id}/runs/${wf1Run.id}`)).json();
+      return r.run.status === 'waiting';
+    });
+
+    // Workflow 2: one actively running run
+    const wf2 = (
+      await (
+        await fetch(`${base}/api/workflows`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Workflow Beta' }),
+        })
+      ).json()
+    ).workflow;
+
+    await fetch(`${base}/api/workflows/${wf2.id}/nodes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        parentId: 'root',
+        toolId: 'slow-step',
+        autoRun: false,
+      }),
+    });
+
+    const wf2Run = (
+      await (
+        await fetch(`${base}/api/workflows/${wf2.id}/runs`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'beta-live' }),
+        })
+      ).json()
+    ).run;
+
+    const summary = await waitFor(async () => {
+      const data = await (await fetch(`${base}/api/runs`)).json();
+      return data.counts.running === 1 && data.counts.waiting === 1 ? data : null;
+    });
+
+    assert.equal(summary.counts.active, 2);
+    assert.equal(summary.counts.running, 1);
+    assert.equal(summary.counts.waiting, 1);
+    assert.equal(summary.runs.length, 2);
+
+    const alphaItem = summary.runs.find((r) => r.id === wf1Run.id);
+    const betaItem = summary.runs.find((r) => r.id === wf2Run.id);
+    assert.equal(alphaItem?.workflowName, 'Workflow Alpha');
+    assert.equal(alphaItem?.status, 'waiting');
+    assert.equal(betaItem?.workflowName, 'Workflow Beta');
+    assert.equal(betaItem?.status, 'running');
+
+    // Stop Workflow 2 run -> active drops to 1
+    await fetch(`${base}/api/workflows/${wf2.id}/runs/${wf2Run.id}/stop`, { method: 'POST' });
+    const afterStop = await (await fetch(`${base}/api/runs`)).json();
+    assert.equal(afterStop.counts.active, 1);
+    assert.equal(afterStop.counts.running, 0);
+    assert.equal(afterStop.counts.waiting, 1);
+  } finally {
+    if (server) {
+      await server.close();
+    }
+    if (prevHome === undefined) {
+      delete process.env.TMIND_HOME;
+    } else {
+      process.env.TMIND_HOME = prevHome;
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

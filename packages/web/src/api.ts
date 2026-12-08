@@ -1,4 +1,5 @@
 import type {
+  GlobalRunItem,
   InstalledTool,
   NodeRuntimeState,
   TemplateDocument,
@@ -213,6 +214,20 @@ export const api = {
     return request(`/api/workflows/${encodeURIComponent(workflowId)}/stop`, {
       method: 'POST',
     });
+  },
+
+  // Global Runs Summary API
+  listAllRuns(): Promise<{
+    runs: GlobalRunItem[];
+    counts: {
+      active: number;
+      running: number;
+      waiting: number;
+      ready: number;
+      total: number;
+    };
+  }> {
+    return request('/api/runs');
   },
 
   // Multi-round Runs API

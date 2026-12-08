@@ -40,7 +40,7 @@ export interface CanvasShortcutContext {
 const EDITABLE_SELECTOR =
   'input, textarea, select, [contenteditable="true"], [contenteditable=""]';
 const TOPBAR_OR_POPOVER_SELECTOR = '.topbar, .dropdown-menu, [role="combobox"]';
-const DRAWER_SELECTOR = '.output-drawer';
+const DRAWER_SELECTOR = '.output-drawer, .runs-sidebar';
 
 export const NEW_RUN_ARIA_KEYSHORTCUTS = 'Meta+Shift+Enter Control+Shift+Enter';
 export const EXECUTE_ARIA_KEYSHORTCUTS = 'Meta+Enter Control+Enter';
@@ -75,6 +75,21 @@ export function getPasteShortcutLabel(isMac = isMacPlatform()): string {
 
 export function getDeleteShortcutLabel(isMac = isMacPlatform()): string {
   return isMac ? '⌫' : 'Del';
+}
+
+export function getToggleSidebarShortcutLabel(isMac = isMacPlatform()): string {
+  return isMac ? '⌘B' : 'Ctrl+B';
+}
+
+export function isToggleSidebarShortcut(e: KeyEventLike): boolean {
+  return (
+    !e.isComposing &&
+    !e.repeat &&
+    (e.metaKey || e.ctrlKey) &&
+    !e.shiftKey &&
+    !e.altKey &&
+    e.key.toLowerCase() === 'b'
+  );
 }
 
 export function isEditableTarget(target: TargetElementLike | null | undefined): boolean {
@@ -253,7 +268,7 @@ export function resolveCanvasShortcutAction(
   }
 
   if (isDeleteSelectionShortcut(e)) {
-    if (ctx.hasSelectedToolNodes) {
+    if (!ctx.isDrawerTarget && ctx.hasSelectedToolNodes) {
       return 'delete';
     }
     return null;
