@@ -1,0 +1,15 @@
+{
+  "name": "git-merge-cli",
+  "version": "0.1.0",
+  "description": "Standalone CLI to merge a development branch into a target/main branch, resolve merge conflicts via AI, and clean up the development branch and worktree.",
+  "type": "module",
+  "bin": {
+    "git-merge-cli": "./bin/git-merge-cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
