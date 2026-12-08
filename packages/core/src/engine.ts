@@ -710,7 +710,7 @@ export class ExecutionEngine extends EventEmitter {
     this.emitState({ ...state });
 
     return new Promise<NodeRuntimeState>((resolve) => {
-      const child = spawn(shell, ['-lc', command], {
+      const child = spawn(shell, ['-c', command], {
         cwd,
         env: {
           ...process.env,

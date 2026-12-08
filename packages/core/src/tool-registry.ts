@@ -239,7 +239,8 @@ export class ToolRegistry {
 
     const shell = process.env.SHELL || '/bin/zsh';
     return new Promise((resolve) => {
-      const child = spawn(shell, ['-lc', manifest.installCommand!], {
+      const child = spawn(shell, ['-c', manifest.installCommand!], {
+        cwd: this.workspaceCwd,
         env: process.env,
         stdio: ['ignore', 'pipe', 'pipe'],
       });
