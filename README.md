@@ -25,7 +25,7 @@ cd tmind
 pnpm install
 pnpm build          # 构建 core / server / web / cli
 
-# 安装示例工具插件
+# 安装内置插件
 node packages/cli/dist/index.js tool install ./plugins
 
 # 启动工作台（默认 http://127.0.0.1:3456 并自动打开浏览器）
@@ -149,7 +149,7 @@ tmind/
 │   ├── server/   # Hono HTTP API + WebSocket 实时推送 + 系统目录选择
 │   ├── web/      # Vite + React + @xyflow/react 画布
 │   └── cli/      # tmind 命令行入口
-├── plugins/      # 独立示例工具清单
+├── plugins/      # 内置通用工具插件与 CLI（与核心解耦）
 └── docs/         # UI 规范与技术方案
 ```
 
