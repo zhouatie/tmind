@@ -116,6 +116,7 @@ node packages/cli/dist/index.js
 | :--- | :--- | :--- | :--- |
 | `project-dir` | 工作区 | oneshot | 选择项目目录，向下提供 `cwd` |
 | `git-worktree` | 工作区 | oneshot | 通过独立 CLI + `git worktree` 幂等创建或复用独立分支工作树（并发安全、支持依赖自动同步/CoW 克隆/软链、`.worktree.json` 及初始化命令），向下提供 `cwd`、`branch`、`repoRoot` |
+| `git-commit` | 工作区 | oneshot | 通过独立 CLI 自动暂存变更并生成提交信息完成 Git 提交，支持 AI（Claude Code / Codex / 自定义命令）与内置规则回退，无变更时可自动跳过，向下提供 `cwd`、`branch`、`repoRoot`、`commit` |
 | `git-merge` | 工作区 | oneshot | 通过独立 CLI 将开发分支合并到主干分支，遇冲突自动调用 AI（Claude Code / Codex / 自定义命令）解决并校验提交，完成后可自动删除本地/远程开发分支及关联 Worktree，向下提供主干 `cwd`、`branch`、`repoRoot` |
 | `raven-workspace` | 工作区 | oneshot | 通过独立 CLI + `raven` 幂等创建或复用工作空间，运行期动态提供 `cwd`、`issueKey`、`branch` |
 | `raven-add-repo` | 工作区 | oneshot | 在工作空间内按仓库短名或 URL 追加仓库 |

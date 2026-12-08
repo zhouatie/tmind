@@ -1,0 +1,165 @@
+{
+  "id": "git-commit",
+  "name": "Git 自动提交",
+  "description": "自动暂存变更并生成提交信息完成 Git 提交，支持 AI（Claude Code / Codex / 自定义命令）与内置规则回退，无变更时可自动跳过",
+  "category": "工作区",
+  "icon": "check",
+  "mode": "oneshot",
+  "applicableParents": ["capability:cwd", "*"],
+  "provides": {
+    "cwd": "{{output.json.cwd}}",
+    "branch": "{{output.json.branch}}",
+    "repoRoot": "{{output.json.repoRoot}}",
+    "commit": "{{output.json.commit}}"
+  },
+  "titleTemplate": "{{output.json.summary || params.message || 'Git 自动提交'}}",
+  "params": [
+    {
+      "key": "message",
+      "label": "提交信息",
+      "type": "text",
+      "required": false,
+      "placeholder": "留空则根据代码 diff 自动生成 commit message"
+    },
+    {
+      "key": "aiProvider",
+      "label": "提交信息生成方式",
+      "type": "select",
+      "required": false,
+      "default": "auto",
+      "options": [
+        {
+          "label": "自动选择（优先 Claude Code，其次 Codex，不可用时回退内置规则）",
+          "value": "auto"
+        },
+        {
+          "label": "Claude Code (claude)",
+          "value": "claude"
+        },
+        {
+          "label": "Codex (codex)",
+          "value": "codex"
+        },
+        {
+          "label": "内置规则（不调用 AI，零依赖快速生成）",
+          "value": "heuristic"
+        },
+        {
+          "label": "自定义命令（填写下方自定义 AI 命令）",
+          "value": "custom"
+        }
+      ]
+    },
+    {
+      "key": "stage",
+      "label": "暂存范围",
+      "type": "select",
+      "required": false,
+      "default": "all",
+      "options": [
+        {
+          "label": "全部变更（git add -A）",
+          "value": "all"
+        },
+        {
+          "label": "仅已跟踪文件（git add -u）",
+          "value": "tracked"
+        },
+        {
+          "label": "仅已暂存变更（不执行 git add）",
+          "value": "staged"
+        }
+      ]
+    },
+    {
+      "key": "style",
+      "label": "提交信息风格",
+      "type": "select",
+      "required": false,
+      "default": "conventional",
+      "options": [
+        {
+          "label": "Conventional Commits 单行（feat/fix/chore）",
+          "value": "conventional"
+        },
+        {
+          "label": "标题 + 要点列表（detailed）",
+          "value": "detailed"
+        },
+        {
+          "label": "单行简洁摘要（concise）",
+          "value": "concise"
+        }
+      ]
+    },
+    {
+      "key": "lang",
+      "label": "语言",
+      "type": "select",
+      "required": false,
+      "default": "auto",
+      "options": [
+        {
+          "label": "自动匹配仓库近期提交语言",
+          "value": "auto"
+        },
+        {
+          "label": "中文",
+          "value": "zh"
+        },
+        {
+          "label": "English",
+          "value": "en"
+        }
+      ]
+    },
+    {
+      "key": "ifClean",
+      "label": "无变更时行为",
+      "type": "select",
+      "required": false,
+      "default": "skip",
+      "options": [
+        {
+          "label": "跳过提交并继续后续节点（skip）",
+          "value": "skip"
+        },
+        {
+          "label": "报错并中断流水线（fail）",
+          "value": "fail"
+        }
+      ]
+    },
+    {
+      "key": "noVerify",
+      "label": "跳过 Git 钩子（--no-verify）",
+      "type": "boolean",
+      "required": false,
+      "default": false
+    },
+    {
+      "key": "aiPrompt",
+      "label": "AI 补充说明",
+      "type": "textarea",
+      "required": false,
+      "placeholder": "可选：补充需求背景、关联单号或提交信息风格要求"
+    },
+    {
+      "key": "aiCmd",
+      "label": "自定义 AI 命令",
+      "type": "text",
+      "required": false,
+      "placeholder": "仅当选择 custom 时填写（支持 GIT_COMMIT_* 环境变量，stdout 输出提交信息）"
+    },
+    {
+      "key": "repoPath",
+      "label": "仓库目录",
+      "type": "directory",
+      "required": false,
+      "placeholder": "留空继承父节点目录"
+    }
+  ],
+  "command": "REPO_DIR={{shell:params.repoPath || shell:context.cwd}}; [ -n \"$REPO_DIR\" ] || REPO_DIR=\"$PWD\"; set -- commit --repo \"$REPO_DIR\"; if [ -n {{shell:params.message}} ]; then set -- \"$@\" --message {{shell:params.message}}; fi; if [ -n {{shell:params.aiProvider}} ]; then set -- \"$@\" --ai {{shell:params.aiProvider}}; fi; if [ -n {{shell:params.stage}} ]; then set -- \"$@\" --stage {{shell:params.stage}}; fi; if [ -n {{shell:params.style}} ]; then set -- \"$@\" --style {{shell:params.style}}; fi; if [ -n {{shell:params.lang}} ]; then set -- \"$@\" --lang {{shell:params.lang}}; fi; if [ -n {{shell:params.ifClean}} ]; then set -- \"$@\" --if-clean {{shell:params.ifClean}}; fi; if [ {{shell:params.noVerify}} = \"true\" ]; then set -- \"$@\" --no-verify; fi; if [ -n {{shell:params.aiPrompt}} ]; then set -- \"$@\" --ai-prompt {{shell:params.aiPrompt}}; fi; if [ -n {{shell:params.aiCmd}} ]; then set -- \"$@\" --ai-cmd {{shell:params.aiCmd}}; fi; git-commit-cli \"$@\"",
+  "checkCommand": "which git-commit-cli && which git",
+  "installCommand": "if [ -d ./plugins/tools/git-commit ]; then npm install -g ./plugins/tools/git-commit; else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/git-commit' >&2; exit 1; fi"
+}

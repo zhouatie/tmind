@@ -1,0 +1,15 @@
+{
+  "name": "git-commit-cli",
+  "version": "0.1.0",
+  "description": "Standalone CLI to stage changes, auto-generate commit messages via AI or heuristics, and commit cleanly in automation pipelines.",
+  "type": "module",
+  "bin": {
+    "git-commit-cli": "./bin/git-commit-cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
