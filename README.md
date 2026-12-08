@@ -20,7 +20,7 @@
 要求 Node.js >= 20，包管理器使用 pnpm。
 
 ```bash
-git clone ssh://git@g.hz.netease.com:22222/zhoushitie/tmind.git
+git clone git@github.com:zhouatie/tmind.git
 cd tmind
 pnpm install
 pnpm build          # 构建 core / server / web / cli
