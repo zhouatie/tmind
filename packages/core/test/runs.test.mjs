@@ -392,3 +392,115 @@ test('paramOverridesByNode persists on run and applies across pause and continue
     assert.equal(continued.states.n_2.output.trim(), 'second:implement login');
   });
 });
+
+test('pauseAfter pauses daemon node after ready, survives subsequent logs, resumes to ready, and stops cleanly', async () => {
+  await withTempHome(async (tmpDir) => {
+    const registry = new ToolRegistry(tmpDir);
+    registry.installManifest({
+      id: 'fake-daemon',
+      name: 'Fake Daemon',
+      category: 'Dev',
+      mode: 'daemon',
+      readyPattern: 'listening',
+      readyTimeoutMs: 5000,
+      command:
+        'node -e "console.log(\'Server listening on http://127.0.0.1:4321\'); setTimeout(() => console.log(\'after-ready-heartbeat\'), 80); setInterval(() => {}, 1000);"',
+    });
+    registry.installManifest({
+      id: 'after-daemon',
+      name: 'After Daemon',
+      category: 'Test',
+      mode: 'oneshot',
+      command: 'printf "downstream-ran"',
+    });
+
+    const wfStore = new WorkflowStore();
+    const runStore = new RunStore();
+    const engine = new ExecutionEngine(registry);
+
+    const doc = createEmptyWorkflow('Daemon Pause Pipeline');
+    doc.nodes.push(
+      {
+        id: 'n_daemon',
+        parentId: 'root',
+        kind: 'tool',
+        toolId: 'fake-daemon',
+        title: 'Node 服务',
+        params: {},
+        pauseAfter: true,
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: 'n_down',
+        parentId: 'n_daemon',
+        kind: 'tool',
+        toolId: 'after-daemon',
+        title: 'Downstream',
+        params: {},
+        createdAt: new Date().toISOString(),
+      }
+    );
+    wfStore.save(doc);
+
+    const run = runStore.create(doc, { name: 'Daemon Round 1' });
+    try {
+      const paused = await engine.runWorkflow(doc, {
+        runId: run.id,
+        inputs: run.inputs,
+        keepDaemons: true,
+      });
+
+      assert.equal(paused.ok, true);
+      assert.equal(paused.paused, true);
+      assert.equal(paused.status, 'waiting');
+      assert.equal(paused.states.n_daemon.status, 'waiting');
+      assert.equal(paused.states.n_daemon.waitingReason, 'pause');
+      assert.equal(paused.states.n_daemon.endedAt, undefined);
+      assert.equal(paused.states.n_down, undefined);
+
+      // Wait for subsequent daemon log output and verify it does not clobber waiting state
+      await new Promise((r) => setTimeout(r, 200));
+      const afterHeartbeat = engine.getNodeState(doc.id, 'n_daemon', run.id);
+      assert.equal(afterHeartbeat?.status, 'waiting');
+      assert.equal(afterHeartbeat?.waitingReason, 'pause');
+      assert.match(afterHeartbeat?.output || '', /after-ready-heartbeat/);
+
+      // Resume downstream while daemon stays alive in ready state
+      const continued = await engine.continueFromNode(doc, 'n_daemon', {
+        runId: run.id,
+        inputs: run.inputs,
+        keepDaemons: true,
+      });
+      assert.equal(continued.ok, true);
+      assert.equal(continued.paused, false);
+      assert.equal(continued.status, 'ready');
+      assert.equal(continued.states.n_daemon.status, 'ready');
+      assert.equal(continued.states.n_daemon.waitingReason, undefined);
+      assert.equal(continued.states.n_daemon.endedAt, undefined);
+      assert.equal(continued.states.n_down.status, 'success');
+      assert.equal(continued.states.n_down.output.trim(), 'downstream-ran');
+
+      // Run directly from the daemon node (fromNodeId) also honors pauseAfter and stops cleanly
+      const run2 = runStore.create(doc, { name: 'Daemon Round 2' });
+      const pausedDirect = await engine.runWorkflow(doc, {
+        runId: run2.id,
+        inputs: run2.inputs,
+        fromNodeId: 'n_daemon',
+        keepDaemons: true,
+      });
+      assert.equal(pausedDirect.paused, true);
+      assert.equal(pausedDirect.status, 'waiting');
+      assert.equal(pausedDirect.states.n_daemon.status, 'waiting');
+      assert.equal(pausedDirect.states.n_daemon.waitingReason, 'pause');
+      assert.equal(pausedDirect.states.n_down, undefined);
+
+      await engine.stopNode(doc.id, 'n_daemon', run2.id);
+      await new Promise((r) => setTimeout(r, 150));
+      const stoppedState = engine.getNodeState(doc.id, 'n_daemon', run2.id);
+      assert.equal(stoppedState?.status, 'stopped');
+      assert.equal(stoppedState?.waitingReason, undefined);
+    } finally {
+      await engine.stopAll();
+    }
+  });
+});

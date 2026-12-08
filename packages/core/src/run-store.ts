@@ -215,6 +215,16 @@ export class RunStore {
             endedAt: next.endedAt || new Date().toISOString(),
           };
           mutated = true;
+        } else if (
+          options.normalizeDeadActive &&
+          next.status === 'waiting' &&
+          !next.endedAt &&
+          next.pid
+        ) {
+          next = {
+            ...next,
+            endedAt: new Date().toISOString(),
+          };
         }
         hydratedStates[nodeId] = next;
       }
