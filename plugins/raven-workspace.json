@@ -12,14 +12,14 @@
     "branch": "{{output.json.branch}}",
     "iteration": "{{output.json.iteration}}"
   },
-  "titleTemplate": "{{basename:context.cwd || params.target}}",
+  "titleTemplate": "{{basename:context.cwd || params.target || context.issueKey}}",
   "params": [
     {
       "key": "target",
       "label": "工单号 / 空间名",
       "type": "text",
-      "required": true,
-      "placeholder": "如 OMMUSIC-4041588、Overmind 链接或自定义空间名"
+      "required": false,
+      "placeholder": "如 OMMUSIC-4041588、Overmind 链接或自定义空间名（留空自动继承上游 issueKey）"
     },
     {
       "key": "platform",
@@ -51,7 +51,7 @@
       "placeholder": "留空自动推断"
     }
   ],
-  "command": "set -- ensure --target {{shell:params.target}}; if [ -n {{shell:params.platform}} ]; then set -- \"$@\" --platform {{shell:params.platform}}; fi; if [ -n {{shell:params.repos}} ]; then set -- \"$@\" --repos {{shell:params.repos}}; fi; if [ -n {{shell:params.branch}} ]; then set -- \"$@\" --branch {{shell:params.branch}}; fi; if [ -n {{shell:params.baseBranch}} ]; then set -- \"$@\" --base-branch {{shell:params.baseBranch}}; fi; raven-workspace \"$@\"",
+  "command": "TARGET={{shell:params.target || shell:context.issueKey}}; if [ -z \"$TARGET\" ]; then echo '错误：请填写工单号 / 空间名，或将其挂在提供 issueKey 的上游节点（如创建 Overmind 任务）之下' >&2; exit 2; fi; set -- ensure --target \"$TARGET\"; if [ -n {{shell:params.platform}} ]; then set -- \"$@\" --platform {{shell:params.platform}}; fi; if [ -n {{shell:params.repos}} ]; then set -- \"$@\" --repos {{shell:params.repos}}; fi; if [ -n {{shell:params.branch}} ]; then set -- \"$@\" --branch {{shell:params.branch}}; fi; if [ -n {{shell:params.baseBranch}} ]; then set -- \"$@\" --base-branch {{shell:params.baseBranch}}; fi; raven-workspace \"$@\"",
   "checkCommand": "which raven-workspace && which raven",
   "installCommand": "if [ -d ./plugins/tools/raven-workspace ]; then npm install -g ./plugins/tools/raven-workspace; else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/raven-workspace' >&2; exit 1; fi"
 }
