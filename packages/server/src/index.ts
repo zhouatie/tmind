@@ -25,8 +25,10 @@ import {
   resolveNodeContext,
   toRunSummary,
   type ClipboardNodeInput,
+  type GlobalRunItem,
   type NodeLogEvent,
   type NodeRuntimeState,
+  type RunStatus,
   type RunWorkflowResult,
   type TemplateOutputScope,
   type ToolParamField,
@@ -853,6 +855,79 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     const workflowId = c.req.param('id');
     await engine.stopWorkflow(workflowId);
     return c.json({ ok: true });
+  });
+
+  // Global Runs Summary API (across all workflows)
+  app.get('/api/runs', (c) => {
+    const allWorkflows = store.list();
+    const items: GlobalRunItem[] = [];
+
+    for (const wf of allWorkflows) {
+      const wfRuns = runs.list(wf.id, engine.getActiveRunIds(wf.id));
+      for (const r of wfRuns) {
+        items.push({
+          id: r.id,
+          workflowId: wf.id,
+          workflowName: wf.name,
+          name: r.name,
+          status: r.status,
+          createdAt: r.createdAt,
+          updatedAt: r.updatedAt,
+          startedAt: r.startedAt,
+          ...(r.endedAt ? { endedAt: r.endedAt } : {}),
+        });
+      }
+
+      // Include live blueprint (default) execution if any node is currently active
+      const bpStates = Object.values(engine.getWorkflowStates(wf.id));
+      const activeBp = bpStates.filter(
+        (s) => s.status === 'running' || s.status === 'waiting' || s.status === 'ready'
+      );
+      if (activeBp.length > 0) {
+        const bpStatus: RunStatus = activeBp.some((s) => s.status === 'running')
+          ? 'running'
+          : activeBp.some((s) => s.status === 'waiting')
+            ? 'waiting'
+            : 'ready';
+        const timestamps = activeBp
+          .map((s) => s.startedAt)
+          .filter((t): t is string => Boolean(t))
+          .sort();
+        const startedAt = timestamps[0] || wf.updatedAt;
+        const updatedAt = timestamps[timestamps.length - 1] || wf.updatedAt;
+        items.push({
+          id: '__blueprint__',
+          workflowId: wf.id,
+          workflowName: wf.name,
+          name: '编排',
+          status: bpStatus,
+          isBlueprint: true,
+          createdAt: startedAt,
+          updatedAt,
+          startedAt,
+        });
+      }
+    }
+
+    items.sort((a, b) => {
+      const byUpdated = b.updatedAt.localeCompare(a.updatedAt);
+      return byUpdated !== 0 ? byUpdated : b.createdAt.localeCompare(a.createdAt);
+    });
+
+    const runningCount = items.filter((i) => i.status === 'running').length;
+    const waitingCount = items.filter((i) => i.status === 'waiting').length;
+    const readyCount = items.filter((i) => i.status === 'ready').length;
+
+    return c.json({
+      runs: items,
+      counts: {
+        active: runningCount + waitingCount + readyCount,
+        running: runningCount,
+        waiting: waitingCount,
+        ready: readyCount,
+        total: items.length,
+      },
+    });
   });
 
   // Multi-round Runs API

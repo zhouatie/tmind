@@ -321,4 +321,23 @@ test('copy, cut, paste, select-all, and delete shortcuts respect selection and f
     }),
     null
   );
+
+  // Delete blocked inside drawers / runs sidebar
+  assert.equal(
+    mod.resolveCanvasShortcutAction(makeKeyEvent({ key: 'Backspace' }), {
+      ...ctx,
+      isDrawerTarget: true,
+    }),
+    null
+  );
+
+  // Toggle sidebar shortcut (Cmd/Ctrl + B)
+  assert.equal(mod.isToggleSidebarShortcut(makeKeyEvent({ key: 'b', metaKey: true })), true);
+  assert.equal(mod.isToggleSidebarShortcut(makeKeyEvent({ key: 'B', ctrlKey: true })), true);
+  assert.equal(
+    mod.isToggleSidebarShortcut(makeKeyEvent({ key: 'b', metaKey: true, shiftKey: true })),
+    false
+  );
+  assert.equal(mod.getToggleSidebarShortcutLabel(true), '⌘B');
+  assert.equal(mod.getToggleSidebarShortcutLabel(false), 'Ctrl+B');
 });
