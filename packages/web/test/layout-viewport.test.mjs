@@ -130,12 +130,68 @@ test('buildMindmapGraph caps long node widths in horizontal mode and lays out ve
   assert.equal(left.position.y, right.position.y);
   assert.ok(leftChild.position.y > left.position.y);
 
-  // Ensure left and right siblings do not horizontally overlap
-  const leftRightEdge = left.position.x + left.data.estimatedWidth;
+  // Ensure left and right siblings do not horizontally overlap (accounting for center origin)
+  assert.deepEqual(left.origin, [0.5, 0]);
+  assert.deepEqual(right.origin, [0.5, 0]);
+  const leftRightEdge = left.position.x + left.data.estimatedWidth * (1 - left.origin[0]);
+  const rightLeftEdge = right.position.x - right.data.estimatedWidth * right.origin[0];
   assert.ok(
-    right.position.x >= leftRightEdge + 24,
-    `expected siblings separated, got leftRightEdge=${leftRightEdge}, right.x=${right.position.x}`
+    rightLeftEdge >= leftRightEdge + 24,
+    `expected siblings separated, got leftRightEdge=${leftRightEdge}, rightLeftEdge=${rightLeftEdge}`
   );
+  assert.equal(leftChild.position.x, left.position.x, 'single child stays aligned on parent center axis');
+});
+
+test('buildMindmapGraph keeps chain nodes strictly axis-aligned via node origin in vertical and horizontal modes', async () => {
+  const layout = await loadModule('src/layout.ts');
+  const vp = await loadModule('src/canvas-viewport.ts');
+  const doc = makeWorkflow([
+    { id: 'root', parentId: null, kind: 'root', title: 'tmind 迭代', params: {} },
+    { id: 'n1', parentId: 'root', kind: 'tool', title: '项目目录', params: {} },
+    { id: 'n2', parentId: 'n1', kind: 'tool', title: 'T3 开发任务', pauseAfter: true, params: {} },
+    {
+      id: 'n3',
+      parentId: 'n2',
+      kind: 'tool',
+      title: 'pnpm build && pnpm typecheck && node --test packages/core/test/*.test.mjs',
+      params: {},
+    },
+    { id: 'n4', parentId: 'n3', kind: 'tool', title: 'Git 自动提交', params: {} },
+  ]);
+  const rootParams = [
+    { id: 'p1', kind: 'declared', key: 'branch', label: '分支', required: true, consumers: [], consumerNodeIds: [] },
+    { id: 'p2', kind: 'declared', key: 'prompt', label: 'prompt', required: true, consumers: [], consumerNodeIds: [] },
+  ];
+
+  const vert = layout.buildMindmapGraph(doc, new Map(), {}, noopCallbacks, {
+    direction: 'vertical',
+    rootParams,
+  });
+  for (const node of vert.nodes) {
+    assert.deepEqual(node.origin, [0.5, 0]);
+    assert.equal(node.position.x, 0, `expected vertical chain node ${node.id} centered at x=0`);
+  }
+
+  const vertBounds = vp.computeGraphBounds([
+    { id: 'root', position: { x: 0, y: 0 }, origin: [0.5, 0], measured: { width: 180, height: 86 } },
+    { id: 'wide', position: { x: 0, y: 140 }, origin: [0.5, 0], measured: { width: 320, height: 42 } },
+  ]);
+  assert.deepEqual(vertBounds, { x: -160, y: 0, width: 320, height: 182 });
+
+  const horiz = layout.buildMindmapGraph(doc, new Map(), {}, noopCallbacks, {
+    direction: 'horizontal',
+    rootParams,
+  });
+  for (const node of horiz.nodes) {
+    assert.deepEqual(node.origin, [0, 0.5]);
+    assert.equal(node.position.y, 0, `expected horizontal chain node ${node.id} centered at y=0`);
+  }
+
+  const horizBounds = vp.computeGraphBounds([
+    { id: 'root', position: { x: -120, y: 0 }, origin: [0, 0.5], measured: { width: 260, height: 60 } },
+    { id: 'n1', position: { x: 204, y: 0 }, origin: [0, 0.5], measured: { width: 160, height: 42 } },
+  ]);
+  assert.deepEqual(horizBounds, { x: -120, y: -30, width: 484, height: 60 });
 });
 
 test('findNextMindmapNode maps arrow keys naturally in vertical layout mode', async () => {
@@ -229,6 +285,58 @@ test('computeSmartViewport enforces readable min zoom, supports overview, and fo
   });
   assert.equal(smartVert.isOverflowing, false);
   assert.ok(smartVert.zoom >= 0.95);
+});
+
+test('shouldAutoFocusActiveNode suppresses ensureNodeVisible while smart viewport transition is pending or active', async () => {
+  const vp = await loadModule('src/canvas-viewport.ts');
+
+  assert.equal(
+    vp.shouldAutoFocusActiveNode({
+      activeNodeId: 'n5',
+      lastFocusedNodeId: null,
+      isOverviewMode: false,
+      hasPendingSmartViewport: true,
+      nowMs: 1000,
+      smartViewportBusyUntilMs: 0,
+    }),
+    false
+  );
+
+  assert.equal(
+    vp.shouldAutoFocusActiveNode({
+      activeNodeId: 'n5',
+      lastFocusedNodeId: null,
+      isOverviewMode: false,
+      hasPendingSmartViewport: false,
+      nowMs: 1000,
+      smartViewportBusyUntilMs: 1320,
+    }),
+    false
+  );
+
+  assert.equal(
+    vp.shouldAutoFocusActiveNode({
+      activeNodeId: 'n5',
+      lastFocusedNodeId: 'n5',
+      isOverviewMode: false,
+      hasPendingSmartViewport: false,
+      nowMs: 2000,
+      smartViewportBusyUntilMs: 1320,
+    }),
+    false
+  );
+
+  assert.equal(
+    vp.shouldAutoFocusActiveNode({
+      activeNodeId: 'n6',
+      lastFocusedNodeId: 'n5',
+      isOverviewMode: false,
+      hasPendingSmartViewport: false,
+      nowMs: 2000,
+      smartViewportBusyUntilMs: 1320,
+    }),
+    true
+  );
 });
 
 test('layout direction preferences persist per workflow ID', async () => {

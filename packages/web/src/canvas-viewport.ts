@@ -58,6 +58,7 @@ export function computeGraphBounds(
   nodes: Array<{
     id: string;
     position: { x: number; y: number };
+    origin?: [number, number];
     measured?: { width?: number; height?: number };
     data?: { estimatedWidth?: number; estimatedHeight?: number };
   }>
@@ -82,11 +83,15 @@ export function computeGraphBounds(
         : node.data?.estimatedHeight && node.data.estimatedHeight > 0
           ? node.data.estimatedHeight
           : 42;
+    const originX = node.origin?.[0] ?? 0;
+    const originY = node.origin?.[1] ?? 0;
+    const left = node.position.x - w * originX;
+    const top = node.position.y - h * originY;
 
-    minX = Math.min(minX, node.position.x);
-    minY = Math.min(minY, node.position.y);
-    maxX = Math.max(maxX, node.position.x + w);
-    maxY = Math.max(maxY, node.position.y + h);
+    minX = Math.min(minX, left);
+    minY = Math.min(minY, top);
+    maxX = Math.max(maxX, left + w);
+    maxY = Math.max(maxY, top + h);
   }
 
   if (!Number.isFinite(minX) || !Number.isFinite(minY)) return null;
@@ -209,6 +214,22 @@ export function computeSmartViewport(
     isOverflowing: true,
     overviewZoom: Number(overviewZoom.toFixed(3)),
   };
+}
+
+export function shouldAutoFocusActiveNode(params: {
+  activeNodeId: string | null;
+  lastFocusedNodeId: string | null;
+  isOverviewMode: boolean;
+  hasPendingSmartViewport: boolean;
+  nowMs: number;
+  smartViewportBusyUntilMs: number;
+}): boolean {
+  if (!params.activeNodeId) return false;
+  if (params.lastFocusedNodeId === params.activeNodeId) return false;
+  if (params.isOverviewMode) return false;
+  if (params.hasPendingSmartViewport) return false;
+  if (params.nowMs < params.smartViewportBusyUntilMs) return false;
+  return true;
 }
 
 export function readLayoutDirectionPreference(

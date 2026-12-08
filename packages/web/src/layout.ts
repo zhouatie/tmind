@@ -425,19 +425,25 @@ export function buildMindmapGraph(
       }
     });
 
+    const snapSymmetricGrid = (value: number): number => {
+      if (value === 0) return 0;
+      return Math.sign(value) * Math.round(Math.abs(value) / 4) * 4;
+    };
+
     for (const hNode of rootHierarchy.descendants()) {
       const wfNode = hNode.data.node;
       const hasChildren = (byParent.get(wfNode.id)?.length || 0) > 0;
       const visualW = visualWidthById.get(wfNode.id) ?? MIN_NODE_WIDTH;
       const visualH = visualHeightById.get(wfNode.id) ?? NODE_PILL_HEIGHT;
       const centerX = centerXById.get(wfNode.id) ?? 0;
-      const posX = Math.round((centerX - visualW / 2) / 4) * 4;
+      const posX = snapSymmetricGrid(centerX);
       const posY = nodeYById.get(wfNode.id) ?? 0;
 
       const display = displayById.get(wfNode.id);
       flowNodes.push({
         id: wfNode.id,
         type: 'mindNode',
+        origin: [0.5, 0],
         position: { x: posX, y: posY },
         data: {
           node: wfNode,
@@ -526,7 +532,6 @@ export function buildMindmapGraph(
     visibleRootParamCount > 0
       ? visibleRootParamCount * 28 + Math.max(0, visibleRootParamCount - 1) * 4
       : 0;
-  const rootYOffset = rootListHeight > NODE_PILL_HEIGHT ? -Math.round((rootListHeight - NODE_PILL_HEIGHT) / 2) : 0;
 
   for (const hNode of laidOut.descendants()) {
     const wfNode = hNode.data.node;
@@ -540,9 +545,10 @@ export function buildMindmapGraph(
     flowNodes.push({
       id: wfNode.id,
       type: 'mindNode',
+      origin: [0, 0.5],
       position: {
         x: nodeX.get(wfNode.id) ?? 0,
-        y: wfNode.kind === 'root' ? baseY + rootYOffset : baseY,
+        y: baseY,
       },
       data: {
         node: wfNode,
@@ -710,9 +716,12 @@ export function findNextMindmapNode(
     if (!n) return 0;
     if (layoutDirection === 'vertical') {
       const w = n.data?.estimatedWidth ?? 0;
-      return n.position.x + w / 2;
+      const originX = n.origin?.[0] ?? 0;
+      return n.position.x + w * (0.5 - originX);
     }
-    return n.position.y;
+    const h = n.data?.estimatedHeight ?? 0;
+    const originY = n.origin?.[1] ?? 0;
+    return n.position.y + h * (0.5 - originY);
   };
 
   const depthById = new Map<string, number>();

@@ -30,6 +30,7 @@ import {
   computeSmartViewport,
   MIN_OVERVIEW_ZOOM,
   readLayoutDirectionPreference,
+  shouldAutoFocusActiveNode,
   writeLayoutDirectionPreference,
 } from './canvas-viewport';
 import type {
@@ -196,9 +197,14 @@ const WorkspaceCanvas: React.FC = () => {
   const isOverviewModeRef = useRef<boolean>(isOverviewMode);
   isOverviewModeRef.current = isOverviewMode;
   const viewportTimerRef = useRef<number | null>(null);
+  const autoFocusTimerRef = useRef<number | null>(null);
+  const smartViewportBusyUntilRef = useRef<number>(0);
   const dockActiveTimerRef = useRef<number | null>(null);
   const lastAutoFocusedActiveNodeIdRef = useRef<string | null>(null);
-  const graphNodesRef = useRef<Array<{ id: string; position: { x: number; y: number }; data: MindNodeData }>>([]);
+  const measureContextKeyRef = useRef<string>('');
+  const graphNodesRef = useRef<
+    Array<{ id: string; position: { x: number; y: number }; origin?: [number, number]; data: MindNodeData }>
+  >([]);
   const primaryActiveNodeIdRef = useRef<string | null>(null);
   const selectedNodeRef = useRef<WorkflowNode | null>(null);
 
@@ -247,6 +253,9 @@ const WorkspaceCanvas: React.FC = () => {
       }
       if (viewportTimerRef.current !== null) {
         window.clearTimeout(viewportTimerRef.current);
+      }
+      if (autoFocusTimerRef.current !== null) {
+        window.clearTimeout(autoFocusTimerRef.current);
       }
       if (dockActiveTimerRef.current !== null) {
         window.clearTimeout(dockActiveTimerRef.current);
@@ -329,11 +338,15 @@ const WorkspaceCanvas: React.FC = () => {
       if (targetFocusId) {
         const targetNode = enriched.find((n) => n.id === targetFocusId);
         if (targetNode) {
+          const w = targetNode.measured?.width ?? targetNode.data.estimatedWidth ?? 160;
+          const h = targetNode.measured?.height ?? targetNode.data.estimatedHeight ?? 42;
+          const originX = targetNode.origin?.[0] ?? 0;
+          const originY = targetNode.origin?.[1] ?? 0;
           focusRect = {
-            x: targetNode.position.x,
-            y: targetNode.position.y,
-            width: targetNode.measured?.width ?? targetNode.data.estimatedWidth ?? 160,
-            height: targetNode.measured?.height ?? targetNode.data.estimatedHeight ?? 42,
+            x: targetNode.position.x - w * originX,
+            y: targetNode.position.y - h * originY,
+            width: w,
+            height: h,
           };
         }
       }
@@ -348,11 +361,24 @@ const WorkspaceCanvas: React.FC = () => {
         }
       );
 
+      const duration = options.duration ?? 200;
+      if (autoFocusTimerRef.current !== null) {
+        window.clearTimeout(autoFocusTimerRef.current);
+        autoFocusTimerRef.current = null;
+      }
+      smartViewportBusyUntilRef.current = Math.max(
+        smartViewportBusyUntilRef.current,
+        Date.now() + duration + 120
+      );
+      if (primaryActiveNodeIdRef.current) {
+        lastAutoFocusedActiveNodeIdRef.current = primaryActiveNodeIdRef.current;
+      }
+
       setCurrentZoom(result.zoom);
       setIsOverviewMode(mode === 'overview' && result.isOverflowing);
       void setViewport(
         { x: result.x, y: result.y, zoom: result.zoom },
-        { duration: options.duration ?? 200 }
+        { duration }
       );
     },
     [setViewport, store]
@@ -363,16 +389,23 @@ const WorkspaceCanvas: React.FC = () => {
       mode: 'smart' | 'overview' = 'smart',
       options: { duration?: number; focusNodeId?: string | null; delayMs?: number } = {}
     ) => {
+      const delayMs = options.delayMs ?? 50;
+      const duration = options.duration ?? 200;
       if (viewportTimerRef.current !== null) {
         window.clearTimeout(viewportTimerRef.current);
       }
+      if (autoFocusTimerRef.current !== null) {
+        window.clearTimeout(autoFocusTimerRef.current);
+        autoFocusTimerRef.current = null;
+      }
+      smartViewportBusyUntilRef.current = Date.now() + delayMs + duration + 120;
       viewportTimerRef.current = window.setTimeout(() => {
         viewportTimerRef.current = null;
         applySmartViewport(mode, {
-          duration: options.duration ?? 200,
+          duration,
           focusNodeId: options.focusNodeId,
         });
-      }, options.delayMs ?? 50);
+      }, delayMs);
     },
     [applySmartViewport]
   );
@@ -442,6 +475,7 @@ const WorkspaceCanvas: React.FC = () => {
         if (inProgress) {
           setActiveRunId(inProgress.id);
           activeRunIdRef.current = inProgress.id;
+          setActiveRun(null);
           const runDetail = await api.getRun(id, inProgress.id).catch(() => null);
           if (runDetail && activeWorkflowIdRef.current === id) {
             setActiveRun(runDetail.run);
@@ -1331,13 +1365,36 @@ const WorkspaceCanvas: React.FC = () => {
 
   useEffect(() => {
     if (!primaryActiveNodeId) return;
-    if (lastAutoFocusedActiveNodeIdRef.current === primaryActiveNodeId) return;
+    const canAutoFocus = shouldAutoFocusActiveNode({
+      activeNodeId: primaryActiveNodeId,
+      lastFocusedNodeId: lastAutoFocusedActiveNodeIdRef.current,
+      isOverviewMode: isOverviewModeRef.current,
+      hasPendingSmartViewport: viewportTimerRef.current !== null,
+      nowMs: Date.now(),
+      smartViewportBusyUntilMs: smartViewportBusyUntilRef.current,
+    });
     lastAutoFocusedActiveNodeIdRef.current = primaryActiveNodeId;
-    if (isOverviewModeRef.current) return;
-    const timer = window.setTimeout(() => {
+    if (!canAutoFocus) return;
+    if (autoFocusTimerRef.current !== null) {
+      window.clearTimeout(autoFocusTimerRef.current);
+    }
+    autoFocusTimerRef.current = window.setTimeout(() => {
+      autoFocusTimerRef.current = null;
+      if (
+        viewportTimerRef.current !== null ||
+        Date.now() < smartViewportBusyUntilRef.current ||
+        isOverviewModeRef.current
+      ) {
+        return;
+      }
       ensureNodeVisible(primaryActiveNodeId, Boolean(selectedNodeRef.current), 240);
     }, 80);
-    return () => window.clearTimeout(timer);
+    return () => {
+      if (autoFocusTimerRef.current !== null) {
+        window.clearTimeout(autoFocusTimerRef.current);
+        autoFocusTimerRef.current = null;
+      }
+    };
   }, [primaryActiveNodeId, ensureNodeVisible]);
 
   const handleToggleLayoutDirection = useCallback(() => {
@@ -1438,6 +1495,12 @@ const WorkspaceCanvas: React.FC = () => {
   );
 
   const flowNodes = useMemo(() => {
+    const contextKey = `${activeWorkflow?.id ?? ''}:${layoutDirection}`;
+    const isSameMeasureContext = measureContextKeyRef.current === contextKey;
+    if (!isSameMeasureContext) {
+      measuredByIdRef.current.clear();
+      measureContextKeyRef.current = contextKey;
+    }
     const activeIds = new Set(graph.nodes.map((n) => n.id));
     for (const id of measuredByIdRef.current.keys()) {
       if (!activeIds.has(id)) {
@@ -1450,7 +1513,7 @@ const WorkspaceCanvas: React.FC = () => {
 
     return graph.nodes.map((n) => {
       let measured = measuredByIdRef.current.get(n.id);
-      if (!measured) {
+      if (!measured && isSameMeasureContext) {
         const existing = nodeLookup.get(n.id)?.measured;
         if (
           existing &&
@@ -1494,7 +1557,7 @@ const WorkspaceCanvas: React.FC = () => {
         ...(measured ? { measured } : {}),
       };
     });
-  }, [graph.nodes, selectedNodeIds, store, paramHighlight, pinnedParamId]);
+  }, [activeWorkflow?.id, layoutDirection, graph.nodes, selectedNodeIds, store, paramHighlight, pinnedParamId]);
 
   const flowEdges = useMemo(() => {
     if (paramHighlight.mode !== 'param') {
