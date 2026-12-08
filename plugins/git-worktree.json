@@ -42,14 +42,57 @@
       "placeholder": "留空默认 <仓库>-worktrees/<分支>"
     },
     {
+      "key": "deps",
+      "label": "依赖处理",
+      "type": "select",
+      "required": false,
+      "default": "auto",
+      "options": [
+        {
+          "label": "自动（优先 .worktree.json；pnpm/uv 离线装，npm/yarn 同锁 CoW 克隆）",
+          "value": "auto"
+        },
+        {
+          "label": "不处理（仅创建目录）",
+          "value": "none"
+        },
+        {
+          "label": "包管理器离线安装（install）",
+          "value": "install"
+        },
+        {
+          "label": "CoW 克隆 node_modules（clone）",
+          "value": "clone"
+        },
+        {
+          "label": "软链接 node_modules（symlink，慎用于 monorepo）",
+          "value": "symlink"
+        }
+      ]
+    },
+    {
       "key": "copyFiles",
-      "label": "同步忽略文件",
+      "label": "复制忽略文件",
       "type": "text",
       "required": false,
-      "placeholder": "如 .env,.env.local（逗号分隔，留空不复制）"
+      "placeholder": "如 .env,.env.local（逗号分隔，优先 CoW 复制）"
+    },
+    {
+      "key": "linkFiles",
+      "label": "软链共享文件",
+      "type": "text",
+      "required": false,
+      "placeholder": "如 .cache/models（逗号分隔，留空不软链）"
+    },
+    {
+      "key": "setupCmd",
+      "label": "初始化命令",
+      "type": "text",
+      "required": false,
+      "placeholder": "新建后执行，如 pnpm build（留空不执行，支持 .worktree.json）"
     }
   ],
-  "command": "REPO_DIR={{shell:params.repoPath || shell:context.cwd}}; [ -n \"$REPO_DIR\" ] || REPO_DIR=\"$PWD\"; set -- ensure --repo \"$REPO_DIR\" --branch {{shell:params.branch}}; if [ -n {{shell:params.baseBranch}} ]; then set -- \"$@\" --base-branch {{shell:params.baseBranch}}; fi; if [ -n {{shell:params.worktreePath}} ]; then set -- \"$@\" --path {{shell:params.worktreePath}}; fi; if [ -n {{shell:params.copyFiles}} ]; then set -- \"$@\" --copy-files {{shell:params.copyFiles}}; fi; git-worktree-cli \"$@\"",
+  "command": "REPO_DIR={{shell:params.repoPath || shell:context.cwd}}; [ -n \"$REPO_DIR\" ] || REPO_DIR=\"$PWD\"; set -- ensure --repo \"$REPO_DIR\" --branch {{shell:params.branch}}; if [ -n {{shell:params.baseBranch}} ]; then set -- \"$@\" --base-branch {{shell:params.baseBranch}}; fi; if [ -n {{shell:params.worktreePath}} ]; then set -- \"$@\" --path {{shell:params.worktreePath}}; fi; if [ -n {{shell:params.deps}} ]; then set -- \"$@\" --deps {{shell:params.deps}}; fi; if [ -n {{shell:params.copyFiles}} ]; then set -- \"$@\" --copy-files {{shell:params.copyFiles}}; fi; if [ -n {{shell:params.linkFiles}} ]; then set -- \"$@\" --link-files {{shell:params.linkFiles}}; fi; if [ -n {{shell:params.setupCmd}} ]; then set -- \"$@\" --setup-cmd {{shell:params.setupCmd}}; fi; git-worktree-cli \"$@\"",
   "checkCommand": "which git-worktree-cli && which git",
   "installCommand": "if [ -d ./plugins/tools/git-worktree ]; then npm install -g ./plugins/tools/git-worktree; else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/git-worktree' >&2; exit 1; fi"
 }

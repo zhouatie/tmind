@@ -7,8 +7,10 @@ import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
   computeDefaultWorktreePath,
+  detectProjectDeps,
   parseArgs,
   parseWorktreeListPorcelain,
+  resolveEffectiveDepsMode,
   runEnsureWorktree,
   runListWorktrees,
   runRemoveWorktree,
@@ -56,11 +58,11 @@ function initGitRepo(baseDir, name = 'demo-app') {
   return repoDir;
 }
 
-function execGitAsync(args, options = {}) {
+function execCmdAsync(bin, args, options = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn('git', args, {
+    const child = spawn(bin, args, {
       cwd: options.cwd || process.cwd(),
-      env: CLEAN_GIT_ENV,
+      env: options.env || CLEAN_GIT_ENV,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
@@ -76,10 +78,14 @@ function execGitAsync(args, options = {}) {
       if (code === 0 || options.allowNonZero) {
         resolve({ stdout, stderr, exitCode: code ?? 1 });
       } else {
-        reject(new Error(`git ${args.join(' ')} failed (${code}): ${stderr || stdout}`));
+        reject(new Error(`${bin} ${args.join(' ')} failed (${code}): ${stderr || stdout}`));
       }
     });
   });
+}
+
+function execGitAsync(args, options = {}) {
+  return execCmdAsync('git', args, options);
 }
 
 test('parseArgs parses ensure, list, remove, and options', () => {
@@ -326,6 +332,302 @@ test('CLI bin outputs clean JSON on stdout compatible with tmind output.json', (
     assert.equal(parsed.branch, 'feat/cli-e2e');
     assert.equal(parsed.repoRoot, safeRealpath(repo));
     assert.equal(parsed.cwd, path.join(tmp, 'cli-app-worktrees', 'feat-cli-e2e'));
+  } finally {
+    removeTempDir(tmp);
+  }
+});
+
+test('parseArgs and resolveEffectiveDepsMode handle deps, link-files, and setup-cmd', () => {
+  const opts = parseArgs([
+    'ensure',
+    '--branch',
+    'feat/deps',
+    '--deps',
+    'auto',
+    '--link-files',
+    '.cache/models,.npmrc',
+    '--setup-cmd',
+    'pnpm build',
+  ]);
+  assert.equal(opts.deps, 'auto');
+  assert.deepEqual(opts.linkFiles, ['.cache/models', '.npmrc']);
+  assert.equal(opts.setupCmd, 'pnpm build');
+
+  assert.throws(() => parseArgs(['ensure', '--branch', 'feat/x', '--deps', 'invalid']), /不支持的 --deps/);
+
+  // 6 combinations of (cliDeps, configDeps)
+  assert.equal(resolveEffectiveDepsMode('', ''), 'none');
+  assert.equal(resolveEffectiveDepsMode('', 'install'), 'install');
+  assert.equal(resolveEffectiveDepsMode('auto', ''), 'auto');
+  assert.equal(resolveEffectiveDepsMode('auto', 'clone'), 'clone');
+  assert.equal(resolveEffectiveDepsMode('auto', 'none'), 'none');
+  assert.equal(resolveEffectiveDepsMode('install', 'clone'), 'install');
+  assert.equal(resolveEffectiveDepsMode('none', 'install'), 'none');
+});
+
+test('detectProjectDeps identifies pnpm/npm/yarn/uv, workspaces, and lockfile equality', () => {
+  const tmp = makeTempDir();
+  try {
+    const mainDir = path.join(tmp, 'main');
+    const wtDir = path.join(tmp, 'wt');
+    fs.mkdirSync(mainDir, { recursive: true });
+    fs.mkdirSync(wtDir, { recursive: true });
+
+    // pnpm monorepo
+    fs.writeFileSync(path.join(mainDir, 'package.json'), JSON.stringify({ name: 'root' }));
+    fs.writeFileSync(path.join(wtDir, 'package.json'), JSON.stringify({ name: 'root' }));
+    fs.writeFileSync(path.join(mainDir, 'pnpm-lock.yaml'), 'lockfileVersion: 9\n');
+    fs.writeFileSync(path.join(wtDir, 'pnpm-lock.yaml'), 'lockfileVersion: 9\n');
+    fs.writeFileSync(path.join(wtDir, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n');
+
+    const pnpmInfo = detectProjectDeps(mainDir, wtDir);
+    assert.equal(pnpmInfo.manager, 'pnpm');
+    assert.equal(pnpmInfo.isWorkspace, true);
+    assert.equal(pnpmInfo.lockfileMatches, true);
+
+    // uv python project
+    const pyMain = path.join(tmp, 'py-main');
+    const pyWt = path.join(tmp, 'py-wt');
+    fs.mkdirSync(pyMain, { recursive: true });
+    fs.mkdirSync(pyWt, { recursive: true });
+    fs.writeFileSync(path.join(pyMain, 'uv.lock'), 'version = 1\n');
+    fs.writeFileSync(path.join(pyWt, 'uv.lock'), 'version = 1\n');
+
+    const uvInfo = detectProjectDeps(pyMain, pyWt);
+    assert.equal(uvInfo.manager, 'uv');
+    assert.equal(uvInfo.depDir, '.venv');
+    assert.equal(uvInfo.supportsCloneOrLink, false);
+  } finally {
+    removeTempDir(tmp);
+  }
+});
+
+test('runEnsureWorktree auto deps: pnpm runs offline install; npm single-repo clones CoW on matching lockfile and installs on diff/workspace', async () => {
+  const tmp = makeTempDir();
+  const lockRoot = path.join(tmp, 'locks');
+  try {
+    // Case 1: pnpm repo -> runs pnpm install --prefer-offline
+    const pnpmRepo = initGitRepo(tmp, 'pnpm-app');
+    fs.writeFileSync(path.join(pnpmRepo, 'package.json'), JSON.stringify({ name: 'pnpm-app' }));
+    fs.writeFileSync(path.join(pnpmRepo, 'pnpm-lock.yaml'), 'lockfileVersion: 9\n');
+    gitSync(pnpmRepo, ['add', '.']);
+    gitSync(pnpmRepo, ['commit', '-m', 'add pnpm manifest']);
+
+    const invoked = [];
+    const mockDeps = {
+      execGit: execGitAsync,
+      execCmd: async (bin, args, options) => {
+        invoked.push({ bin, args, cwd: options?.cwd });
+        if (bin === 'pnpm' || bin === 'npm') {
+          fs.mkdirSync(path.join(options.cwd, 'node_modules'), { recursive: true });
+          return { stdout: 'ok', stderr: '', exitCode: 0 };
+        }
+        return execCmdAsync(bin, args, options);
+      },
+      lockRoot,
+      log: () => {},
+    };
+
+    const pnpmRes = await runEnsureWorktree(
+      { branch: 'feat/pnpm', repo: pnpmRepo, deps: 'auto' },
+      mockDeps
+    );
+    assert.equal(pnpmRes.deps.strategy, 'install');
+    assert.equal(pnpmRes.deps.manager, 'pnpm');
+    assert.equal(pnpmRes.deps.status, 'installed');
+    assert.equal(invoked[0].bin, 'pnpm');
+    assert.deepEqual(invoked[0].args, ['install', '--prefer-offline']);
+
+    // Reusing when node_modules already exists skips reinstall
+    const pnpmReuse = await runEnsureWorktree(
+      { branch: 'feat/pnpm', repo: pnpmRepo, deps: 'auto' },
+      mockDeps
+    );
+    assert.equal(pnpmReuse.action, 'reused');
+    assert.equal(pnpmReuse.deps.status, 'skipped-existing');
+    assert.equal(invoked.length, 1);
+
+    // Case 2: npm single-repo with matching package-lock.json -> CoW clones node_modules
+    const npmRepo = initGitRepo(tmp, 'npm-app');
+    fs.writeFileSync(path.join(npmRepo, '.gitignore'), 'node_modules\n.env\n');
+    fs.writeFileSync(path.join(npmRepo, 'package.json'), JSON.stringify({ name: 'npm-app' }));
+    fs.writeFileSync(path.join(npmRepo, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3 }));
+    gitSync(npmRepo, ['add', '.']);
+    gitSync(npmRepo, ['commit', '-m', 'add npm manifest']);
+
+    // Simulate installed node_modules in main repo (with a nested symlink to verify preservation)
+    fs.mkdirSync(path.join(npmRepo, 'node_modules', 'pkg-a'), { recursive: true });
+    fs.writeFileSync(path.join(npmRepo, 'node_modules', 'pkg-a', 'index.js'), 'module.exports = 1;\n');
+    fs.symlinkSync('pkg-a', path.join(npmRepo, 'node_modules', 'pkg-link'));
+
+    invoked.length = 0;
+    const npmCloneRes = await runEnsureWorktree(
+      { branch: 'feat/same-lock', repo: npmRepo, deps: 'auto' },
+      mockDeps
+    );
+    assert.equal(npmCloneRes.deps.strategy, 'clone');
+    assert.equal(npmCloneRes.deps.status, 'cloned');
+    assert.equal(
+      fs.readFileSync(path.join(npmCloneRes.cwd, 'node_modules', 'pkg-a', 'index.js'), 'utf-8'),
+      'module.exports = 1;\n'
+    );
+    assert.equal(fs.lstatSync(path.join(npmCloneRes.cwd, 'node_modules', 'pkg-link')).isSymbolicLink(), true);
+    // Ensure isolation: editing worktree node_modules does NOT mutate main repo
+    fs.writeFileSync(path.join(npmCloneRes.cwd, 'node_modules', 'pkg-a', 'index.js'), 'module.exports = 2;\n');
+    assert.equal(
+      fs.readFileSync(path.join(npmRepo, 'node_modules', 'pkg-a', 'index.js'), 'utf-8'),
+      'module.exports = 1;\n'
+    );
+
+    // Case 3: branch with modified package-lock.json -> falls back to npm ci --prefer-offline
+    gitSync(npmRepo, ['checkout', '-b', 'feat/diff-lock']);
+    fs.writeFileSync(
+      path.join(npmRepo, 'package-lock.json'),
+      JSON.stringify({ lockfileVersion: 3, packages: { foo: {} } })
+    );
+    gitSync(npmRepo, ['add', 'package-lock.json']);
+    gitSync(npmRepo, ['commit', '-m', 'update lockfile']);
+    gitSync(npmRepo, ['checkout', 'main']);
+
+    invoked.length = 0;
+    const npmDiffRes = await runEnsureWorktree(
+      { branch: 'feat/diff-lock', repo: npmRepo, deps: 'auto' },
+      mockDeps
+    );
+    assert.equal(npmDiffRes.deps.strategy, 'install');
+    assert.equal(npmDiffRes.deps.manager, 'npm');
+    assert.equal(invoked.some((c) => c.bin === 'npm' && c.args[0] === 'ci'), true);
+
+    // Case 4: npm workspace monorepo -> auto prefers install even when lockfile matches
+    gitSync(npmRepo, ['checkout', '-b', 'feat/monorepo']);
+    fs.writeFileSync(
+      path.join(npmRepo, 'package.json'),
+      JSON.stringify({ name: 'npm-app', workspaces: ['packages/*'] })
+    );
+    gitSync(npmRepo, ['add', 'package.json']);
+    gitSync(npmRepo, ['commit', '-m', 'enable workspaces']);
+    gitSync(npmRepo, ['checkout', 'main']);
+
+    invoked.length = 0;
+    const npmWsRes = await runEnsureWorktree(
+      { branch: 'feat/monorepo', repo: npmRepo, deps: 'auto' },
+      mockDeps
+    );
+    assert.equal(npmWsRes.deps.strategy, 'install');
+    assert.equal(invoked.some((c) => c.bin === 'npm' && c.args[0] === 'ci'), true);
+  } finally {
+    removeTempDir(tmp);
+  }
+});
+
+test('runEnsureWorktree supports linkFiles, symlink deps, .worktree.json config, and created-only setupCmd', async () => {
+  const tmp = makeTempDir();
+  const lockRoot = path.join(tmp, 'locks');
+  try {
+    const repo = initGitRepo(tmp, 'cfg-app');
+    fs.writeFileSync(path.join(repo, '.gitignore'), '.env\n.cache\nnode_modules\nsetup-marker.txt\n');
+    fs.writeFileSync(
+      path.join(repo, 'package.json'),
+      JSON.stringify({ name: 'cfg-app', workspaces: ['packages/*'] })
+    );
+    fs.writeFileSync(
+      path.join(repo, '.worktree.json'),
+      JSON.stringify({
+        copyFiles: ['.env'],
+        linkFiles: ['.cache/shared'],
+        deps: 'symlink',
+        setupCmd: 'echo setup-ran',
+      })
+    );
+    gitSync(repo, ['add', '.']);
+    gitSync(repo, ['commit', '-m', 'add .worktree.json']);
+
+    fs.writeFileSync(path.join(repo, '.env'), 'KEY=1\n');
+    fs.mkdirSync(path.join(repo, '.cache', 'shared'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.cache', 'shared', 'data.bin'), 'shared-bytes');
+    fs.mkdirSync(path.join(repo, 'node_modules'), { recursive: true });
+
+    const logs = [];
+    const shellCalls = [];
+    const deps = {
+      execGit: execGitAsync,
+      execCmd: execCmdAsync,
+      execShell: async (cmd, options) => {
+        shellCalls.push({ cmd, cwd: options.cwd, env: options.env });
+        return { stdout: 'setup-ran\n', stderr: '', exitCode: 0 };
+      },
+      lockRoot,
+      log: (line) => logs.push(line),
+    };
+
+    // CLI passes deps='auto', which respects .worktree.json deps='symlink'
+    const created = await runEnsureWorktree({ branch: 'feat/cfg', repo, deps: 'auto' }, deps);
+    assert.equal(created.action, 'created');
+    assert.deepEqual(created.copiedFiles, ['.env']);
+    assert.deepEqual(created.linkedFiles, ['.cache/shared']);
+    assert.equal(fs.lstatSync(path.join(created.cwd, '.cache', 'shared')).isSymbolicLink(), true);
+    assert.equal(created.deps.strategy, 'symlink');
+    assert.equal(created.deps.status, 'symlinked');
+    assert.equal(fs.lstatSync(path.join(created.cwd, 'node_modules')).isSymbolicLink(), true);
+    // Warned about monorepo symlink
+    assert.ok(logs.some((l) => l.includes('monorepo/workspace')));
+    // Setup ran once on created with WORKTREE_* env vars
+    assert.equal(created.setup.status, 'executed');
+    assert.equal(shellCalls.length, 1);
+    assert.equal(shellCalls[0].env.WORKTREE_BRANCH, 'feat/cfg');
+    assert.equal(shellCalls[0].env.WORKTREE_PATH, created.cwd);
+    assert.equal(shellCalls[0].env.WORKTREE_REPO_ROOT, safeRealpath(repo));
+
+    // Reuse does NOT re-run setupCmd
+    const reused = await runEnsureWorktree({ branch: 'feat/cfg', repo, deps: 'auto' }, deps);
+    assert.equal(reused.action, 'reused');
+    assert.equal(reused.setup, undefined);
+    assert.equal(shellCalls.length, 1);
+
+    // Reject path traversal in linkFiles
+    await assert.rejects(
+      () => runEnsureWorktree({ branch: 'feat/cfg', repo, linkFiles: ['../outside'] }, deps),
+      /越界/
+    );
+  } finally {
+    removeTempDir(tmp);
+  }
+});
+
+test('CLI bin keeps stdout pure JSON even when setupCmd writes noisy output', () => {
+  const tmp = makeTempDir();
+  try {
+    const repo = initGitRepo(tmp, 'cli-setup-app');
+    fs.writeFileSync(path.join(repo, '.gitignore'), '.cache\nmarker.txt\n');
+    gitSync(repo, ['add', '.']);
+    gitSync(repo, ['commit', '-m', 'ignore cache']);
+
+    fs.mkdirSync(path.join(repo, '.cache'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.cache', 'hello.txt'), 'world');
+
+    const stdout = execFileSync(
+      process.execPath,
+      [
+        BIN_PATH,
+        'ensure',
+        '--repo',
+        repo,
+        '--branch',
+        'feat/setup-e2e',
+        '--link-files',
+        '.cache',
+        '--setup-cmd',
+        'echo "NOISY STDOUT THAT MUST GO TO STDERR" && printf "%s" "$WORKTREE_BRANCH" > marker.txt',
+      ],
+      { encoding: 'utf-8', env: CLEAN_GIT_ENV }
+    );
+    const parsed = JSON.parse(stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.action, 'created');
+    assert.deepEqual(parsed.linkedFiles, ['.cache']);
+    assert.equal(parsed.setup.status, 'executed');
+    assert.equal(fs.readFileSync(path.join(parsed.cwd, 'marker.txt'), 'utf-8'), 'feat/setup-e2e');
+    assert.equal(fs.lstatSync(path.join(parsed.cwd, '.cache')).isSymbolicLink(), true);
   } finally {
     removeTempDir(tmp);
   }

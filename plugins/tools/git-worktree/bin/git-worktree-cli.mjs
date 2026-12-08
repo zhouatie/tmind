@@ -7,11 +7,11 @@ import {
   runCommand,
 } from '../src/core.mjs';
 
-function execGit(args, options = {}) {
+function execCmd(bin, args, options = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn('git', args, {
+    const child = spawn(bin, args, {
       cwd: options.cwd || process.cwd(),
-      env: process.env,
+      env: options.env || process.env,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
@@ -35,7 +35,7 @@ function execGit(args, options = {}) {
     });
 
     child.on('error', (err) => {
-      reject(new Error(`执行 git ${args.join(' ')} 失败: ${err.message}`));
+      reject(new Error(`执行 ${bin} ${args.join(' ')} 失败: ${err.message}`));
     });
 
     child.on('close', (code) => {
@@ -46,11 +46,23 @@ function execGit(args, options = {}) {
       const detail = (stderr || stdout).trim();
       reject(
         new Error(
-          `git ${args.join(' ')} 退出码 ${code}${detail ? `: ${detail.slice(0, 800)}` : ''}`
+          `${bin} ${args.join(' ')} 退出码 ${code}${detail ? `: ${detail.slice(0, 800)}` : ''}`
         )
       );
     });
   });
+}
+
+function execGit(args, options = {}) {
+  return execCmd('git', args, options);
+}
+
+function execShell(command, options = {}) {
+  if (process.platform === 'win32') {
+    return execCmd('cmd.exe', ['/d', '/s', '/c', command], options);
+  }
+  const shell = process.env.SHELL || '/bin/sh';
+  return execCmd(shell, ['-lc', command], options);
 }
 
 async function main() {
@@ -70,6 +82,8 @@ async function main() {
   try {
     const { exitCode, result } = await runCommand(opts, {
       execGit,
+      execCmd,
+      execShell,
       log: (line) => process.stderr.write(`${line}\n`),
     });
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);

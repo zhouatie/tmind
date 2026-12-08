@@ -12,8 +12,10 @@ export const EXIT_CODES = {
 const LOCK_STALE_MS = 60_000;
 const LOCK_TIMEOUT_MS = 30_000;
 
+export const VALID_DEPS_MODES = new Set(['none', 'auto', 'install', 'clone', 'symlink']);
+
 export function formatHelp() {
-  return `git-worktree-cli — 独立 Git Worktree 管理 CLI（幂等创建/复用/列表/删除，支持并发安全）
+  return `git-worktree-cli — 独立 Git Worktree 管理 CLI（幂等创建/复用/列表/删除，支持并发安全与依赖同步）
 
 用法:
   git-worktree-cli ensure --branch <分支名> [options]
@@ -25,8 +27,14 @@ ensure 选项:
   --base, --base-branch <ref> 可选：新建分支的基准引用（留空默认当前 HEAD）
   --repo, --cwd <dir>        可选：Git 仓库目录或其任意子目录/worktree（默认当前目录）
   --path, --dir <dir>        可选：Worktree 目标目录（默认 <仓库父目录>/<仓库名>-worktrees/<分支>）
-  --copy-files <csv>         可选：从主仓库复制的忽略文件相对路径，逗号分隔（如 .env,.env.local）
+  --copy-files <csv>         可选：从主仓库复制的忽略文件相对路径，逗号分隔（优先 CoW 克隆）
+  --link-files <csv>         可选：从主仓库软链共享的文件/目录相对路径，逗号分隔
+  --deps <mode>              可选：依赖处理策略：none | auto | install | clone | symlink（默认 none；auto 优先遵循 .worktree.json）
+  --setup-cmd <cmd>          可选：新建 worktree 后执行的初始化命令（仅在 created 时运行）
   --fetch                    可选：创建前先执行 git fetch --prune origin
+
+仓库级配置 (.worktree.json):
+  可在仓库根目录放置 .worktree.json 声明默认 copyFiles / linkFiles / deps / setupCmd。
 
 list 选项:
   --repo, --cwd <dir>        可选：Git 仓库目录（默认当前目录）
@@ -124,6 +132,9 @@ export function parseArgs(argv) {
     repo: '',
     path: '',
     copyFiles: [],
+    linkFiles: [],
+    deps: '',
+    setupCmd: '',
     fetch: false,
     force: false,
     deleteBranch: false,
@@ -154,6 +165,18 @@ export function parseArgs(argv) {
       opts.path = nextValue().trim();
     } else if (token === '--copy-files' || token === '--copy') {
       opts.copyFiles.push(...splitCsv(nextValue()));
+    } else if (token === '--link-files' || token === '--link') {
+      opts.linkFiles.push(...splitCsv(nextValue()));
+    } else if (token === '--deps') {
+      const mode = nextValue().trim().toLowerCase();
+      if (!VALID_DEPS_MODES.has(mode)) {
+        throw new Error(
+          `不支持的 --deps 模式 "${mode}"（可选: ${Array.from(VALID_DEPS_MODES).join(', ')}）`
+        );
+      }
+      opts.deps = mode;
+    } else if (token === '--setup-cmd' || token === '--setup') {
+      opts.setupCmd = nextValue().trim();
     } else if (token === '--fetch') {
       opts.fetch = true;
     } else if (token === '--force' || token === '-f') {
@@ -382,7 +405,183 @@ export async function resolveRepoInfo(rawRepoDir, deps) {
   };
 }
 
-export function copyIgnoredFiles(repoRoot, worktreePath, rawFiles, fsImpl = fs, log) {
+function pathExistsOrSymlink(targetPath, fsImpl = fs) {
+  try {
+    fsImpl.lstatSync(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function mergeUniqueList(...lists) {
+  const seen = new Set();
+  const merged = [];
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const raw of list) {
+      const item = String(raw || '').trim();
+      if (!item || seen.has(item)) continue;
+      seen.add(item);
+      merged.push(item);
+    }
+  }
+  return merged;
+}
+
+function normalizeStringArray(raw, fieldName, configPath) {
+  if (raw === undefined || raw === null) return [];
+  if (typeof raw === 'string') return splitCsv(raw);
+  if (!Array.isArray(raw)) {
+    throw new Error(`.worktree.json (${configPath}) 中的 "${fieldName}" 必须是字符串数组或逗号分隔字符串`);
+  }
+  return raw.map((x) => String(x || '').trim()).filter(Boolean);
+}
+
+export function readWorktreeConfig(worktreePath, repoRoot, fsImpl = fs) {
+  const candidates = [
+    path.join(worktreePath, '.worktree.json'),
+    ...(safeRealpath(worktreePath, fsImpl) !== safeRealpath(repoRoot, fsImpl)
+      ? [path.join(repoRoot, '.worktree.json')]
+      : []),
+  ];
+
+  const configPath = candidates.find((p) => fsImpl.existsSync(p));
+  if (!configPath) {
+    return null;
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(fsImpl.readFileSync(configPath, 'utf-8'));
+  } catch (err) {
+    throw new Error(
+      `解析 .worktree.json 失败 (${configPath}): ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`.worktree.json (${configPath}) 顶层必须是 JSON 对象`);
+  }
+
+  let deps = '';
+  if (parsed.deps !== undefined && parsed.deps !== null && String(parsed.deps).trim() !== '') {
+    deps = String(parsed.deps).trim().toLowerCase();
+    if (!VALID_DEPS_MODES.has(deps)) {
+      throw new Error(
+        `.worktree.json (${configPath}) 中不支持的 deps 模式 "${deps}"（可选: ${Array.from(VALID_DEPS_MODES).join(', ')}）`
+      );
+    }
+  }
+
+  const setupCmd =
+    typeof parsed.setupCmd === 'string'
+      ? parsed.setupCmd.trim()
+      : typeof parsed.setup === 'string'
+        ? parsed.setup.trim()
+        : '';
+
+  return {
+    configPath,
+    copyFiles: normalizeStringArray(parsed.copyFiles, 'copyFiles', configPath),
+    linkFiles: normalizeStringArray(parsed.linkFiles, 'linkFiles', configPath),
+    deps,
+    setupCmd,
+  };
+}
+
+export function resolveEffectiveDepsMode(cliDeps, configDeps) {
+  const cli = String(cliDeps || '').trim().toLowerCase();
+  const cfg = String(configDeps || '').trim().toLowerCase();
+
+  if (cli && cli !== 'auto') {
+    return cli;
+  }
+  if (cfg) {
+    return cfg;
+  }
+  if (cli === 'auto') {
+    return 'auto';
+  }
+  return 'none';
+}
+
+function validateRelativeRepoPath(realRepoRoot, rel, actionLabel) {
+  if (path.isAbsolute(rel)) {
+    throw new Error(`${actionLabel}必须使用相对路径: ${rel}`);
+  }
+
+  const src = path.resolve(realRepoRoot, rel);
+  const relativeCheck = path.relative(realRepoRoot, src);
+  if (!relativeCheck || relativeCheck.startsWith('..') || path.isAbsolute(relativeCheck)) {
+    throw new Error(`${actionLabel}路径越界: ${rel}`);
+  }
+
+  return { src, relativePath: relativeCheck };
+}
+
+export async function copyPathWithCow(src, dest, options = {}) {
+  const fsImpl = options.fs || fs;
+  const platform = options.platform || process.platform;
+  const execCmd = options.execCmd;
+
+  const stat = fsImpl.lstatSync(src);
+  fsImpl.mkdirSync(path.dirname(dest), { recursive: true });
+
+  if (stat.isSymbolicLink()) {
+    const linkTarget = fsImpl.readlinkSync(src);
+    fsImpl.symlinkSync(linkTarget, dest);
+    return 'symlink';
+  }
+
+  if (stat.isFile()) {
+    const ficloneFlag = fsImpl.constants?.COPYFILE_FICLONE ?? fs.constants.COPYFILE_FICLONE;
+    if (ficloneFlag) {
+      try {
+        fsImpl.copyFileSync(src, dest, ficloneFlag);
+        return 'cow';
+      } catch {
+        // Fallback to standard copy on filesystems without clone support
+      }
+    }
+    fsImpl.copyFileSync(src, dest);
+    return 'copy';
+  }
+
+  if (stat.isDirectory() && execCmd && fsImpl === fs) {
+    if (platform === 'darwin') {
+      const res = await execCmd('cp', ['-cRp', src, dest], { allowNonZero: true });
+      if (res.exitCode === 0) {
+        return 'cow';
+      }
+      if (pathExistsOrSymlink(dest, fsImpl)) {
+        fsImpl.rmSync(dest, { recursive: true, force: true });
+      }
+    } else if (platform === 'linux') {
+      const res = await execCmd('cp', ['-a', '--reflink=auto', src, dest], { allowNonZero: true });
+      if (res.exitCode === 0) {
+        return 'cow';
+      }
+      if (pathExistsOrSymlink(dest, fsImpl)) {
+        fsImpl.rmSync(dest, { recursive: true, force: true });
+      }
+    }
+  }
+
+  fsImpl.cpSync(src, dest, { recursive: true, verbatimSymlinks: true });
+  return 'copy';
+}
+
+export async function copyIgnoredFiles(repoRoot, worktreePath, rawFiles, depsOrFs = fs, maybeLog) {
+  const isOptionsObj =
+    depsOrFs &&
+    typeof depsOrFs === 'object' &&
+    typeof depsOrFs.existsSync !== 'function';
+  const fsImpl = isOptionsObj ? depsOrFs.fs || fs : depsOrFs || fs;
+  const log = isOptionsObj ? depsOrFs.log : maybeLog;
+  const execCmd = isOptionsObj ? depsOrFs.execCmd : undefined;
+  const platform = isOptionsObj ? depsOrFs.platform : undefined;
+
   const copied = [];
   if (!Array.isArray(rawFiles) || rawFiles.length === 0) {
     return copied;
@@ -390,39 +589,384 @@ export function copyIgnoredFiles(repoRoot, worktreePath, rawFiles, fsImpl = fs, 
 
   const realRepoRoot = safeRealpath(repoRoot, fsImpl);
   const realWorktree = safeRealpath(worktreePath, fsImpl);
+  if (realRepoRoot === realWorktree) {
+    return copied;
+  }
 
   for (const item of rawFiles) {
     const rel = String(item || '').trim();
     if (!rel) continue;
 
-    if (path.isAbsolute(rel)) {
-      throw new Error(`同步文件必须使用相对路径: ${rel}`);
-    }
+    const { src, relativePath } = validateRelativeRepoPath(realRepoRoot, rel, '同步文件');
 
-    const src = path.resolve(realRepoRoot, rel);
-    const relativeCheck = path.relative(realRepoRoot, src);
-    if (!relativeCheck || relativeCheck.startsWith('..') || path.isAbsolute(relativeCheck)) {
-      throw new Error(`同步文件路径越界: ${rel}`);
-    }
-
-    if (!fsImpl.existsSync(src)) {
+    if (!pathExistsOrSymlink(src, fsImpl)) {
       log?.(`[git-worktree] 跳过不存在的源文件: ${rel}`);
       continue;
     }
 
-    const dest = path.resolve(realWorktree, relativeCheck);
-    if (fsImpl.existsSync(dest)) {
+    const dest = path.resolve(realWorktree, relativePath);
+    if (pathExistsOrSymlink(dest, fsImpl)) {
       log?.(`[git-worktree] 目标已存在，保留原文件: ${rel}`);
       continue;
     }
 
-    fsImpl.mkdirSync(path.dirname(dest), { recursive: true });
-    fsImpl.cpSync(src, dest, { recursive: true });
-    copied.push(relativeCheck);
-    log?.(`[git-worktree] 已复制文件: ${relativeCheck}`);
+    const method = await copyPathWithCow(src, dest, { fs: fsImpl, execCmd, platform });
+    copied.push(relativePath);
+    log?.(`[git-worktree] 已复制${method === 'cow' ? '（CoW）' : ''}: ${relativePath}`);
   }
 
   return copied;
+}
+
+export function isJsWorkspaceRepo(dir, fsImpl = fs) {
+  if (fsImpl.existsSync(path.join(dir, 'pnpm-workspace.yaml'))) {
+    return true;
+  }
+  const pkgPath = path.join(dir, 'package.json');
+  if (!fsImpl.existsSync(pkgPath)) {
+    return false;
+  }
+  try {
+    const pkg = JSON.parse(fsImpl.readFileSync(pkgPath, 'utf-8'));
+    if (Array.isArray(pkg?.workspaces) && pkg.workspaces.length > 0) {
+      return true;
+    }
+    if (
+      pkg?.workspaces &&
+      typeof pkg.workspaces === 'object' &&
+      Array.isArray(pkg.workspaces.packages) &&
+      pkg.workspaces.packages.length > 0
+    ) {
+      return true;
+    }
+  } catch {
+    // ignore invalid package.json
+  }
+  return false;
+}
+
+export function linkIgnoredFiles(repoRoot, worktreePath, rawFiles, deps = {}) {
+  const fsImpl = deps.fs || fs;
+  const log = deps.log;
+
+  const linked = [];
+  if (!Array.isArray(rawFiles) || rawFiles.length === 0) {
+    return linked;
+  }
+
+  const realRepoRoot = safeRealpath(repoRoot, fsImpl);
+  const realWorktree = safeRealpath(worktreePath, fsImpl);
+  if (realRepoRoot === realWorktree) {
+    return linked;
+  }
+
+  const workspaceRepo = isJsWorkspaceRepo(realWorktree, fsImpl);
+
+  for (const item of rawFiles) {
+    const rel = String(item || '').trim();
+    if (!rel) continue;
+
+    const { src, relativePath } = validateRelativeRepoPath(realRepoRoot, rel, '软链文件');
+
+    if (!pathExistsOrSymlink(src, fsImpl)) {
+      log?.(`[git-worktree] 跳过不存在的软链源: ${rel}`);
+      continue;
+    }
+
+    const dest = path.resolve(realWorktree, relativePath);
+    if (pathExistsOrSymlink(dest, fsImpl)) {
+      log?.(`[git-worktree] 目标已存在，跳过软链: ${rel}`);
+      continue;
+    }
+
+    if (workspaceRepo && (relativePath === 'node_modules' || relativePath.endsWith('/node_modules'))) {
+      log?.(
+        `[git-worktree] 警告: 检测到 monorepo/workspace，软链 ${relativePath} 可能导致本地包指向主仓库，建议改用 --deps auto 或 install`
+      );
+    }
+
+    fsImpl.mkdirSync(path.dirname(dest), { recursive: true });
+    const srcStat = fsImpl.statSync(src);
+    fsImpl.symlinkSync(src, dest, srcStat.isDirectory() ? 'junction' : 'file');
+    linked.push(relativePath);
+    log?.(`[git-worktree] 已创建软链: ${relativePath} -> ${src}`);
+  }
+
+  return linked;
+}
+
+function hashFileSha256(filePath, fsImpl = fs) {
+  if (!fsImpl.existsSync(filePath)) return '';
+  const data = fsImpl.readFileSync(filePath);
+  return crypto.createHash('sha256').update(data).digest('hex');
+}
+
+export function detectProjectDeps(repoRoot, worktreePath, fsImpl = fs) {
+  const pkgPath = path.join(worktreePath, 'package.json');
+  if (fsImpl.existsSync(pkgPath)) {
+    let pkg = {};
+    try {
+      pkg = JSON.parse(fsImpl.readFileSync(pkgPath, 'utf-8')) || {};
+    } catch {
+      pkg = {};
+    }
+
+    const pmField = typeof pkg.packageManager === 'string' ? pkg.packageManager.trim() : '';
+    const isWorkspace = isJsWorkspaceRepo(worktreePath, fsImpl);
+
+    let manager = 'npm';
+    let lockfile = '';
+    let installCmd = 'npm';
+    let installArgs = ['install', '--prefer-offline'];
+
+    if (fsImpl.existsSync(path.join(worktreePath, 'pnpm-lock.yaml')) || pmField.startsWith('pnpm@')) {
+      manager = 'pnpm';
+      lockfile = fsImpl.existsSync(path.join(worktreePath, 'pnpm-lock.yaml')) ? 'pnpm-lock.yaml' : '';
+      installCmd = 'pnpm';
+      installArgs = ['install', '--prefer-offline'];
+    } else if (fsImpl.existsSync(path.join(worktreePath, 'yarn.lock')) || pmField.startsWith('yarn@')) {
+      manager = 'yarn';
+      lockfile = fsImpl.existsSync(path.join(worktreePath, 'yarn.lock')) ? 'yarn.lock' : '';
+      installCmd = 'yarn';
+      installArgs = ['install', '--prefer-offline'];
+    } else if (
+      fsImpl.existsSync(path.join(worktreePath, 'bun.lock')) ||
+      fsImpl.existsSync(path.join(worktreePath, 'bun.lockb')) ||
+      pmField.startsWith('bun@')
+    ) {
+      manager = 'bun';
+      lockfile = fsImpl.existsSync(path.join(worktreePath, 'bun.lock'))
+        ? 'bun.lock'
+        : fsImpl.existsSync(path.join(worktreePath, 'bun.lockb'))
+          ? 'bun.lockb'
+          : '';
+      installCmd = 'bun';
+      installArgs = ['install'];
+    } else if (fsImpl.existsSync(path.join(worktreePath, 'package-lock.json'))) {
+      manager = 'npm';
+      lockfile = 'package-lock.json';
+      installCmd = 'npm';
+      installArgs = ['ci', '--prefer-offline'];
+    } else if (fsImpl.existsSync(path.join(worktreePath, 'npm-shrinkwrap.json'))) {
+      manager = 'npm';
+      lockfile = 'npm-shrinkwrap.json';
+      installCmd = 'npm';
+      installArgs = ['ci', '--prefer-offline'];
+    }
+
+    const compareTarget = lockfile || 'package.json';
+    const mainHash = hashFileSha256(path.join(repoRoot, compareTarget), fsImpl);
+    const wtHash = hashFileSha256(path.join(worktreePath, compareTarget), fsImpl);
+    const lockfileMatches = Boolean(mainHash && wtHash && mainHash === wtHash);
+
+    return {
+      ecosystem: 'node',
+      manager,
+      lockfile,
+      lockfileMatches,
+      isWorkspace,
+      depDir: 'node_modules',
+      supportsCloneOrLink: true,
+      mainDepsExist: pathExistsOrSymlink(path.join(repoRoot, 'node_modules'), fsImpl),
+      worktreeDepsExist: pathExistsOrSymlink(path.join(worktreePath, 'node_modules'), fsImpl),
+      installCmd,
+      installArgs,
+    };
+  }
+
+  if (fsImpl.existsSync(path.join(worktreePath, 'uv.lock'))) {
+    const mainHash = hashFileSha256(path.join(repoRoot, 'uv.lock'), fsImpl);
+    const wtHash = hashFileSha256(path.join(worktreePath, 'uv.lock'), fsImpl);
+    return {
+      ecosystem: 'python',
+      manager: 'uv',
+      lockfile: 'uv.lock',
+      lockfileMatches: Boolean(mainHash && wtHash && mainHash === wtHash),
+      isWorkspace: false,
+      depDir: '.venv',
+      supportsCloneOrLink: false,
+      mainDepsExist: pathExistsOrSymlink(path.join(repoRoot, '.venv'), fsImpl),
+      worktreeDepsExist: pathExistsOrSymlink(path.join(worktreePath, '.venv'), fsImpl),
+      installCmd: 'uv',
+      installArgs: ['sync'],
+    };
+  }
+
+  return null;
+}
+
+export async function syncDependencies(repoRoot, worktreePath, mode, deps = {}) {
+  if (!mode || mode === 'none') {
+    return null;
+  }
+
+  const fsImpl = deps.fs || fs;
+  const log = deps.log;
+  const realRepoRoot = safeRealpath(repoRoot, fsImpl);
+  const realWorktree = safeRealpath(worktreePath, fsImpl);
+
+  if (realRepoRoot === realWorktree) {
+    return { mode, status: 'skipped-main-repo' };
+  }
+
+  const info = detectProjectDeps(realRepoRoot, realWorktree, fsImpl);
+  if (!info) {
+    log?.(`[git-worktree] 未检测到受支持的依赖清单（package.json / uv.lock），跳过依赖同步 (${mode})`);
+    return { mode, status: 'skipped-no-manifest' };
+  }
+
+  if (info.worktreeDepsExist) {
+    log?.(`[git-worktree] 依赖目录 ${info.depDir} 已存在，跳过依赖同步`);
+    return {
+      mode,
+      manager: info.manager,
+      depDir: info.depDir,
+      status: 'skipped-existing',
+    };
+  }
+
+  const runInstall = async () => {
+    if (!deps.execCmd) {
+      throw new Error('缺少命令执行器 execCmd，无法安装依赖');
+    }
+    const cmdStr = `${info.installCmd} ${info.installArgs.join(' ')}`;
+    log?.(`[git-worktree] 正在通过 ${info.manager} 安装依赖: ${cmdStr}`);
+    await deps.execCmd(info.installCmd, info.installArgs, {
+      cwd: realWorktree,
+      forwardStdout: true,
+      forwardStderr: true,
+    });
+    return {
+      mode,
+      strategy: 'install',
+      manager: info.manager,
+      depDir: info.depDir,
+      command: cmdStr,
+      status: 'installed',
+    };
+  };
+
+  const runClone = async () => {
+    if (!info.supportsCloneOrLink) {
+      log?.(`[git-worktree] ${info.manager} 的 ${info.depDir} 包含路径绑定，改为执行离线安装`);
+      return runInstall();
+    }
+    const src = path.join(realRepoRoot, info.depDir);
+    const dest = path.join(realWorktree, info.depDir);
+    if (!info.mainDepsExist) {
+      log?.(`[git-worktree] 主仓库不存在 ${info.depDir}，跳过克隆`);
+      return {
+        mode,
+        strategy: 'clone',
+        manager: info.manager,
+        depDir: info.depDir,
+        status: 'skipped-missing-source',
+      };
+    }
+    if (info.isWorkspace) {
+      log?.(
+        `[git-worktree] 警告: 检测到 monorepo/workspace，直接克隆 ${info.depDir} 可能需要补跑一次 install 校准子包链接`
+      );
+    }
+    log?.(`[git-worktree] 正在从主仓库克隆 ${info.depDir}...`);
+    const method = await copyPathWithCow(src, dest, {
+      fs: fsImpl,
+      execCmd: deps.execCmd,
+      platform: deps.platform,
+    });
+    log?.(`[git-worktree] 已克隆 ${info.depDir}（${method === 'cow' ? 'CoW' : 'copy'}）`);
+    return {
+      mode,
+      strategy: 'clone',
+      copyMethod: method,
+      manager: info.manager,
+      depDir: info.depDir,
+      status: 'cloned',
+    };
+  };
+
+  const runSymlink = () => {
+    if (!info.supportsCloneOrLink) {
+      throw new Error(`${info.manager} 的 ${info.depDir} 不支持 symlink 模式，请使用 auto 或 install`);
+    }
+    const src = path.join(realRepoRoot, info.depDir);
+    const dest = path.join(realWorktree, info.depDir);
+    if (!info.mainDepsExist) {
+      log?.(`[git-worktree] 主仓库不存在 ${info.depDir}，跳过软链`);
+      return {
+        mode,
+        strategy: 'symlink',
+        manager: info.manager,
+        depDir: info.depDir,
+        status: 'skipped-missing-source',
+      };
+    }
+    if (info.isWorkspace) {
+      log?.(
+        `[git-worktree] 警告: 检测到 monorepo/workspace，软链 ${info.depDir} 可能导致本地 workspace 包指向主仓库，建议改用 auto 或 install`
+      );
+    }
+    fsImpl.symlinkSync(src, dest, 'junction');
+    log?.(`[git-worktree] 已创建依赖软链: ${info.depDir} -> ${src}`);
+    return {
+      mode,
+      strategy: 'symlink',
+      manager: info.manager,
+      depDir: info.depDir,
+      status: 'symlinked',
+    };
+  };
+
+  if (mode === 'install') {
+    return runInstall();
+  }
+  if (mode === 'clone') {
+    return runClone();
+  }
+  if (mode === 'symlink') {
+    return runSymlink();
+  }
+
+  // mode === 'auto'
+  // pnpm / bun / uv use fast global content-addressable stores + hardlinks, safe for monorepos
+  if (info.manager === 'pnpm' || info.manager === 'bun' || info.manager === 'uv') {
+    return runInstall();
+  }
+
+  // npm / yarn single-package repos with matching lockfile -> fast CoW clone
+  if (info.mainDepsExist && info.lockfileMatches && !info.isWorkspace) {
+    return runClone();
+  }
+
+  return runInstall();
+}
+
+export async function runSetupCommand(setupCmd, context, deps = {}) {
+  const cmd = String(setupCmd || '').trim();
+  if (!cmd) {
+    return null;
+  }
+  if (!deps.execShell) {
+    throw new Error('缺少 Shell 执行器 execShell，无法执行 setupCmd');
+  }
+
+  deps.log?.(`[git-worktree] 执行初始化命令: ${cmd}`);
+  await deps.execShell(cmd, {
+    cwd: context.worktreePath,
+    env: {
+      ...process.env,
+      WORKTREE_PATH: context.worktreePath,
+      WORKTREE_BRANCH: context.branch,
+      WORKTREE_REPO_ROOT: context.repoRoot,
+    },
+    forwardStdout: true,
+    forwardStderr: true,
+  });
+
+  return {
+    command: cmd,
+    status: 'executed',
+  };
 }
 
 async function gitRefExists(repoRoot, ref, deps) {
@@ -462,7 +1006,13 @@ export async function runEnsureWorktree(opts, deps) {
     throw new Error(`分支名 "${branch}" 不符合 Git 规范`);
   }
 
-  return withRepoLock(
+  if (opts.deps && !VALID_DEPS_MODES.has(String(opts.deps).trim().toLowerCase())) {
+    throw new Error(
+      `不支持的 --deps 模式 "${opts.deps}"（可选: ${Array.from(VALID_DEPS_MODES).join(', ')}）`
+    );
+  }
+
+  const gitResult = await withRepoLock(
     gitCommonDir,
     async () => {
       if (opts.fetch) {
@@ -498,25 +1048,14 @@ export async function runEnsureWorktree(opts, deps) {
         }
 
         deps.log?.(`[git-worktree] 复用已有 worktree: ${existingReal} (${branch})`);
-        const copiedFiles = copyIgnoredFiles(
-          repoRoot,
-          existingReal,
-          opts.copyFiles,
-          fsImpl,
-          deps.log
-        );
         const commit = await resolveCommitSha(existingReal, 'HEAD', deps);
 
         return {
-          ok: true,
           action: 'reused',
           cwd: existingReal,
-          branch,
           baseBranch: opts.baseBranch || '',
-          repoRoot,
-          repoName,
+          branchSource: undefined,
           commit,
-          ...(copiedFiles.length > 0 ? { copiedFiles } : {}),
         };
       }
 
@@ -599,30 +1138,74 @@ export async function runEnsureWorktree(opts, deps) {
       await deps.execGit(gitArgs, { forwardStdout: true, forwardStderr: true });
 
       const finalCwd = safeRealpath(targetPath, fsImpl);
-      const copiedFiles = copyIgnoredFiles(
-        repoRoot,
-        finalCwd,
-        opts.copyFiles,
-        fsImpl,
-        deps.log
-      );
       const commit = await resolveCommitSha(finalCwd, 'HEAD', deps);
 
       return {
-        ok: true,
         action: 'created',
         cwd: finalCwd,
-        branch,
         baseBranch: effectiveBase,
         branchSource,
-        repoRoot,
-        repoName,
         commit,
-        ...(copiedFiles.length > 0 ? { copiedFiles } : {}),
       };
     },
     { fs: fsImpl, lockRoot: deps.lockRoot }
   );
+
+  // Post-worktree steps run OUTSIDE the git metadata lock so parallel sibling worktrees
+  // can copy files, install dependencies, and run setup commands concurrently.
+  const repoConfig = readWorktreeConfig(gitResult.cwd, repoRoot, fsImpl);
+  if (repoConfig) {
+    deps.log?.(`[git-worktree] 已加载仓库配置: ${repoConfig.configPath}`);
+  }
+
+  const effectiveCopyFiles = mergeUniqueList(repoConfig?.copyFiles, opts.copyFiles);
+  const effectiveLinkFiles = mergeUniqueList(repoConfig?.linkFiles, opts.linkFiles);
+  const effectiveDepsMode = resolveEffectiveDepsMode(opts.deps, repoConfig?.deps);
+  const effectiveSetupCmd = String(opts.setupCmd || repoConfig?.setupCmd || '').trim();
+
+  const copiedFiles = await copyIgnoredFiles(repoRoot, gitResult.cwd, effectiveCopyFiles, {
+    fs: fsImpl,
+    log: deps.log,
+    execCmd: deps.execCmd,
+    platform: deps.platform,
+  });
+
+  const linkedFiles = linkIgnoredFiles(repoRoot, gitResult.cwd, effectiveLinkFiles, {
+    fs: fsImpl,
+    log: deps.log,
+  });
+
+  const depsResult = await syncDependencies(repoRoot, gitResult.cwd, effectiveDepsMode, {
+    fs: fsImpl,
+    log: deps.log,
+    execCmd: deps.execCmd,
+    platform: deps.platform,
+  });
+
+  const setupResult =
+    gitResult.action === 'created' && effectiveSetupCmd
+      ? await runSetupCommand(
+          effectiveSetupCmd,
+          { worktreePath: gitResult.cwd, branch, repoRoot },
+          { log: deps.log, execShell: deps.execShell }
+        )
+      : null;
+
+  return {
+    ok: true,
+    action: gitResult.action,
+    cwd: gitResult.cwd,
+    branch,
+    baseBranch: gitResult.baseBranch,
+    ...(gitResult.branchSource ? { branchSource: gitResult.branchSource } : {}),
+    repoRoot,
+    repoName,
+    commit: gitResult.commit,
+    ...(copiedFiles.length > 0 ? { copiedFiles } : {}),
+    ...(linkedFiles.length > 0 ? { linkedFiles } : {}),
+    ...(depsResult ? { deps: depsResult } : {}),
+    ...(setupResult ? { setup: setupResult } : {}),
+  };
 }
 
 export async function runListWorktrees(opts, deps) {
