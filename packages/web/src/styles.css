@@ -1821,6 +1821,7 @@ button {
   justify-content: space-between;
   gap: 8px;
   margin-bottom: 16px;
+  flex-shrink: 0;
 }
 
 .drawer-title {
@@ -1848,11 +1849,25 @@ button {
 }
 
 .drawer-command {
+  flex-shrink: 0;
   font-family: var(--font-mono);
   font-size: 12px;
+  line-height: 1.5;
   color: var(--text-secondary);
-  margin-bottom: 12px;
+  margin-bottom: 16px;
+  padding-right: 4px;
   word-break: break-all;
+  max-height: 108px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(24, 24, 24, 0.16) transparent;
+}
+
+@media (max-height: 540px) {
+  .drawer-command {
+    max-height: 72px;
+  }
 }
 
 .drawer-media-grid {
@@ -1907,12 +1922,37 @@ button {
   flex: 1;
   min-height: 0;
   overflow: auto;
+  overscroll-behavior: contain;
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.5;
   color: var(--text-primary);
   white-space: pre-wrap;
   word-break: break-word;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(24, 24, 24, 0.16) transparent;
+}
+
+.drawer-command::-webkit-scrollbar,
+.drawer-output::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.drawer-command::-webkit-scrollbar-track,
+.drawer-output::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.drawer-command::-webkit-scrollbar-thumb,
+.drawer-output::-webkit-scrollbar-thumb {
+  background: rgba(24, 24, 24, 0.14);
+  border-radius: 999px;
+}
+
+.drawer-command::-webkit-scrollbar-thumb:hover,
+.drawer-output::-webkit-scrollbar-thumb:hover {
+  background: rgba(24, 24, 24, 0.28);
 }
 
 .drawer-output-link {
@@ -2088,6 +2128,7 @@ button {
   justify-content: flex-end;
   gap: 8px;
   margin-top: 16px;
+  flex-shrink: 0;
 }
 
 .drawer-continue-bar .icon-btn {
@@ -2112,6 +2153,7 @@ button {
   border-radius: 12px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-canvas);
+  flex-shrink: 0;
   transition: border-color 140ms ease, box-shadow 140ms ease;
 }
 
