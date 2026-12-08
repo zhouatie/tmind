@@ -292,8 +292,17 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
 
   app.delete('/api/workflows/:id', async (c) => {
     const id = c.req.param('id');
+    const existing = store.list().find((w) => w.id === id);
+    if (!existing) {
+      return c.json({ error: `Workflow not found: ${id}` }, 404);
+    }
     await engine.stopWorkflow(id);
-    store.delete(id);
+    engine.clearWorkflowStates(id);
+    const removed = store.delete(id);
+    if (!removed) {
+      return c.json({ error: `Workflow not found: ${id}` }, 404);
+    }
+    broadcast({ type: 'workflows:updated', payload: { deletedId: id } });
     return c.json({ ok: true });
   });
 

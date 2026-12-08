@@ -153,6 +153,15 @@ export class ExecutionEngine extends EventEmitter {
     await Promise.all(nodeIds.map((nodeId) => this.stopNode(workflowId, nodeId)));
   }
 
+  clearWorkflowStates(workflowId: string): void {
+    const prefix = `${workflowId}:`;
+    for (const key of Array.from(this.states.keys())) {
+      if (key.startsWith(prefix)) {
+        this.states.delete(key);
+      }
+    }
+  }
+
   async stopAll(): Promise<void> {
     const keys = Array.from(this.children.keys());
     await Promise.all(

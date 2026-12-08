@@ -38,6 +38,7 @@ node packages/cli/dist/index.js
 | `tmind` | 启动本地服务并打开 Web 工作台。支持 `--port <port>`（默认 3456）、`--host <host>`（默认 127.0.0.1）、`--no-open` |
 | `tmind run <workflow>` | 终端无头执行工作流。支持 `--from <nodeId>` 指定起始节点、`--set <nodeId>.<param>=<value>` 覆盖参数（可重复）、`--keep-alive` 保持 daemon 进程存活直到 Ctrl+C |
 | `tmind workflows` | 列出已保存的工作流 |
+| `tmind workflow remove <workflow>` | 删除已保存的工作流（支持按 ID 或名称，别名 `rm`） |
 | `tmind templates` | 列出已保存的模板 |
 | `tmind tool install <path>` | 安装工具清单（单个 JSON 文件或包含多个 JSON 的目录） |
 | `tmind tool list [--check]` | 列出已安装工具；`--check` 同时检测底层 CLI 是否可用 |

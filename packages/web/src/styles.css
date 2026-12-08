@@ -229,6 +229,8 @@ button {
   color: var(--text-primary);
   text-align: left;
   flex-shrink: 0;
+  cursor: pointer;
+  user-select: none;
   transition: background-color 100ms ease, color 100ms ease;
 }
 
@@ -249,13 +251,47 @@ button {
   text-overflow: ellipsis;
 }
 
-.dropdown-option-check {
+.dropdown-option-trailing {
+  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 24px;
   height: 24px;
   flex-shrink: 0;
+}
+
+.dropdown-option-check {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  transition: opacity 120ms ease;
+}
+
+.dropdown-option-delete {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.dropdown-option.has-delete:hover .dropdown-option-check,
+.dropdown-option.has-delete:focus-within .dropdown-option-check {
+  opacity: 0;
+}
+
+.dropdown-option.has-delete:hover .dropdown-option-delete,
+.dropdown-option.has-delete:focus-within .dropdown-option-delete {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.dropdown-option-delete.danger:hover {
+  background: rgba(215, 0, 21, 0.08);
+  color: var(--danger);
 }
 
 .icon-btn {
@@ -277,6 +313,11 @@ button {
 
 .icon-btn:hover {
   background: var(--bg-hover);
+}
+
+.icon-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .icon-btn-square {
@@ -306,6 +347,32 @@ button {
 }
 
 .primary-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.danger-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 16px;
+  border-radius: 10px;
+  background: var(--danger);
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color 140ms ease;
+}
+
+.danger-btn:hover {
+  background: #b80012;
+}
+
+.danger-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
 }
@@ -551,6 +618,17 @@ button {
   border-radius: 20px;
   background: var(--bg-canvas);
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.12);
+}
+
+.modal-panel--compact {
+  max-width: 360px;
+}
+
+.confirm-target {
+  font-size: 16px;
+  font-weight: 500;
+  color: var(--text-primary);
+  word-break: break-word;
 }
 
 .modal-header {

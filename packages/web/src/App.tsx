@@ -75,10 +75,16 @@ const WorkspaceCanvas: React.FC = () => {
   const [showNewWorkflowModal, setShowNewWorkflowModal] = useState(false);
   const [newWorkflowName, setNewWorkflowName] = useState('');
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>('');
+  const [deletingWorkflow, setDeletingWorkflow] = useState<{ id: string; name: string } | null>(
+    null
+  );
+  const [deletingWorkflowBusy, setDeletingWorkflowBusy] = useState(false);
+  const [deleteWorkflowError, setDeleteWorkflowError] = useState<string | null>(null);
   const [fontsReady, setFontsReady] = useState(false);
 
   const activeWorkflowIdRef = useRef<string | null>(null);
   activeWorkflowIdRef.current = activeWorkflow?.id ?? null;
+  const deletingWorkflowIdRef = useRef<string | null>(null);
   const hoveredNodeIdRef = useRef<string | null>(null);
   const lastVisitedChildByParentRef = useRef<Map<string, string>>(new Map());
   const measuredByIdRef = useRef<Map<string, { width: number; height: number }>>(new Map());
@@ -108,6 +114,36 @@ const WorkspaceCanvas: React.FC = () => {
     setActiveWorkflow(res.workflow);
     setStates(res.states);
   }, []);
+
+  const syncWorkflowsAfterChange = useCallback(async () => {
+    const listRes = await api.listWorkflows();
+    setWorkflows(listRes.workflows);
+
+    const currentId = activeWorkflowIdRef.current;
+    if (!currentId || !listRes.workflows.some((w) => w.id === currentId)) {
+      setSelectedNodeId(null);
+      setContextMenu(null);
+      setPendingTool(null);
+      setEditingNode(null);
+      setShowSaveModal(false);
+      lastVisitedChildByParentRef.current.clear();
+      measuredByIdRef.current.clear();
+
+      const next = listRes.workflows[0];
+      if (next) {
+        const detail = await api.getWorkflow(next.id);
+        setActiveWorkflow(detail.workflow);
+        setStates(detail.states);
+        window.setTimeout(
+          () => void fitView({ padding: 0.35, maxZoom: 1, duration: 200 }),
+          40
+        );
+      } else {
+        setActiveWorkflow(null);
+        setStates({});
+      }
+    }
+  }, [fitView]);
 
   const loadInitial = useCallback(async () => {
     const [wfRes, toolRes, tplRes] = await Promise.all([
@@ -171,6 +207,12 @@ const WorkspaceCanvas: React.FC = () => {
             if (payload.workflowId === activeWorkflowIdRef.current) {
               void loadWorkflowById(payload.workflowId);
             }
+          } else if (msg.type === 'workflows:updated') {
+            const payload = msg.payload as { deletedId?: string } | undefined;
+            if (payload?.deletedId && deletingWorkflowIdRef.current === payload.deletedId) {
+              return;
+            }
+            void syncWorkflowsAfterChange();
           }
         } catch {
           // ignore malformed messages
@@ -191,7 +233,7 @@ const WorkspaceCanvas: React.FC = () => {
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       ws?.close();
     };
-  }, [loadTools, loadWorkflowById]);
+  }, [loadTools, loadWorkflowById, syncWorkflowsAfterChange]);
 
   const handleOpenMenu = useCallback(
     (node: WorkflowNode, x: number, y: number, openedByKeyboard = false) => {
@@ -429,6 +471,37 @@ const WorkspaceCanvas: React.FC = () => {
     }
   };
 
+  const handleConfirmDeleteWorkflow = async () => {
+    if (!deletingWorkflow || deletingWorkflowBusy) return;
+    const targetId = deletingWorkflow.id;
+    deletingWorkflowIdRef.current = targetId;
+    setDeletingWorkflowBusy(true);
+    setDeleteWorkflowError(null);
+    try {
+      await api.deleteWorkflow(targetId);
+      await syncWorkflowsAfterChange();
+      setDeletingWorkflow(null);
+    } catch (err) {
+      setDeleteWorkflowError(err instanceof Error ? err.message : String(err));
+    } finally {
+      deletingWorkflowIdRef.current = null;
+      setDeletingWorkflowBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!deletingWorkflow) return;
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !deletingWorkflowBusy) {
+        e.preventDefault();
+        e.stopPropagation();
+        setDeletingWorkflow(null);
+      }
+    };
+    window.addEventListener('keydown', handleEscape, true);
+    return () => window.removeEventListener('keydown', handleEscape, true);
+  }, [deletingWorkflow, deletingWorkflowBusy]);
+
   const anyRunning = useMemo(
     () =>
       Object.values(states).some(
@@ -492,7 +565,8 @@ const WorkspaceCanvas: React.FC = () => {
         editingNode ||
         showToolsModal ||
         showSaveModal ||
-        showNewWorkflowModal
+        showNewWorkflowModal ||
+        deletingWorkflow
       ) {
         return;
       }
@@ -617,6 +691,7 @@ const WorkspaceCanvas: React.FC = () => {
     showToolsModal,
     showSaveModal,
     showNewWorkflowModal,
+    deletingWorkflow,
     handleOpenMenu,
     handleRunNode,
     ensureNodeVisible,
@@ -682,6 +757,11 @@ const WorkspaceCanvas: React.FC = () => {
               options={workflowOptions}
               placeholder={activeWorkflow.name}
               onChange={(id) => void handleSwitchWorkflow(id)}
+              onDeleteOption={(opt) => {
+                setDeleteWorkflowError(null);
+                setDeletingWorkflow({ id: opt.value, name: opt.label });
+              }}
+              deleteOptionTitle="删除工作流"
               ariaLabel="选择工作流"
               variant="topbar"
             />
@@ -938,6 +1018,60 @@ const WorkspaceCanvas: React.FC = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {deletingWorkflow && (
+        <div
+          className="modal-backdrop"
+          onMouseDown={() => {
+            if (!deletingWorkflowBusy) setDeletingWorkflow(null);
+          }}
+        >
+          <div
+            className="modal-panel modal-panel--compact"
+            role="alertdialog"
+            aria-modal="true"
+            aria-labelledby="delete-workflow-title"
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <h2 id="delete-workflow-title" className="modal-title">
+                删除工作流
+              </h2>
+              <button
+                type="button"
+                className="node-action-btn"
+                disabled={deletingWorkflowBusy}
+                onClick={() => setDeletingWorkflow(null)}
+              >
+                <Icon name="close" />
+              </button>
+            </div>
+
+            <p className="confirm-target">{deletingWorkflow.name}</p>
+
+            {deleteWorkflowError && <p className="error-text">{deleteWorkflowError}</p>}
+
+            <div className="modal-footer">
+              <button
+                type="button"
+                className="icon-btn"
+                disabled={deletingWorkflowBusy}
+                onClick={() => setDeletingWorkflow(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="danger-btn"
+                disabled={deletingWorkflowBusy}
+                onClick={() => void handleConfirmDeleteWorkflow()}
+              >
+                删除
+              </button>
+            </div>
           </div>
         </div>
       )}

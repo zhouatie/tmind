@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { ensureDir, getTemplatesDir, getWorkflowsDir } from './paths.js';
+import { ensureDir, getRunsDir, getTemplatesDir, getWorkflowsDir } from './paths.js';
 import { hasOutputPlaceholder, parseOutputJson, renderTemplate } from './template.js';
 import type {
   NodeRuntimeState,
@@ -199,6 +199,10 @@ export function collectSubtreeIds(doc: WorkflowDocument, rootId: string): Set<st
   return result;
 }
 
+function isSafeStoreId(id: string): boolean {
+  return Boolean(id) && !id.includes('/') && !id.includes('\\') && id !== '.' && id !== '..';
+}
+
 export class WorkflowStore {
   private getFilePath(id: string): string {
     return path.join(getWorkflowsDir(), `${id}.json`);
@@ -277,12 +281,19 @@ export class WorkflowStore {
   }
 
   delete(id: string): boolean {
-    const target = this.getFilePath(id);
-    if (fs.existsSync(target)) {
-      fs.unlinkSync(target);
-      return true;
+    if (!isSafeStoreId(id)) {
+      return false;
     }
-    return false;
+    const target = this.getFilePath(id);
+    if (!fs.existsSync(target)) {
+      return false;
+    }
+    fs.unlinkSync(target);
+    const runDir = path.join(getRunsDir(), id);
+    if (fs.existsSync(runDir)) {
+      fs.rmSync(runDir, { recursive: true, force: true });
+    }
+    return true;
   }
 }
 
@@ -393,6 +404,9 @@ export class TemplateStore {
   }
 
   delete(id: string): boolean {
+    if (!isSafeStoreId(id)) {
+      return false;
+    }
     const target = this.getFilePath(id);
     if (fs.existsSync(target)) {
       fs.unlinkSync(target);

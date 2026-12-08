@@ -12,6 +12,8 @@ export interface DropdownProps {
   value: string;
   options: DropdownOption[];
   onChange: (value: string) => void;
+  onDeleteOption?: (option: DropdownOption) => void;
+  deleteOptionTitle?: string;
   placeholder?: string;
   ariaLabel?: string;
   variant?: 'topbar' | 'field';
@@ -40,6 +42,8 @@ export const Dropdown: React.FC<DropdownProps> = ({
   value,
   options,
   onChange,
+  onDeleteOption,
+  deleteOptionTitle = '删除',
   placeholder = '',
   ariaLabel,
   variant = 'topbar',
@@ -51,7 +55,7 @@ export const Dropdown: React.FC<DropdownProps> = ({
 
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
-  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const optionRefs = useRef<Array<HTMLDivElement | null>>([]);
   const listboxId = useId();
 
   const selectedIndex = options.findIndex((opt) => opt.value === value);
@@ -289,26 +293,48 @@ export const Dropdown: React.FC<DropdownProps> = ({
               const isSelected = opt.value === value;
               const isHighlighted = idx === highlightedIndex;
               return (
-                <button
+                <div
                   key={opt.value}
                   ref={(el) => {
                     optionRefs.current[idx] = el;
                   }}
                   id={`${listboxId}-opt-${idx}`}
-                  type="button"
                   role="option"
                   aria-selected={isSelected}
                   tabIndex={-1}
-                  className={`dropdown-option ${isSelected ? 'is-selected' : ''} ${isHighlighted ? 'is-highlighted' : ''}`}
+                  className={`dropdown-option ${isSelected ? 'is-selected' : ''} ${isHighlighted ? 'is-highlighted' : ''} ${onDeleteOption ? 'has-delete' : ''}`}
                   onMouseEnter={() => setHighlightedIndex(idx)}
                   onMouseDown={(e) => e.preventDefault()}
                   onClick={() => commitSelection(opt)}
                 >
                   <span className="dropdown-option-label">{opt.label}</span>
-                  <span className="dropdown-option-check" aria-hidden="true">
-                    {isSelected && <Icon name="check" color="#0071E3" />}
+                  <span className="dropdown-option-trailing">
+                    <span className="dropdown-option-check" aria-hidden="true">
+                      {isSelected && <Icon name="check" color="#0071E3" />}
+                    </span>
+                    {onDeleteOption && (
+                      <button
+                        type="button"
+                        className="dropdown-option-delete node-action-btn danger"
+                        title={deleteOptionTitle}
+                        aria-label={`${deleteOptionTitle} ${opt.label}`}
+                        tabIndex={-1}
+                        onMouseDown={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                        }}
+                        onClick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          closeMenu(false);
+                          onDeleteOption(opt);
+                        }}
+                      >
+                        <Icon name="trash" />
+                      </button>
+                    )}
                   </span>
-                </button>
+                </div>
               );
             })}
           </div>,

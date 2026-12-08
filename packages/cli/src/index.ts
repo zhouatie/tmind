@@ -196,6 +196,51 @@ program
     }
   });
 
+const workflowCmd = program.command('workflow').description('Manage saved workflows');
+
+workflowCmd
+  .command('list')
+  .description('List saved workflows')
+  .action(() => {
+    const store = new WorkflowStore();
+    const list = store.list();
+    if (list.length === 0) {
+      console.log('No workflows saved.');
+      return;
+    }
+    for (const wf of list) {
+      console.log(`${wf.id}\t${wf.name}\t(${wf.nodes.length} nodes)`);
+    }
+  });
+
+workflowCmd
+  .command('remove <workflow>')
+  .alias('rm')
+  .description('Delete a saved workflow by ID or name')
+  .action((workflowRef: string) => {
+    const store = new WorkflowStore();
+    const all = store.list();
+    const byId = all.find((wf) => wf.id === workflowRef);
+    let target = byId;
+    if (!target) {
+      const byName = all.filter((wf) => wf.name === workflowRef);
+      if (byName.length > 1) {
+        console.error(
+          `Multiple workflows named "${workflowRef}". Specify an ID instead:\n${byName
+            .map((wf) => `  ${wf.id}\t${wf.name}`)
+            .join('\n')}`
+        );
+        process.exit(1);
+      }
+      target = byName[0];
+    }
+    if (!target || !store.delete(target.id)) {
+      console.error(`Workflow not found: ${workflowRef}`);
+      process.exit(1);
+    }
+    console.log(`removed ${target.id} (${target.name})`);
+  });
+
 program
   .command('templates')
   .description('List saved workflow templates')
