@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import type { WorkflowDocument } from '../types';
+import { useModalEscape } from '../use-modal-escape';
 import { Icon } from './Icon';
 
 export interface SaveModalProps {
@@ -22,6 +23,8 @@ export const SaveModal: React.FC<SaveModalProps> = ({
   const [clearParams, setClearParams] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useModalEscape(onClose, { disabled: submitting });
 
   const handlePrimarySubmit = async (e: React.FormEvent) => {
     e.preventDefault();

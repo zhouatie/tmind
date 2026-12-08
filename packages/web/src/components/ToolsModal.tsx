@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../api';
 import type { InstalledTool } from '../types';
+import { useModalEscape } from '../use-modal-escape';
 import { Icon } from './Icon';
 
 export interface ToolsModalProps {
@@ -14,6 +15,8 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ onClose, onChanged }) =>
   const [busy, setBusy] = useState(false);
   const [installingId, setInstallingId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useModalEscape(onClose);
 
   const load = async () => {
     const res = await api.listTools(true);

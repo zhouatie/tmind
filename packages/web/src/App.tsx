@@ -95,6 +95,7 @@ import {
   NEW_RUN_ARIA_KEYSHORTCUTS,
   resolveCanvasShortcutAction,
 } from './shortcuts';
+import { useModalEscape } from './use-modal-escape';
 import {
   buildClipboardEnvelope,
   parseClipboardEnvelope,
@@ -1822,18 +1823,14 @@ const WorkspaceCanvas: React.FC = () => {
     }
   };
 
-  useEffect(() => {
-    if (!deletingWorkflow) return;
-    const handleEscape = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !deletingWorkflowBusy) {
-        e.preventDefault();
-        e.stopPropagation();
-        setDeletingWorkflow(null);
-      }
-    };
-    window.addEventListener('keydown', handleEscape, true);
-    return () => window.removeEventListener('keydown', handleEscape, true);
-  }, [deletingWorkflow, deletingWorkflowBusy]);
+  useModalEscape(() => setShowNewWorkflowModal(false), {
+    enabled: showNewWorkflowModal,
+  });
+
+  useModalEscape(() => setDeletingWorkflow(null), {
+    enabled: Boolean(deletingWorkflow),
+    disabled: deletingWorkflowBusy,
+  });
 
   const anyRunning = useMemo(
     () =>

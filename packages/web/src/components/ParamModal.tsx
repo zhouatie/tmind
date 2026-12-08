@@ -10,6 +10,7 @@ import { insertTokenIntoTextWithImages } from '../image-attachments';
 import { formatToolMeta, renderCommandPreview } from '../preview';
 import type { InstalledTool, ToolParamField } from '../types';
 import { extractReferencedInputKeys, suggestInputKey } from '../workflow-inputs';
+import { useModalEscape } from '../use-modal-escape';
 import { Dropdown } from './Dropdown';
 import { Icon } from './Icon';
 import { ImageTextarea } from './ImageTextarea';
@@ -64,6 +65,8 @@ export const ParamModal: React.FC<ParamModalProps> = ({
   const [pickingKey, setPickingKey] = useState<string | null>(null);
   const [uploadingKeys, setUploadingKeys] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
+
+  useModalEscape(onCancel, { disabled: submitting });
 
   const isUploading = useMemo(
     () => Object.values(uploadingKeys).some(Boolean),
