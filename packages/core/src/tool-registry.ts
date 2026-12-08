@@ -30,6 +30,33 @@ export function validateToolManifest(raw: unknown): ToolManifest {
     throw new Error(`Tool "${obj.id}" requires a non-empty "command"`);
   }
 
+  let followUp: ToolManifest['followUp'];
+  if (obj.followUp !== undefined) {
+    if (!obj.followUp || typeof obj.followUp !== 'object' || Array.isArray(obj.followUp)) {
+      throw new Error(`Tool "${obj.id}" "followUp" must be an object`);
+    }
+    const rawFollowUp = obj.followUp as Record<string, unknown>;
+    if (typeof rawFollowUp.command !== 'string' || !rawFollowUp.command.trim()) {
+      throw new Error(`Tool "${obj.id}" "followUp" requires a non-empty "command"`);
+    }
+    followUp = {
+      command: rawFollowUp.command,
+      placeholder:
+        typeof rawFollowUp.placeholder === 'string' ? rawFollowUp.placeholder : undefined,
+      requiresContext: Array.isArray(rawFollowUp.requiresContext)
+        ? rawFollowUp.requiresContext.filter(
+            (x): x is string => typeof x === 'string' && x.trim().length > 0
+          )
+        : undefined,
+    };
+  }
+
+  const awaitInputExitCodes = Array.isArray(obj.awaitInputExitCodes)
+    ? obj.awaitInputExitCodes.filter(
+        (x): x is number => typeof x === 'number' && Number.isInteger(x) && x > 0
+      )
+    : undefined;
+
   return {
     id: obj.id.trim(),
     name: obj.name.trim(),
@@ -48,6 +75,9 @@ export function validateToolManifest(raw: unknown): ToolManifest {
     titleTemplate: typeof obj.titleTemplate === 'string' ? obj.titleTemplate : undefined,
     params: Array.isArray(obj.params) ? (obj.params as ToolManifest['params']) : [],
     command: obj.command,
+    awaitInputExitCodes:
+      awaitInputExitCodes && awaitInputExitCodes.length > 0 ? awaitInputExitCodes : undefined,
+    followUp,
     readyPattern: typeof obj.readyPattern === 'string' ? obj.readyPattern : undefined,
     readyTimeoutMs: typeof obj.readyTimeoutMs === 'number' ? obj.readyTimeoutMs : undefined,
     checkCommand: typeof obj.checkCommand === 'string' ? obj.checkCommand : undefined,

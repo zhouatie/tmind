@@ -1,0 +1,15 @@
+{
+  "name": "t3-thread-cli",
+  "version": "0.1.0",
+  "description": "Standalone CLI wrapper for multi-turn T3 Code thread interactions.",
+  "type": "module",
+  "bin": {
+    "t3-thread-cli": "./bin/t3-thread-cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

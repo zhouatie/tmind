@@ -124,7 +124,9 @@ export function buildMindmapGraph(
   for (const link of laidOut.links()) {
     const targetRuntime = states[link.target.data.node.id];
     const isActive =
-      targetRuntime?.status === 'running' || targetRuntime?.status === 'ready';
+      targetRuntime?.status === 'running' ||
+      targetRuntime?.status === 'ready' ||
+      targetRuntime?.status === 'waiting';
 
     flowEdges.push({
       id: `${link.source.data.node.id}->${link.target.data.node.id}`,

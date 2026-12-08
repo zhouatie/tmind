@@ -146,6 +146,15 @@ export const api = {
       { method: 'POST' }
     );
   },
+  followUpNode(workflowId: string, nodeId: string, input: string): Promise<{ ok: boolean }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/nodes/${encodeURIComponent(nodeId)}/follow-up`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ input }),
+      }
+    );
+  },
   runWorkflow(workflowId: string, fromNodeId?: string): Promise<{ ok: boolean }> {
     return request(`/api/workflows/${encodeURIComponent(workflowId)}/run`, {
       method: 'POST',

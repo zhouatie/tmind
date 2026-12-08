@@ -146,6 +146,8 @@ program
           console.log(`[${title}] start: ${state.command || ''}`);
         } else if (state.status === 'ready') {
           console.log(`[${title}] ready (pid=${state.pid})`);
+        } else if (state.status === 'waiting') {
+          console.log(`[${title}] waiting for input`);
         } else if (state.status === 'success') {
           console.log(`[${title}] success`);
         } else if (state.status === 'failed') {

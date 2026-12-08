@@ -210,6 +210,11 @@ const WorkspaceCanvas: React.FC = () => {
     await api.stopNode(activeWorkflowIdRef.current, nodeId);
   }, []);
 
+  const handleFollowUpNode = useCallback(async (nodeId: string, input: string) => {
+    if (!activeWorkflowIdRef.current) return;
+    await api.followUpNode(activeWorkflowIdRef.current, nodeId, input);
+  }, []);
+
   const handleDeleteNode = useCallback(async (nodeId: string) => {
     if (!activeWorkflowIdRef.current) return;
     const res = await api.deleteNode(activeWorkflowIdRef.current, nodeId);
@@ -444,7 +449,7 @@ const WorkspaceCanvas: React.FC = () => {
       const rect = nodeEl.getBoundingClientRect();
       const padLeft = 24;
       const padTop = 72;
-      const padRight = willShowDrawer ? 372 : 24;
+      const padRight = willShowDrawer ? 412 : 24;
       const padBottom = 24;
 
       let dx = 0;
@@ -636,6 +641,29 @@ const WorkspaceCanvas: React.FC = () => {
     );
   }, [contextMenu, activeWorkflow, tools, toolsById, states]);
 
+  const selectedNodeFollowUp = useMemo(() => {
+    if (!selectedNode || selectedNode.kind !== 'tool' || !selectedNode.toolId || !activeWorkflow) {
+      return { config: undefined, canFollowUp: false };
+    }
+    const manifest = toolsById.get(selectedNode.toolId);
+    const config = manifest?.followUp;
+    if (!config) {
+      return { config: undefined, canFollowUp: false };
+    }
+    const { context } = resolveClientNodeContext(
+      activeWorkflow,
+      selectedNode.id,
+      toolsById,
+      states
+    );
+    const requiredKeys = config.requiresContext || [];
+    const hasRequiredContext =
+      requiredKeys.length > 0
+        ? requiredKeys.every((k) => Boolean(context[k]))
+        : Boolean(states[selectedNode.id] || selectedNode.resolvedContext);
+    return { config, canFollowUp: hasRequiredContext };
+  }, [selectedNode, activeWorkflow, toolsById, states]);
+
   return (
     <div className="app-shell">
       <header className="topbar">
@@ -782,9 +810,12 @@ const WorkspaceCanvas: React.FC = () => {
           node={selectedNode}
           runtime={states[selectedNode.id]}
           canEdit={canEditNode(selectedNode)}
+          followUp={selectedNodeFollowUp.config}
+          canFollowUp={selectedNodeFollowUp.canFollowUp}
           onEdit={() => handleStartEditNode(selectedNode)}
           onRun={() => void handleRunNode(selectedNode.id)}
           onStop={() => void handleStopNode(selectedNode.id)}
+          onFollowUp={(input) => handleFollowUpNode(selectedNode.id, input)}
           onClose={() => setSelectedNodeId(null)}
         />
       )}

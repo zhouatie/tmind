@@ -5,6 +5,10 @@
   "icon": "sparkles",
   "mode": "oneshot",
   "applicableParents": ["capability:cwd", "*"],
+  "provides": {
+    "t3ThreadId": "{{output.context.t3ThreadId}}",
+    "t3ThreadLink": "{{output.context.t3ThreadLink}}"
+  },
   "titleTemplate": "{{params.prompt}}",
   "params": [
     {
@@ -22,6 +26,13 @@
       "placeholder": "留空则在当前目录开发，如 main"
     }
   ],
-  "command": "TARGET_DIR={{shell:context.cwd}}; [ -n \"$TARGET_DIR\" ] || TARGET_DIR=\"$PWD\"; t3 project add \"$TARGET_DIR\" >/dev/null 2>&1 || true; set -- --wait; if [ -n {{shell:params.worktree}} ]; then set -- \"$@\" --worktree {{shell:params.worktree}}; fi; if [ -s {{shell:parent.outputFile}} ]; then { printf '%s\\n\\n---\\n上游节点输出：\\n' {{shell:params.prompt}}; cat {{shell:parent.outputFile}}; } | t3 thread start \"$@\" \"$TARGET_DIR\" -; else printf '%s' {{shell:params.prompt}} | t3 thread start \"$@\" \"$TARGET_DIR\" -; fi",
-  "checkCommand": "which t3"
+  "command": "TARGET_DIR={{shell:context.cwd}}; [ -n \"$TARGET_DIR\" ] || TARGET_DIR=\"$PWD\"; set -- start --cwd \"$TARGET_DIR\" --prompt {{shell:params.prompt}}; if [ -n {{shell:params.worktree}} ]; then set -- \"$@\" --worktree {{shell:params.worktree}}; fi; if [ -s {{shell:parent.outputFile}} ]; then set -- \"$@\" --parent-output-file {{shell:parent.outputFile}}; fi; t3-thread-cli \"$@\"",
+  "awaitInputExitCodes": [2],
+  "followUp": {
+    "placeholder": "继续回复…",
+    "requiresContext": ["t3ThreadId"],
+    "command": "t3-thread-cli send --thread {{shell:context.t3ThreadId}} --message {{shell:input}}"
+  },
+  "checkCommand": "which t3-thread-cli && which t3",
+  "installCommand": "if [ -d ./plugins/tools/t3-thread-cli ]; then npm install -g ./plugins/tools/t3-thread-cli; else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/t3-thread-cli' >&2; exit 1; fi"
 }

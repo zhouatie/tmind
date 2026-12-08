@@ -64,6 +64,31 @@ function killProcessGroup(pid: number): Promise<void> {
   });
 }
 
+function readContextFile(filePath: string): Record<string, string> | undefined {
+  if (!fs.existsSync(filePath)) {
+    return undefined;
+  }
+  try {
+    const raw = fs.readFileSync(filePath, 'utf-8').trim();
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return undefined;
+    }
+    const result: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (v === undefined || v === null) continue;
+      const str = typeof v === 'string' ? v.trim() : String(v).trim();
+      if (str) {
+        result[k] = str;
+      }
+    }
+    return Object.keys(result).length > 0 ? result : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export class ExecutionEngine extends EventEmitter {
   private readonly registry: ToolRegistry;
   private readonly states = new Map<string, NodeRuntimeState>();
@@ -224,7 +249,9 @@ export class ExecutionEngine extends EventEmitter {
     const runDir = path.join(getRunsDir(), doc.id);
     ensureDir(runDir);
     const outputFile = path.join(runDir, `${node.id}.out`);
+    const contextFile = path.join(runDir, `${node.id}.context.json`);
     fs.writeFileSync(outputFile, '', 'utf-8');
+    fs.rmSync(contextFile, { force: true });
 
     const command = renderTemplate(manifest.command, {
       params: mergedParams,
@@ -234,7 +261,190 @@ export class ExecutionEngine extends EventEmitter {
     });
 
     const cwd = context.cwd && fs.existsSync(context.cwd) ? context.cwd : process.cwd();
+
+    return this.executeNodeCommand({
+      doc,
+      node,
+      manifest,
+      command,
+      cwd,
+      outputFile,
+      contextFile,
+      mergedParams,
+      baseContext: context,
+      parentOutputFile: parentState?.outputFile || '',
+      initialOutput: '',
+    });
+  }
+
+  async assertCanFollowUp(
+    doc: WorkflowDocument,
+    nodeId: string
+  ): Promise<{
+    node: WorkflowDocument['nodes'][number];
+    manifest: ToolManifest;
+    toolsById: Map<string, ToolManifest>;
+    context: Record<string, string>;
+  }> {
+    const node = doc.nodes.find((n) => n.id === nodeId);
+    if (!node) {
+      throw new Error(`Node not found: ${nodeId}`);
+    }
+    if (node.kind !== 'tool' || !node.toolId) {
+      throw new Error('Only tool nodes support follow-up input');
+    }
+
+    const installedTools = await this.registry.listTools();
+    const toolsById = new Map<string, ToolManifest>(
+      installedTools.map((t) => [t.manifest.id, t.manifest])
+    );
+    const manifest = toolsById.get(node.toolId);
+    if (!manifest) {
+      throw new Error(`Tool "${node.toolId}" is not installed.`);
+    }
+    if (!manifest.followUp?.command) {
+      throw new Error(`Tool "${manifest.id}" does not support follow-up input.`);
+    }
+
+    const liveStates = this.getWorkflowStates(doc.id);
+    const context = resolveNodeContext(doc, node.id, toolsById, true, liveStates);
+
+    const requiredKeys = manifest.followUp.requiresContext || [];
+    const missing = requiredKeys.filter((k) => !context[k]);
+    if (missing.length > 0) {
+      throw new Error(`Missing required context for follow-up: ${missing.join(', ')}`);
+    }
+
+    return { node, manifest, toolsById, context };
+  }
+
+  async followUpNode(
+    doc: WorkflowDocument,
+    nodeId: string,
+    rawInput: string
+  ): Promise<NodeRuntimeState> {
+    const input = rawInput.trim();
+    if (!input) {
+      throw new Error('Follow-up input cannot be empty.');
+    }
+
+    const { node, manifest, context } = await this.assertCanFollowUp(doc, nodeId);
+
+    const prevState = this.getNodeState(doc.id, node.id);
+    if (prevState?.status === 'running') {
+      throw new Error('Node is currently running.');
+    }
+
+    const parentState = node.parentId ? this.getNodeState(doc.id, node.parentId) : undefined;
+    const parentScope = {
+      output: parentState?.output || '',
+      outputFile: parentState?.outputFile || '',
+    };
+    const nodeScope = {
+      id: node.id,
+      title: node.title,
+    };
+
+    const mergedParams: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(node.params)) {
+      mergedParams[k] =
+        typeof v === 'string'
+          ? renderTemplate(v, {
+              params: {},
+              context,
+              parent: parentScope,
+              node: nodeScope,
+            })
+          : v;
+    }
+
+    const runDir = path.join(getRunsDir(), doc.id);
+    ensureDir(runDir);
+    const outputFile = path.join(runDir, `${node.id}.out`);
+    const contextFile = path.join(runDir, `${node.id}.context.json`);
+    fs.writeFileSync(outputFile, '', 'utf-8');
+    fs.rmSync(contextFile, { force: true });
+
+    const command = renderTemplate(manifest.followUp!.command, {
+      params: mergedParams,
+      context,
+      parent: parentScope,
+      node: nodeScope,
+      input,
+    });
+
+    const cwd = context.cwd && fs.existsSync(context.cwd) ? context.cwd : process.cwd();
+    const prevOutput = prevState?.output || '';
+    const turnMarker = `${prevOutput ? (prevOutput.endsWith('\n') ? '\n' : '\n\n') : ''}› ${input}\n\n`;
+    const initialOutput = (prevOutput + turnMarker).slice(-MAX_OUTPUT_CHARS);
+
+    this.emitLog({
+      workflowId: doc.id,
+      nodeId: node.id,
+      stream: 'system',
+      chunk: turnMarker,
+      timestamp: new Date().toISOString(),
+    });
+
+    const previousResolvedContext = {
+      ...(node.resolvedContext || {}),
+      ...(prevState?.resolvedContext || {}),
+    };
+
+    return this.executeNodeCommand({
+      doc,
+      node,
+      manifest,
+      command,
+      cwd,
+      outputFile,
+      contextFile,
+      mergedParams,
+      baseContext: context,
+      parentOutputFile: parentState?.outputFile || '',
+      initialOutput,
+      previousResolvedContext:
+        Object.keys(previousResolvedContext).length > 0 ? previousResolvedContext : undefined,
+      inputEnv: input,
+      isFollowUp: true,
+    });
+  }
+
+  private executeNodeCommand(opts: {
+    doc: WorkflowDocument;
+    node: WorkflowDocument['nodes'][number];
+    manifest: ToolManifest;
+    command: string;
+    cwd: string;
+    outputFile: string;
+    contextFile: string;
+    mergedParams: Record<string, unknown>;
+    baseContext: Record<string, string>;
+    parentOutputFile: string;
+    initialOutput: string;
+    previousResolvedContext?: Record<string, string>;
+    inputEnv?: string;
+    isFollowUp?: boolean;
+  }): Promise<NodeRuntimeState> {
+    const {
+      doc,
+      node,
+      manifest,
+      command,
+      cwd,
+      outputFile,
+      contextFile,
+      mergedParams,
+      baseContext,
+      parentOutputFile,
+      initialOutput,
+      previousResolvedContext,
+      inputEnv,
+      isFollowUp,
+    } = opts;
+
     const shell = process.env.SHELL || '/bin/zsh';
+    const awaitInputCodes = new Set(manifest.awaitInputExitCodes || []);
 
     const state: NodeRuntimeState = {
       workflowId: doc.id,
@@ -243,8 +453,9 @@ export class ExecutionEngine extends EventEmitter {
       command,
       cwd,
       startedAt: new Date().toISOString(),
-      output: '',
+      output: initialOutput,
       outputFile,
+      ...(previousResolvedContext ? { resolvedContext: { ...previousResolvedContext } } : {}),
     };
     this.emitState({ ...state });
 
@@ -255,7 +466,9 @@ export class ExecutionEngine extends EventEmitter {
           ...process.env,
           TMIND_WORKFLOW_ID: doc.id,
           TMIND_NODE_ID: node.id,
-          TMIND_PARENT_OUTPUT_FILE: parentState?.outputFile || '',
+          TMIND_PARENT_OUTPUT_FILE: parentOutputFile,
+          TMIND_CONTEXT_FILE: contextFile,
+          ...(inputEnv !== undefined ? { TMIND_INPUT: inputEnv } : {}),
         },
         detached: true,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -270,12 +483,25 @@ export class ExecutionEngine extends EventEmitter {
       let readyTimer: NodeJS.Timeout | undefined;
       let stdoutText = '';
       const MAX_STDOUT_CHARS = 512_000;
-      const readyRegex = manifest.readyPattern ? new RegExp(manifest.readyPattern, 'i') : null;
+      const readyRegex =
+        !isFollowUp && manifest.readyPattern ? new RegExp(manifest.readyPattern, 'i') : null;
 
       const applyRuntimeProvides = () => {
-        const resolved = extractRuntimeProvides(manifest, node, mergedParams, context, stdoutText);
-        if (Object.keys(resolved).length > 0) {
-          state.resolvedContext = resolved;
+        const fileContext = readContextFile(contextFile);
+        const resolved = extractRuntimeProvides(
+          manifest,
+          node,
+          mergedParams,
+          baseContext,
+          stdoutText,
+          fileContext
+        );
+        const merged = {
+          ...(previousResolvedContext || {}),
+          ...resolved,
+        };
+        if (Object.keys(merged).length > 0) {
+          state.resolvedContext = merged;
         }
       };
 
@@ -294,7 +520,7 @@ export class ExecutionEngine extends EventEmitter {
         settle({ ...state });
       };
 
-      if (manifest.mode === 'daemon') {
+      if (!isFollowUp && manifest.mode === 'daemon') {
         const delay = manifest.readyTimeoutMs ?? 1500;
         readyTimer = setTimeout(() => {
           if (this.children.get(key) === child && state.status === 'running') {
@@ -319,7 +545,7 @@ export class ExecutionEngine extends EventEmitter {
         });
         this.emitState({ ...state });
 
-        if (manifest.mode === 'daemon' && readyRegex && readyRegex.test(chunk)) {
+        if (!isFollowUp && manifest.mode === 'daemon' && readyRegex && readyRegex.test(chunk)) {
           markDaemonReady();
         }
       };
@@ -347,9 +573,14 @@ export class ExecutionEngine extends EventEmitter {
         state.exitCode = code;
 
         if (state.status !== 'stopped') {
-          state.status = code === 0 ? 'success' : 'failed';
-          if (state.status === 'success') {
+          if (code === 0) {
+            state.status = 'success';
             applyRuntimeProvides();
+          } else if (code !== null && awaitInputCodes.has(code)) {
+            state.status = 'waiting';
+            applyRuntimeProvides();
+          } else {
+            state.status = 'failed';
           }
         }
         this.emitState({ ...state });

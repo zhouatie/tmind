@@ -117,7 +117,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   };
 
   const persistNodeRuntimeContext = async (state: NodeRuntimeState): Promise<void> => {
-    if (state.status !== 'success' && state.status !== 'ready') {
+    if (
+      state.status !== 'success' &&
+      state.status !== 'ready' &&
+      state.status !== 'waiting'
+    ) {
       return;
     }
     const resolved = state.resolvedContext;
@@ -512,6 +516,38 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     const workflowId = c.req.param('id');
     const nodeId = c.req.param('nodeId');
     await engine.stopNode(workflowId, nodeId);
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/workflows/:id/nodes/:nodeId/follow-up', async (c) => {
+    const workflowId = c.req.param('id');
+    const nodeId = c.req.param('nodeId');
+    const doc = store.load(workflowId);
+    if (!doc) {
+      return c.json({ error: `Workflow not found: ${workflowId}` }, 404);
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as { input?: string };
+    const input = typeof body.input === 'string' ? body.input.trim() : '';
+    if (!input) {
+      return c.json({ error: 'Follow-up input is required' }, 400);
+    }
+
+    const current = engine.getNodeState(workflowId, nodeId);
+    if (current?.status === 'running') {
+      return c.json({ error: 'Node is currently running' }, 409);
+    }
+
+    try {
+      await engine.assertCanFollowUp(doc, nodeId);
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : String(err) },
+        400
+      );
+    }
+
+    void engine.followUpNode(doc, nodeId, input).catch(() => {});
     return c.json({ ok: true });
   });
 

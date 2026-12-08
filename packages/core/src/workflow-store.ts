@@ -144,15 +144,27 @@ export function extractRuntimeProvides(
   node: WorkflowNode,
   params: Record<string, unknown>,
   baseContext: Record<string, string>,
-  rawStdout: string
+  rawStdout: string,
+  fileContext?: Record<string, string>
 ): Record<string, string> {
+  const workingContext: Record<string, string> = { ...baseContext };
+  const resolved: Record<string, string> = {};
+
+  if (fileContext) {
+    for (const [key, value] of Object.entries(fileContext)) {
+      const trimmed = value.trim();
+      if (trimmed) {
+        resolved[key] = trimmed;
+        workingContext[key] = trimmed;
+      }
+    }
+  }
+
   if (!manifest.provides || Object.keys(manifest.provides).length === 0) {
-    return {};
+    return resolved;
   }
 
   const parsedJson = parseOutputJson(rawStdout);
-  const workingContext: Record<string, string> = { ...baseContext };
-  const resolved: Record<string, string> = {};
 
   for (const [key, tpl] of Object.entries(manifest.provides)) {
     const rendered = renderTemplate(tpl, {
@@ -160,7 +172,7 @@ export function extractRuntimeProvides(
       context: workingContext,
       parent: { output: '', outputFile: '' },
       node: { id: node.id, title: node.title },
-      output: { raw: rawStdout, json: parsedJson },
+      output: { raw: rawStdout, json: parsedJson, context: fileContext },
     }).trim();
 
     if (rendered) {

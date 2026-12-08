@@ -3,6 +3,7 @@ import path from 'node:path';
 export interface TemplateOutputScope {
   raw: string;
   json?: unknown;
+  context?: Record<string, string>;
 }
 
 export interface TemplateScope {
@@ -16,6 +17,7 @@ export interface TemplateScope {
     id: string;
     title: string;
   };
+  input?: string;
   output?: TemplateOutputScope;
 }
 
@@ -121,6 +123,8 @@ function lookupValue(expr: string, scope: TemplateScope): string {
   } else if (rootKey === 'node') {
     if (restKey === 'id') raw = scope.node.id;
     else if (restKey === 'title') raw = scope.node.title;
+  } else if (rootKey === 'input' && !restKey) {
+    raw = scope.input;
   } else if (rootKey === 'output') {
     const out = scope.output;
     if (!out) {
@@ -139,6 +143,10 @@ function lookupValue(expr: string, scope: TemplateScope): string {
       raw = out.json;
     } else if (restKey.startsWith('json.')) {
       raw = lookupJsonPath(out.json, restKey.slice('json.'.length));
+    } else if (restKey === 'context') {
+      raw = out.context;
+    } else if (restKey.startsWith('context.')) {
+      raw = lookupJsonPath(out.context, restKey.slice('context.'.length));
     }
   }
 

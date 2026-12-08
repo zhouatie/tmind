@@ -1,0 +1,31 @@
+{
+  "id": "t3-thread-send",
+  "name": "T3 继续对话",
+  "category": "AI",
+  "icon": "send",
+  "mode": "oneshot",
+  "applicableParents": ["capability:t3ThreadId"],
+  "provides": {
+    "t3ThreadId": "{{output.context.t3ThreadId || context.t3ThreadId}}",
+    "t3ThreadLink": "{{output.context.t3ThreadLink || context.t3ThreadLink}}"
+  },
+  "titleTemplate": "{{params.message}}",
+  "params": [
+    {
+      "key": "message",
+      "label": "继续指令",
+      "type": "textarea",
+      "required": true,
+      "placeholder": "向当前 T3 线程发送下一轮指令"
+    }
+  ],
+  "command": "set -- send --thread {{shell:context.t3ThreadId}} --message {{shell:params.message}}; if [ -s {{shell:parent.outputFile}} ]; then set -- \"$@\" --parent-output-file {{shell:parent.outputFile}}; fi; t3-thread-cli \"$@\"",
+  "awaitInputExitCodes": [2],
+  "followUp": {
+    "placeholder": "继续回复…",
+    "requiresContext": ["t3ThreadId"],
+    "command": "t3-thread-cli send --thread {{shell:context.t3ThreadId}} --message {{shell:input}}"
+  },
+  "checkCommand": "which t3-thread-cli && which t3",
+  "installCommand": "if [ -d ./plugins/tools/t3-thread-cli ]; then npm install -g ./plugins/tools/t3-thread-cli; else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/t3-thread-cli' >&2; exit 1; fi"
+}

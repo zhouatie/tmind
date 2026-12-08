@@ -24,6 +24,12 @@ export interface ToolParamField {
 
 export type ToolExecutionMode = 'oneshot' | 'daemon';
 
+export interface ToolFollowUpConfig {
+  command: string;
+  placeholder?: string;
+  requiresContext?: string[];
+}
+
 export interface ToolManifest {
   id: string;
   name: string;
@@ -35,6 +41,8 @@ export interface ToolManifest {
   titleTemplate?: string;
   params?: ToolParamField[];
   command: string;
+  awaitInputExitCodes?: number[];
+  followUp?: ToolFollowUpConfig;
   readyPattern?: string;
   readyTimeoutMs?: number;
   checkCommand?: string;
@@ -81,6 +89,7 @@ export type NodeRunStatus =
   | 'idle'
   | 'running'
   | 'ready'
+  | 'waiting'
   | 'success'
   | 'failed'
   | 'stopped';
