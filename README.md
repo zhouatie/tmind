@@ -109,6 +109,7 @@ node packages/cli/dist/index.js
 | 插件 | 分类 | 模式 | 说明 |
 | :--- | :--- | :--- | :--- |
 | `project-dir` | 工作区 | oneshot | 选择项目目录，向下提供 `cwd` |
+| `git-worktree` | 工作区 | oneshot | 通过独立 CLI + `git worktree` 幂等创建或复用独立分支工作树（并发安全），向下提供 `cwd`、`branch`、`repoRoot` |
 | `raven-workspace` | 工作区 | oneshot | 通过独立 CLI + `raven` 幂等创建或复用工作空间，运行期动态提供 `cwd`、`issueKey`、`branch` |
 | `raven-add-repo` | 工作区 | oneshot | 在工作空间内按仓库短名或 URL 追加仓库 |
 | `raven-ws-archive` | 工作区 | oneshot | 手动归档当前 Raven 工作空间 |

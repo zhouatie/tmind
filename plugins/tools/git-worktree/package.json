@@ -1,0 +1,15 @@
+{
+  "name": "git-worktree-cli",
+  "version": "0.1.0",
+  "description": "Standalone deterministic CLI to idempotently create, reuse, list, and remove Git worktrees for parallel development.",
+  "type": "module",
+  "bin": {
+    "git-worktree-cli": "./bin/git-worktree-cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

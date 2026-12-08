@@ -1,0 +1,54 @@
+{
+  "id": "git-worktree",
+  "name": "Git Worktree",
+  "category": "工作区",
+  "icon": "hierarchy",
+  "mode": "oneshot",
+  "applicableParents": ["root", "*"],
+  "provides": {
+    "cwd": "{{output.json.cwd}}",
+    "branch": "{{output.json.branch}}",
+    "repoRoot": "{{output.json.repoRoot}}"
+  },
+  "titleTemplate": "{{output.json.branch || params.branch || basename:context.cwd}}",
+  "params": [
+    {
+      "key": "branch",
+      "label": "分支名",
+      "type": "text",
+      "required": true,
+      "placeholder": "如 feat/login（已有分支直接复用，不存在则新建）"
+    },
+    {
+      "key": "baseBranch",
+      "label": "基准分支",
+      "type": "text",
+      "required": false,
+      "placeholder": "留空基于当前 HEAD，如 main 或 origin/main"
+    },
+    {
+      "key": "repoPath",
+      "label": "仓库目录",
+      "type": "directory",
+      "required": false,
+      "placeholder": "留空继承父节点目录"
+    },
+    {
+      "key": "worktreePath",
+      "label": "Worktree 目录",
+      "type": "directory",
+      "required": false,
+      "placeholder": "留空默认 <仓库>-worktrees/<分支>"
+    },
+    {
+      "key": "copyFiles",
+      "label": "同步忽略文件",
+      "type": "text",
+      "required": false,
+      "placeholder": "如 .env,.env.local（逗号分隔，留空不复制）"
+    }
+  ],
+  "command": "REPO_DIR={{shell:params.repoPath || shell:context.cwd}}; [ -n \"$REPO_DIR\" ] || REPO_DIR=\"$PWD\"; set -- ensure --repo \"$REPO_DIR\" --branch {{shell:params.branch}}; if [ -n {{shell:params.baseBranch}} ]; then set -- \"$@\" --base-branch {{shell:params.baseBranch}}; fi; if [ -n {{shell:params.worktreePath}} ]; then set -- \"$@\" --path {{shell:params.worktreePath}}; fi; if [ -n {{shell:params.copyFiles}} ]; then set -- \"$@\" --copy-files {{shell:params.copyFiles}}; fi; git-worktree-cli \"$@\"",
+  "checkCommand": "which git-worktree-cli && which git",
+  "installCommand": "if [ -d ./plugins/tools/git-worktree ]; then npm install -g ./plugins/tools/git-worktree; else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/git-worktree' >&2; exit 1; fi"
+}

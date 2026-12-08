@@ -218,10 +218,15 @@ export class ExecutionEngine extends EventEmitter {
 
     const effectiveDoc: WorkflowDocument = {
       ...doc,
-      nodes: doc.nodes.map((n) => (n.id === node.id ? { ...n, params: rawMergedParams } : n)),
+      nodes: doc.nodes.map((n) =>
+        n.id === node.id
+          ? { ...n, params: rawMergedParams, resolvedContext: undefined }
+          : n
+      ),
     };
 
     const liveStates = this.getWorkflowStates(doc.id);
+    delete liveStates[node.id];
     const context = resolveNodeContext(effectiveDoc, node.id, toolsById, true, liveStates);
     const parentState = node.parentId ? this.getNodeState(doc.id, node.parentId) : undefined;
     const parentScope = {

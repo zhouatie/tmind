@@ -72,11 +72,11 @@ export function parseOutputJson(raw: string): unknown {
 }
 
 export function hasOutputPlaceholder(template: string): boolean {
-  return /\{\{[^}]*(?:^|[\s:|])output\./.test(template);
+  return /\{\{(?:[^}]*[\s:|])?output\./.test(template);
 }
 
 export function hasDynamicTemplatePlaceholder(template: string): boolean {
-  return /\{\{[^}]*(?:^|[\s:|])(?:output|context)\./.test(template);
+  return /\{\{(?:[^}]*[\s:|])?(?:output|context)\./.test(template);
 }
 
 function lookupJsonPath(root: unknown, dotPath: string): unknown {
