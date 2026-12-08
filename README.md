@@ -108,9 +108,9 @@ node packages/cli/dist/index.js
 - `{{parent.output}}`：父节点最近一次 stdout；`{{parent.outputFile}}` 为其落盘文件路径，适合传递超长文本。
 - `{{output.json.<path>}}`、`{{output.trim}}`、`{{output.lastLine}}`：在 `provides` 中提取节点运行期 stdout 产出（解析自纯 stdout，不与 stderr 日志混淆），节点成功后自动持久化并向下继承上下文。
 
-### 内置示例插件
+### 内置插件
 
-仓库根目录 `plugins/` 是独立示例包，与核心解耦，用 `tmind tool install ./plugins` 安装：
+仓库根目录 `plugins/` 提供 7 个通用内置插件（与核心解耦，用 `tmind tool install ./plugins` 安装）：
 
 | 插件 | 分类 | 模式 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -118,21 +118,11 @@ node packages/cli/dist/index.js
 | `git-worktree` | 工作区 | oneshot | 通过独立 CLI + `git worktree` 幂等创建或复用独立分支工作树（并发安全、支持依赖自动同步/CoW 克隆/软链、`.worktree.json` 及初始化命令），向下提供 `cwd`、`branch`、`repoRoot` |
 | `git-commit` | 工作区 | oneshot | 通过独立 CLI 自动暂存变更并调用 T3 Code（或内置规则 / 自定义命令）生成提交信息完成 Git 提交，无变更时可自动跳过，向下提供 `cwd`、`branch`、`repoRoot`、`commit` |
 | `git-merge` | 工作区 | oneshot | 通过独立 CLI 将开发分支合并到主干分支，遇冲突自动调用 AI（Claude Code / Codex / 自定义命令）解决并校验提交，完成后可自动删除本地/远程开发分支及关联 Worktree，向下提供主干 `cwd`、`branch`、`repoRoot` |
-| `raven-workspace` | 工作区 | oneshot | 通过独立 CLI + `raven` 幂等创建或复用工作空间，运行期动态提供 `cwd`、`issueKey`、`branch` |
-| `raven-add-repo` | 工作区 | oneshot | 在工作空间内按仓库短名或 URL 追加仓库 |
-| `raven-ws-archive` | 工作区 | oneshot | 手动归档当前 Raven 工作空间 |
 | `shell-command` | 开发 | oneshot | 执行任意 Shell 命令 |
 | `node-service` | 开发 | daemon | 在 `cwd` 中启动 Node 服务 |
 | `t3-thread` | AI | oneshot | 在 `cwd` 中启动 t3 开发任务 |
-| `popo-doc` | 文档 | oneshot | 通过 `popo-cli` 读取 POPO 文档 |
-| `bugbash-doc` | 文档 | oneshot | 通过独立 CLI + `mws` + `popo-cli` 自动补全 Febase 发布单与客户端测试包二维码，在 POPO 个人空间「开发记录」目录创建或更新标准 Bugbash 文档 |
-| `music-test-pkg` | 测试 | oneshot | 通过独立 CLI + `mws` 获取最新云音乐 Android / iOS 测试环境安装包二维码、详情页与直链下载地址 |
-| `overmind-task` | 任务 | oneshot | 通过独立 CLI + `mws` 创建 Overmind `TASK` 或 `SUB_TASK` 任务（自动识别父单类型、规避子任务接口坑、内置标题查重、提交前 `mws --dry-run` 校验、建后回读及父子挂载核验，支持手动 / T3 Code AI 起草 / JSON / 文件 / 上游输出导入），向下提供 `issueKey`、`issueUrl`、`issueType`、`parentIssueKey`、`issueTitle` |
-| `overmind-testcase` | 测试 | oneshot | 通过独立 CLI + `mws` 为 Overmind 任务自动查询或创建测试计划、添加 `TESTCASE_EXE` 用例、写入前置条件/步骤/预期/是否冒烟，默认支持 T3 Code 自动生成，以及手动/JSON/文件/上游输出导入、可选流转「测试通过」及回读校验 |
-| `febase-pretest-deploy` | 部署 | oneshot | 通过独立 CLI + `mws` 一键部署 Febase 预发测试环境（仅限 `PRETEST`） |
-| `disk-cleanup` | 系统 | oneshot | 通过独立 CLI 按分类扫描并安全清理应用缓存、开发构建缓存、旧版模拟器及 Downloads 安装包（支持仅扫描预览） |
 
-示例插件都是普通 JSON，可按同一协议自建工具。
+所有插件均为普通 JSON 清单；其余业务或自定义插件可维护在独立插件仓库中，通过 `tmind tool install <path>` 安装使用。
 
 ---
 
