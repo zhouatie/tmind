@@ -40,6 +40,15 @@ export interface ToolFollowUpConfig {
   requiresContext?: string[];
 }
 
+export interface ToolCleanupConfig {
+  command: string;
+  forceCommand?: string;
+  requiresContext: string[];
+  cwd?: string;
+  resourceLabel?: string;
+  confirmForceExitCodes?: number[];
+}
+
 export interface ToolManifest {
   id: string;
   name: string;
@@ -55,6 +64,7 @@ export interface ToolManifest {
   command: string;
   awaitInputExitCodes?: number[];
   followUp?: ToolFollowUpConfig;
+  cleanup?: ToolCleanupConfig;
   readyPattern?: string;
   readyTimeoutMs?: number;
   checkCommand?: string;
@@ -117,6 +127,13 @@ export type RunStatus =
   | 'failed'
   | 'stopped';
 
+export type NodeCleanupStatus =
+  | 'pending'
+  | 'cleaning'
+  | 'needs_force'
+  | 'cleaned'
+  | 'failed';
+
 export interface NodeRuntimeState {
   workflowId: string;
   runId?: string;
@@ -136,6 +153,10 @@ export interface NodeRuntimeState {
   externalUrl?: string;
   resolvedContext?: Record<string, string>;
   error?: string;
+  cleanupStatus?: NodeCleanupStatus;
+  cleanupReason?: string;
+  cleanupResourceLabel?: string;
+  cleanedAt?: string;
 }
 
 export interface WorkflowRun {
@@ -160,6 +181,7 @@ export interface WorkflowRunSummary {
   status: RunStatus;
   inputs: Record<string, unknown>;
   paramOverridesByNode?: Record<string, Record<string, unknown>>;
+  cleanableCount?: number;
   createdAt: string;
   updatedAt: string;
   startedAt: string;
@@ -173,8 +195,34 @@ export interface GlobalRunItem {
   name: string;
   status: RunStatus;
   isBlueprint?: boolean;
+  cleanableCount?: number;
   createdAt: string;
   updatedAt: string;
   startedAt: string;
   endedAt?: string;
+}
+
+export interface CleanupBlockedNode {
+  nodeId: string;
+  nodeTitle: string;
+  resourceLabel?: string;
+  reason: string;
+}
+
+export interface CleanupFailedNode {
+  nodeId: string;
+  nodeTitle: string;
+  resourceLabel?: string;
+  error: string;
+}
+
+export interface CleanupResult {
+  workflowId: string;
+  runId?: string;
+  ok: boolean;
+  needsForce: boolean;
+  cleanedNodeIds: string[];
+  blockedNodes: CleanupBlockedNode[];
+  failedNodes: CleanupFailedNode[];
+  states: Record<string, NodeRuntimeState>;
 }

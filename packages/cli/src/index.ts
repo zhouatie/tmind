@@ -129,10 +129,18 @@ program
     [] as string[]
   )
   .option('--keep-alive', 'Keep daemon processes alive until Ctrl+C', false)
+  .option('--cleanup-on-abort', 'Clean up created node resources when aborted via Ctrl+C', false)
   .action(
     async (
       workflowRef: string,
-      opts: { from?: string; name?: string; input: string[]; set: string[]; keepAlive: boolean }
+      opts: {
+        from?: string;
+        name?: string;
+        input: string[];
+        set: string[];
+        keepAlive: boolean;
+        cleanupOnAbort: boolean;
+      }
     ) => {
       const store = new WorkflowStore();
       const doc = store.load(workflowRef);
@@ -178,10 +186,28 @@ program
         cleaningUp = true;
         const forceTimer = setTimeout(() => {
           process.exit(130);
-        }, 3000);
+        }, opts.cleanupOnAbort ? 15_000 : 3000);
         forceTimer.unref?.();
         try {
           await engine.stopAll();
+          if (opts.cleanupOnAbort) {
+            const cleanRes = await engine.cleanupRun(doc, run.id, {
+              inputs: run.inputs,
+              paramOverridesByNode: overrides,
+              force: false,
+            });
+            run.states = { ...run.states, ...cleanRes.states };
+            run.status = 'stopped';
+            run.endedAt = new Date().toISOString();
+            runStore.save(run);
+            if (cleanRes.needsForce) {
+              for (const b of cleanRes.blockedNodes) {
+                console.error(
+                  `[cleanup] skipped ${b.resourceLabel || b.nodeTitle}: ${b.reason} (re-run cleanup with force if intended)`
+                );
+              }
+            }
+          }
         } finally {
           clearTimeout(forceTimer);
         }

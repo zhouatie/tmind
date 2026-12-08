@@ -6,11 +6,13 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
+  EXIT_CODES,
   computeDefaultWorktreePath,
   detectProjectDeps,
   parseArgs,
   parseWorktreeListPorcelain,
   resolveEffectiveDepsMode,
+  runCommand,
   runEnsureWorktree,
   runListWorktrees,
   runRemoveWorktree,
@@ -628,6 +630,171 @@ test('CLI bin keeps stdout pure JSON even when setupCmd writes noisy output', ()
     assert.equal(parsed.setup.status, 'executed');
     assert.equal(fs.readFileSync(path.join(parsed.cwd, 'marker.txt'), 'utf-8'), 'feat/setup-e2e');
     assert.equal(fs.lstatSync(path.join(parsed.cwd, '.cache')).isSymbolicLink(), true);
+  } finally {
+    removeTempDir(tmp);
+  }
+});
+
+test('ensure writes early TMIND_CONTEXT_FILE before setupCmd and omits ownership keys on reuse', async () => {
+  const tmp = makeTempDir();
+  try {
+    const repo = initGitRepo(tmp, 'early-ctx-app');
+    const contextFile = path.join(tmp, 'ctx.json');
+    const deps = { execGit: execGitAsync, execCmd: execCmdAsync, lockRoot: path.join(tmp, 'locks') };
+
+    // Simulate setupCmd failing AFTER git worktree add succeeded
+    await assert.rejects(
+      () =>
+        runEnsureWorktree(
+          { branch: 'feat/interrupted', repo, baseBranch: 'main', setupCmd: 'exit 1' },
+          {
+            ...deps,
+            contextFile,
+            execShell: async () => {
+              // Verify contextFile already exists before setup finishes
+              assert.equal(fs.existsSync(contextFile), true);
+              throw new Error('setup failed');
+            },
+          }
+        ),
+      /setup failed/
+    );
+
+    const earlyCtx = JSON.parse(fs.readFileSync(contextFile, 'utf-8'));
+    assert.equal(earlyCtx.branch, 'feat/interrupted');
+    assert.equal(earlyCtx.repoRoot, repo);
+    assert.ok(earlyCtx.createdWorktreePath);
+    assert.equal(earlyCtx.createdWorktreeBranch, 'true');
+
+    // Reusing the same worktree must NOT emit createdWorktreePath
+    const reuseCtxFile = path.join(tmp, 'reuse-ctx.json');
+    const reused = await runEnsureWorktree(
+      { branch: 'feat/interrupted', repo },
+      { ...deps, contextFile: reuseCtxFile }
+    );
+    assert.equal(reused.action, 'reused');
+    assert.equal(reused.createdWorktreePath, undefined);
+    assert.equal(reused.createdWorktreeBranch, undefined);
+    assert.equal(fs.existsSync(reuseCtxFile), false);
+  } finally {
+    removeTempDir(tmp);
+  }
+});
+
+test('remove performs atomic safety check (NEEDS_FORCE=3) for dirty worktree and unmerged branch, and supports --force and --if-exists', async () => {
+  const tmp = makeTempDir();
+  try {
+    const repo = initGitRepo(tmp, 'safe-rm-app');
+    const deps = { execGit: execGitAsync, execCmd: execCmdAsync, lockRoot: path.join(tmp, 'locks') };
+
+    const created = await runEnsureWorktree({ branch: 'feat/dirty-check', repo }, deps);
+    assert.equal(created.action, 'created');
+    assert.equal(created.createdWorktreePath, created.cwd);
+    assert.equal(created.createdWorktreeBranch, true);
+
+    // 1. Clean worktree with no extra commits can be removed safely
+    const safeRes = await runCommand(
+      parseArgs([
+        'remove',
+        '--repo',
+        repo,
+        '--path',
+        created.cwd,
+        '--branch',
+        'feat/dirty-check',
+        '--delete-branch',
+        '--if-exists',
+      ]),
+      deps
+    );
+    assert.equal(safeRes.exitCode, EXIT_CODES.OK);
+    assert.equal(safeRes.result.action, 'removed');
+    assert.equal(safeRes.result.branchDeleted, true);
+    assert.equal(fs.existsSync(created.cwd), false);
+
+    // 2. Idempotent --if-exists returns OK when already removed
+    const repeatRes = await runCommand(
+      parseArgs([
+        'remove',
+        '--repo',
+        repo,
+        '--path',
+        created.cwd,
+        '--branch',
+        'feat/dirty-check',
+        '--delete-branch',
+        '--if-exists',
+      ]),
+      deps
+    );
+    assert.equal(repeatRes.exitCode, EXIT_CODES.OK);
+    assert.equal(repeatRes.result.action, 'already_removed');
+
+    // 3. Dirty worktree blocks with NEEDS_FORCE and leaves worktree intact
+    const created2 = await runEnsureWorktree({ branch: 'feat/dirty-block', repo }, deps);
+    fs.writeFileSync(path.join(created2.cwd, 'untracked.txt'), 'wip');
+
+    const blockedDirty = await runCommand(
+      parseArgs([
+        'remove',
+        '--repo',
+        repo,
+        '--path',
+        created2.cwd,
+        '--branch',
+        'feat/dirty-block',
+        '--delete-branch',
+      ]),
+      deps
+    );
+    assert.equal(blockedDirty.exitCode, EXIT_CODES.NEEDS_FORCE);
+    assert.equal(blockedDirty.result.ok, false);
+    assert.equal(blockedDirty.result.needsForce, true);
+    assert.equal(blockedDirty.result.dirty, true);
+    assert.equal(fs.existsSync(created2.cwd), true);
+
+    // 4. Unmerged commit (even with clean working tree) blocks atomically without deleting worktree
+    gitSync(created2.cwd, ['add', 'untracked.txt']);
+    gitSync(created2.cwd, ['commit', '-m', 'unmerged work']);
+
+    const blockedUnmerged = await runCommand(
+      parseArgs([
+        'remove',
+        '--repo',
+        repo,
+        '--path',
+        created2.cwd,
+        '--branch',
+        'feat/dirty-block',
+        '--delete-branch',
+      ]),
+      deps
+    );
+    assert.equal(blockedUnmerged.exitCode, EXIT_CODES.NEEDS_FORCE);
+    assert.equal(blockedUnmerged.result.needsForce, true);
+    assert.equal(blockedUnmerged.result.dirty, false);
+    assert.equal(blockedUnmerged.result.unmergedBranch, true);
+    assert.equal(fs.existsSync(created2.cwd), true);
+
+    // 5. --force deletes both worktree and unmerged branch
+    const forced = await runCommand(
+      parseArgs([
+        'remove',
+        '--repo',
+        repo,
+        '--path',
+        created2.cwd,
+        '--branch',
+        'feat/dirty-block',
+        '--delete-branch',
+        '--force',
+      ]),
+      deps
+    );
+    assert.equal(forced.exitCode, EXIT_CODES.OK);
+    assert.equal(forced.result.action, 'removed');
+    assert.equal(forced.result.branchDeleted, true);
+    assert.equal(fs.existsSync(created2.cwd), false);
   } finally {
     removeTempDir(tmp);
   }

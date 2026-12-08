@@ -16,6 +16,7 @@ import {
   collectSubtreesIds,
   computeNodeTitle,
   computeRunStatus,
+  countCleanableStates,
   createId,
   ensureDir,
   getUploadsDir,
@@ -218,6 +219,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
 
     const prevState = run.states[state.nodeId];
     const prevRunStatus = run.status;
+    const prevCleanableCount = countCleanableStates(run.states);
 
     const metaChanged =
       !prevState ||
@@ -226,6 +228,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       prevState.resolvedTitle !== state.resolvedTitle ||
       prevState.externalUrl !== state.externalUrl ||
       prevState.error !== state.error ||
+      prevState.cleanupStatus !== state.cleanupStatus ||
+      prevState.cleanupReason !== state.cleanupReason ||
+      prevState.cleanupResourceLabel !== state.cleanupResourceLabel ||
+      prevState.cleanedAt !== state.cleanedAt ||
       !shallowRecordEqual(prevState.resolvedContext, state.resolvedContext);
 
     run.states = {
@@ -235,6 +241,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
 
     const doc = store.load(state.workflowId);
     const nextRunStatus = computeRunStatus(doc, run.states);
+    const nextCleanableCount = countCleanableStates(run.states);
     run.status = nextRunStatus;
     if (nextRunStatus === 'success' || nextRunStatus === 'failed' || nextRunStatus === 'stopped') {
       run.endedAt = state.endedAt || new Date().toISOString();
@@ -245,7 +252,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     if (metaChanged || nextRunStatus !== prevRunStatus) {
       const saved = runs.save(run);
       run.updatedAt = saved.updatedAt;
-      if (nextRunStatus !== prevRunStatus) {
+      if (nextRunStatus !== prevRunStatus || nextCleanableCount !== prevCleanableCount) {
         broadcast({
           type: 'run:updated',
           payload: { workflowId: run.workflowId, run: toRunSummary(run) },
@@ -255,18 +262,6 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   };
 
   const persistNodeRuntimeContext = async (state: NodeRuntimeState): Promise<void> => {
-    if (
-      state.status !== 'success' &&
-      state.status !== 'ready' &&
-      state.status !== 'waiting'
-    ) {
-      return;
-    }
-    const resolved = state.resolvedContext;
-    if (!resolved || Object.keys(resolved).length === 0) {
-      return;
-    }
-
     const doc = store.load(state.workflowId);
     if (!doc) return;
     const target = doc.nodes.find((n) => n.id === state.nodeId);
@@ -275,6 +270,49 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     const allTools = await registry.listTools();
     const toolsById = new Map(allTools.map((t) => [t.manifest.id, t.manifest]));
     const manifest = toolsById.get(target.toolId);
+
+    // Clear persisted cleanup ownership keys once a blueprint node has been cleaned
+    if (state.cleanupStatus === 'cleaned' && manifest?.cleanup?.requiresContext?.length) {
+      if (target.resolvedContext) {
+        const nextCtx = { ...target.resolvedContext };
+        let removedAny = false;
+        for (const key of manifest.cleanup.requiresContext) {
+          if (key in nextCtx) {
+            delete nextCtx[key];
+            removedAny = true;
+          }
+        }
+        if (removedAny) {
+          const updatedNodes = doc.nodes.map((n) =>
+            n.id === target.id
+              ? {
+                  ...n,
+                  resolvedContext: Object.keys(nextCtx).length > 0 ? nextCtx : undefined,
+                }
+              : n
+          );
+          const saved = store.save({ ...doc, nodes: updatedNodes });
+          broadcast({ type: 'workflow:updated', payload: { workflowId: saved.id } });
+        }
+      }
+      return;
+    }
+
+    const allowForCleanup =
+      state.cleanupStatus === 'pending' || state.cleanupStatus === 'needs_force';
+
+    if (
+      state.status !== 'success' &&
+      state.status !== 'ready' &&
+      state.status !== 'waiting' &&
+      !allowForCleanup
+    ) {
+      return;
+    }
+    const resolved = state.resolvedContext;
+    if (!resolved || Object.keys(resolved).length === 0) {
+      return;
+    }
 
     const contextChanged = !shallowRecordEqual(target.resolvedContext, resolved);
     let nextTitle = target.title;
@@ -422,15 +460,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     return c.json({ workflow }, 201);
   });
 
-  app.get('/api/workflows/:id', (c) => {
+  app.get('/api/workflows/:id', async (c) => {
     const id = c.req.param('id');
     const workflow = store.load(id);
     if (!workflow) {
       return c.json({ error: `Workflow not found: ${id}` }, 404);
     }
+    const states = await engine.getBlueprintStatesWithCleanup(workflow);
     return c.json({
       workflow,
-      states: engine.getWorkflowStates(workflow.id),
+      states,
       runs: runs.list(workflow.id, engine.getActiveRunIds(workflow.id)),
     });
   });
@@ -739,7 +778,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       return c.json({ error: `Workflow not found: ${workflowId}` }, 404);
     }
 
-    const body = (await c.req.json().catch(() => ({}))) as { nodeIds?: unknown };
+    const body = (await c.req.json().catch(() => ({}))) as {
+      nodeIds?: unknown;
+      cleanup?: boolean;
+      force?: boolean;
+    };
     const rawIds = Array.isArray(body.nodeIds)
       ? body.nodeIds.filter((id): id is string => typeof id === 'string')
       : [];
@@ -747,6 +790,37 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     const toRemove = collectSubtreesIds(doc, rawIds);
     if (toRemove.size === 0) {
       return c.json({ workflow: doc, deletedIds: [] });
+    }
+
+    if (body.cleanup) {
+      const cleanupRes = await engine.cleanupNodes(doc, {
+        nodeIds: Array.from(toRemove),
+        force: Boolean(body.force),
+      });
+      if (cleanupRes.needsForce && !body.force) {
+        return c.json(
+          {
+            error: '存在未保存改动，需要确认强制清理',
+            needsForce: true,
+            blockedNodes: cleanupRes.blockedNodes,
+            failedNodes: cleanupRes.failedNodes,
+            cleanedNodeIds: cleanupRes.cleanedNodeIds,
+          },
+          409
+        );
+      }
+      if (!cleanupRes.ok && !body.force && cleanupRes.failedNodes.length > 0) {
+        return c.json(
+          {
+            error: cleanupRes.failedNodes[0].error || '资源清理失败',
+            needsForce: false,
+            blockedNodes: cleanupRes.blockedNodes,
+            failedNodes: cleanupRes.failedNodes,
+            cleanedNodeIds: cleanupRes.cleanedNodeIds,
+          },
+          409
+        );
+      }
     }
 
     await Promise.all(
@@ -818,7 +892,42 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       return c.json({ error: `Workflow not found: ${workflowId}` }, 404);
     }
 
+    const cleanup = c.req.query('cleanup') === '1' || c.req.query('cleanup') === 'true';
+    const force = c.req.query('force') === '1' || c.req.query('force') === 'true';
+
     const toRemove = collectSubtreeIds(doc, nodeId);
+
+    if (cleanup) {
+      const cleanupRes = await engine.cleanupNodes(doc, {
+        nodeIds: Array.from(toRemove),
+        force,
+      });
+      if (cleanupRes.needsForce && !force) {
+        return c.json(
+          {
+            error: '存在未保存改动，需要确认强制清理',
+            needsForce: true,
+            blockedNodes: cleanupRes.blockedNodes,
+            failedNodes: cleanupRes.failedNodes,
+            cleanedNodeIds: cleanupRes.cleanedNodeIds,
+          },
+          409
+        );
+      }
+      if (!cleanupRes.ok && !force && cleanupRes.failedNodes.length > 0) {
+        return c.json(
+          {
+            error: cleanupRes.failedNodes[0].error || '资源清理失败',
+            needsForce: false,
+            blockedNodes: cleanupRes.blockedNodes,
+            failedNodes: cleanupRes.failedNodes,
+            cleanedNodeIds: cleanupRes.cleanedNodeIds,
+          },
+          409
+        );
+      }
+    }
+
     await Promise.all(
       Array.from(toRemove).map((id) => engine.stopNode(workflowId, id))
     );
@@ -919,6 +1028,23 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     return c.json({ ok: true });
   });
 
+  app.post('/api/workflows/:id/cleanup', async (c) => {
+    const workflowId = c.req.param('id');
+    const doc = store.load(workflowId);
+    if (!doc) {
+      return c.json({ error: `Workflow not found: ${workflowId}` }, 404);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      force?: boolean;
+      nodeIds?: string[];
+    };
+    const result = await engine.cleanupNodes(doc, {
+      nodeIds: Array.isArray(body.nodeIds) ? body.nodeIds : undefined,
+      force: Boolean(body.force),
+    });
+    return c.json(result);
+  });
+
   // Global Runs Summary API (across all workflows)
   app.get('/api/runs', (c) => {
     const allWorkflows = store.list();
@@ -933,6 +1059,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           workflowName: wf.name,
           name: r.name,
           status: r.status,
+          ...(r.cleanableCount ? { cleanableCount: r.cleanableCount } : {}),
           createdAt: r.createdAt,
           updatedAt: r.updatedAt,
           startedAt: r.startedAt,
@@ -941,7 +1068,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       }
 
       // Include live blueprint (default) execution if any node is currently active
-      const bpStates = Object.values(engine.getWorkflowStates(wf.id));
+      const bpStatesMap = engine.getWorkflowStates(wf.id);
+      const bpStates = Object.values(bpStatesMap);
+      const bpCleanableCount = countCleanableStates(bpStatesMap);
       const activeBp = bpStates.filter(
         (s) => s.status === 'running' || s.status === 'waiting' || s.status === 'ready'
       );
@@ -964,6 +1093,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           name: '编排',
           status: bpStatus,
           isBlueprint: true,
+          ...(bpCleanableCount > 0 ? { cleanableCount: bpCleanableCount } : {}),
           createdAt: startedAt,
           updatedAt,
           startedAt,
@@ -1057,6 +1187,52 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   app.delete('/api/workflows/:id/runs/:runId', async (c) => {
     const workflowId = c.req.param('id');
     const runId = c.req.param('runId');
+    const cleanup = c.req.query('cleanup') === '1' || c.req.query('cleanup') === 'true';
+    const force = c.req.query('force') === '1' || c.req.query('force') === 'true';
+
+    if (cleanup) {
+      const doc = store.load(workflowId);
+      const run = getOrLoadRun(workflowId, runId);
+      if (doc && run) {
+        const cleanupRes = await engine.cleanupRun(doc, runId, {
+          inputs: run.inputs,
+          paramOverridesByNode: run.paramOverridesByNode,
+          force,
+        });
+        run.states = { ...run.states, ...cleanupRes.states };
+        run.status = computeRunStatus(doc, run.states);
+        runs.save(run);
+        broadcast({
+          type: 'run:updated',
+          payload: { workflowId, run: toRunSummary(run) },
+        });
+        if (cleanupRes.needsForce && !force) {
+          return c.json(
+            {
+              error: '存在未保存改动，需要确认强制清理',
+              needsForce: true,
+              blockedNodes: cleanupRes.blockedNodes,
+              failedNodes: cleanupRes.failedNodes,
+              cleanedNodeIds: cleanupRes.cleanedNodeIds,
+            },
+            409
+          );
+        }
+        if (!cleanupRes.ok && !force && cleanupRes.failedNodes.length > 0) {
+          return c.json(
+            {
+              error: cleanupRes.failedNodes[0].error || '资源清理失败',
+              needsForce: false,
+              blockedNodes: cleanupRes.blockedNodes,
+              failedNodes: cleanupRes.failedNodes,
+              cleanedNodeIds: cleanupRes.cleanedNodeIds,
+            },
+            409
+          );
+        }
+      }
+    }
+
     await engine.stopRun(workflowId, runId);
     engine.clearRunStates(workflowId, runId);
     activeRuns.delete(runCacheKey(workflowId, runId));
@@ -1069,6 +1245,41 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       payload: { workflowId, deletedRunId: runId },
     });
     return c.json({ ok: true });
+  });
+
+  app.post('/api/workflows/:id/runs/:runId/cleanup', async (c) => {
+    const workflowId = c.req.param('id');
+    const runId = c.req.param('runId');
+    const doc = store.load(workflowId);
+    if (!doc) {
+      return c.json({ error: `Workflow not found: ${workflowId}` }, 404);
+    }
+    const run = getOrLoadRun(workflowId, runId);
+    if (!run) {
+      return c.json({ error: `Run not found: ${runId}` }, 404);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      force?: boolean;
+      nodeIds?: string[];
+    };
+    const result = await engine.cleanupNodes(doc, {
+      runId: run.id,
+      inputs: run.inputs,
+      paramOverridesByNode: run.paramOverridesByNode,
+      nodeIds: Array.isArray(body.nodeIds) ? body.nodeIds : undefined,
+      force: Boolean(body.force),
+    });
+    run.states = { ...run.states, ...result.states };
+    run.status = computeRunStatus(doc, run.states);
+    if (run.status === 'success' || run.status === 'failed' || run.status === 'stopped') {
+      run.endedAt = run.endedAt || new Date().toISOString();
+    }
+    runs.save(run);
+    broadcast({
+      type: 'run:updated',
+      payload: { workflowId, run: toRunSummary(run) },
+    });
+    return c.json(result);
   });
 
   app.post('/api/workflows/:id/runs/:runId/stop', async (c) => {

@@ -7,6 +7,7 @@ export const EXIT_CODES = {
   OK: 0,
   ERROR: 1,
   INVALID_INPUT: 2,
+  NEEDS_FORCE: 3,
 };
 
 const LOCK_STALE_MS = 60_000;
@@ -43,8 +44,9 @@ remove 选项:
   --repo, --cwd <dir>        可选：Git 仓库目录（默认当前目录）
   --branch, -b <name>        按分支名定位要删除的 worktree
   --path, --dir <dir>        按目录路径定位要删除的 worktree
-  --force, -f                强制删除（存在未提交改动时）
+  --force, -f                强制删除（存在未提交改动或未合并分支时）
   --delete-branch            删除 worktree 后同时删除本地分支
+  --if-exists                worktree 不存在时幂等返回成功
 `;
 }
 
@@ -138,6 +140,7 @@ export function parseArgs(argv) {
     fetch: false,
     force: false,
     deleteBranch: false,
+    ifExists: false,
   };
 
   for (let i = 0; i < args.length; i += 1) {
@@ -183,6 +186,8 @@ export function parseArgs(argv) {
       opts.force = true;
     } else if (token === '--delete-branch') {
       opts.deleteBranch = true;
+    } else if (token === '--if-exists') {
+      opts.ifExists = true;
     } else if (!token.startsWith('-') && subcommand === 'ensure' && !opts.branch) {
       opts.branch = token.trim();
     } else {
@@ -1151,6 +1156,28 @@ export async function runEnsureWorktree(opts, deps) {
     { fs: fsImpl, lockRoot: deps.lockRoot }
   );
 
+  const branchCreated =
+    gitResult.action === 'created' &&
+    (gitResult.branchSource === 'base' || gitResult.branchSource === 'head');
+
+  // Persist created resource metadata immediately so mid-run cancellation during
+  // dependency installation or setup can still reclaim the created worktree.
+  if (gitResult.action === 'created' && deps.contextFile) {
+    try {
+      const earlyContext = {
+        cwd: gitResult.cwd,
+        branch,
+        repoRoot,
+        createdWorktreePath: gitResult.cwd,
+        ...(branchCreated ? { createdWorktreeBranch: 'true' } : {}),
+      };
+      fsImpl.mkdirSync(path.dirname(deps.contextFile), { recursive: true });
+      fsImpl.writeFileSync(deps.contextFile, `${JSON.stringify(earlyContext, null, 2)}\n`, 'utf-8');
+    } catch {
+      // ignore non-fatal context file write errors
+    }
+  }
+
   // Post-worktree steps run OUTSIDE the git metadata lock so parallel sibling worktrees
   // can copy files, install dependencies, and run setup commands concurrently.
   const repoConfig = readWorktreeConfig(gitResult.cwd, repoRoot, fsImpl);
@@ -1198,6 +1225,8 @@ export async function runEnsureWorktree(opts, deps) {
     branch,
     baseBranch: gitResult.baseBranch,
     ...(gitResult.branchSource ? { branchSource: gitResult.branchSource } : {}),
+    ...(gitResult.action === 'created' ? { createdWorktreePath: gitResult.cwd } : {}),
+    ...(branchCreated ? { createdWorktreeBranch: true } : {}),
     repoRoot,
     repoName,
     commit: gitResult.commit,
@@ -1221,6 +1250,37 @@ export async function runListWorktrees(opts, deps) {
   };
 }
 
+async function isBranchSafelyMerged(repoRoot, branch, deps) {
+  const headCheck = await deps.execGit(
+    ['-C', repoRoot, 'merge-base', '--is-ancestor', `refs/heads/${branch}`, 'HEAD'],
+    { allowNonZero: true }
+  );
+  if (headCheck.exitCode === 0) {
+    return true;
+  }
+  const upstreamCheck = await deps.execGit(
+    ['-C', repoRoot, 'rev-parse', '--verify', `refs/heads/${branch}@{upstream}`],
+    { allowNonZero: true }
+  );
+  if (upstreamCheck.exitCode === 0) {
+    const mergedUpstream = await deps.execGit(
+      [
+        '-C',
+        repoRoot,
+        'merge-base',
+        '--is-ancestor',
+        `refs/heads/${branch}`,
+        `refs/heads/${branch}@{upstream}`,
+      ],
+      { allowNonZero: true }
+    );
+    if (mergedUpstream.exitCode === 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export async function runRemoveWorktree(opts, deps) {
   const fsImpl = deps.fs || fs;
   const homeDir = deps.homeDir || os.homedir();
@@ -1235,6 +1295,10 @@ export async function runRemoveWorktree(opts, deps) {
   return withRepoLock(
     gitCommonDir,
     async () => {
+      await deps.execGit(['-C', repoRoot, 'worktree', 'prune'], {
+        allowNonZero: true,
+      });
+
       const listRes = await deps.execGit(['-C', repoRoot, 'worktree', 'list', '--porcelain']);
       const worktrees = parseWorktreeListPorcelain(listRes.stdout);
 
@@ -1247,6 +1311,52 @@ export async function runRemoveWorktree(opts, deps) {
       }
 
       if (!target) {
+        if (opts.ifExists) {
+          let branchDeleted = false;
+          if (opts.deleteBranch && opts.branch) {
+            const localExists = await gitRefExists(repoRoot, `refs/heads/${opts.branch}`, deps);
+            if (localExists) {
+              if (!opts.force) {
+                const merged = await isBranchSafelyMerged(repoRoot, opts.branch, deps);
+                if (!merged) {
+                  const reason = `分支 "${opts.branch}" 存在未合并提交`;
+                  return {
+                    ok: false,
+                    needsForce: true,
+                    dirty: false,
+                    unmergedBranch: true,
+                    branch: opts.branch,
+                    repoRoot,
+                    repoName,
+                    reason,
+                  };
+                }
+              }
+              const delArgs = [
+                '-C',
+                repoRoot,
+                'branch',
+                opts.force ? '-D' : '-d',
+                opts.branch,
+              ];
+              await deps.execGit(delArgs, { forwardStdout: true, forwardStderr: true });
+              branchDeleted = true;
+            }
+          }
+          deps.log?.(
+            `[git-worktree] worktree 已不存在，跳过删除 (${opts.path ? `path=${opts.path}` : `branch=${opts.branch}`})`
+          );
+          return {
+            ok: true,
+            action: 'already_removed',
+            removedPath: '',
+            branch: opts.branch || '',
+            branchDeleted,
+            repoRoot,
+            repoName,
+          };
+        }
+
         throw new Error(
           `未找到匹配的 worktree (${opts.path ? `path=${opts.path}` : `branch=${opts.branch}`})`
         );
@@ -1255,6 +1365,57 @@ export async function runRemoveWorktree(opts, deps) {
       const targetReal = safeRealpath(target.path, fsImpl);
       if (targetReal === safeRealpath(repoRoot, fsImpl)) {
         throw new Error(`不能删除主仓库目录: ${targetReal}`);
+      }
+
+      const targetBranch = target.branch || opts.branch || '';
+
+      // Atomic safety check before mutating anything when not forced
+      if (!opts.force) {
+        let dirtyCount = 0;
+        if (fsImpl.existsSync(targetReal)) {
+          const statusRes = await deps.execGit(['-C', targetReal, 'status', '--porcelain'], {
+            allowNonZero: true,
+          });
+          if (statusRes.exitCode === 0) {
+            const lines = statusRes.stdout
+              .replace(/\r\n/g, '\n')
+              .split('\n')
+              .map((l) => l.trim())
+              .filter(Boolean);
+            dirtyCount = lines.length;
+          }
+        }
+        const dirty = dirtyCount > 0;
+
+        let unmergedBranch = false;
+        if (opts.deleteBranch && targetBranch) {
+          const localExists = await gitRefExists(repoRoot, `refs/heads/${targetBranch}`, deps);
+          if (localExists) {
+            unmergedBranch = !(await isBranchSafelyMerged(repoRoot, targetBranch, deps));
+          }
+        }
+
+        if (dirty || unmergedBranch) {
+          const reason =
+            dirty && unmergedBranch
+              ? `存在 ${dirtyCount} 处未提交改动，且分支 "${targetBranch}" 有未合并提交`
+              : dirty
+                ? `存在 ${dirtyCount} 处未提交改动`
+                : `分支 "${targetBranch}" 存在未合并提交`;
+          deps.log?.(`[git-worktree] 安全检查未通过，需确认强制删除: ${reason}`);
+          return {
+            ok: false,
+            needsForce: true,
+            dirty,
+            dirtyCount,
+            unmergedBranch,
+            path: targetReal,
+            branch: targetBranch,
+            repoRoot,
+            repoName,
+            reason,
+          };
+        }
       }
 
       const removeArgs = ['-C', repoRoot, 'worktree', 'remove'];
@@ -1267,23 +1428,26 @@ export async function runRemoveWorktree(opts, deps) {
       await deps.execGit(removeArgs, { forwardStdout: true, forwardStderr: true });
 
       let branchDeleted = false;
-      if (opts.deleteBranch && target.branch) {
-        const delArgs = [
-          '-C',
-          repoRoot,
-          'branch',
-          opts.force ? '-D' : '-d',
-          target.branch,
-        ];
-        await deps.execGit(delArgs, { forwardStdout: true, forwardStderr: true });
-        branchDeleted = true;
+      if (opts.deleteBranch && targetBranch) {
+        const localExists = await gitRefExists(repoRoot, `refs/heads/${targetBranch}`, deps);
+        if (localExists) {
+          const delArgs = [
+            '-C',
+            repoRoot,
+            'branch',
+            opts.force ? '-D' : '-d',
+            targetBranch,
+          ];
+          await deps.execGit(delArgs, { forwardStdout: true, forwardStderr: true });
+          branchDeleted = true;
+        }
       }
 
       return {
         ok: true,
         action: 'removed',
         removedPath: targetReal,
-        branch: target.branch || opts.branch || '',
+        branch: targetBranch,
         branchDeleted,
         repoRoot,
         repoName,
@@ -1300,7 +1464,8 @@ export async function runCommand(opts, deps) {
   }
   if (opts.subcommand === 'remove') {
     const result = await runRemoveWorktree(opts, deps);
-    return { exitCode: EXIT_CODES.OK, result };
+    const exitCode = result.needsForce ? EXIT_CODES.NEEDS_FORCE : EXIT_CODES.OK;
+    return { exitCode, result };
   }
   const result = await runEnsureWorktree(opts, deps);
   return { exitCode: EXIT_CODES.OK, result };

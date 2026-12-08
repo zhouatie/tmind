@@ -11,7 +11,7 @@ import {
   type Viewport,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
-import { api } from './api';
+import { api, CleanupConflictError } from './api';
 import {
   buildMindmapGraph,
   findNextMindmapNode,
@@ -34,6 +34,8 @@ import {
   writeLayoutDirectionPreference,
 } from './canvas-viewport';
 import type {
+  CleanupBlockedNode,
+  CleanupFailedNode,
   GlobalRunItem,
   InstalledTool,
   NodeRuntimeState,
@@ -54,6 +56,7 @@ import { WorkflowMemoDrawer } from './components/WorkflowMemoDrawer';
 import { RunsSidebar } from './components/RunsSidebar';
 import { ToolsModal } from './components/ToolsModal';
 import { SaveModal } from './components/SaveModal';
+import { CleanupConfirmModal } from './components/CleanupConfirmModal';
 import { WorkflowInputsModal } from './components/WorkflowInputsModal';
 import { StartRunModal } from './components/StartRunModal';
 import { Dropdown, type DropdownOption } from './components/Dropdown';
@@ -182,6 +185,15 @@ const WorkspaceCanvas: React.FC = () => {
   const [editingNode, setEditingNode] = useState<EditingNodeState | null>(null);
   const [showToolsModal, setShowToolsModal] = useState(false);
   const [showSaveModal, setShowSaveModal] = useState(false);
+  const [cleanupConfirm, setCleanupConfirm] = useState<{
+    title: string;
+    blockedNodes: CleanupBlockedNode[];
+    failedNodes: CleanupFailedNode[];
+    confirmLabel: string;
+    skipLabel?: string;
+    onConfirmForce?: () => Promise<void>;
+    onSkipCleanup?: () => Promise<void>;
+  } | null>(null);
   const [showInputsModal, setShowInputsModal] = useState(false);
   const [showMemoDrawer, setShowMemoDrawer] = useState(false);
   const [showStartRunModal, setShowStartRunModal] = useState(false);
@@ -986,11 +998,70 @@ const WorkspaceCanvas: React.FC = () => {
     }
   }, []);
 
-  const handleDeleteNode = useCallback(async (nodeId: string) => {
-    if (!activeWorkflowIdRef.current) return;
-    const res = await api.deleteNode(activeWorkflowIdRef.current, nodeId);
-    setActiveWorkflow(res.workflow);
-    const remainingIds = new Set(res.workflow.nodes.map((n) => n.id));
+  const executeCleanup = useCallback(
+    async (
+      wfId: string,
+      runId: string | null,
+      options: { nodeIds?: string[]; force?: boolean } = {}
+    ) => {
+      const res = runId
+        ? await api.cleanupRun(wfId, runId, options)
+        : await api.cleanupWorkflow(wfId, options);
+
+      if (wfId === activeWorkflowIdRef.current) {
+        if (runId && activeRunIdRef.current === runId) {
+          setActiveRun((prev) =>
+            prev ? { ...prev, states: { ...prev.states, ...res.states } } : prev
+          );
+        } else if (!runId) {
+          setBlueprintStates((prev) => ({ ...prev, ...res.states }));
+        }
+      }
+      void loadGlobalRuns();
+
+      if (res.needsForce && !options.force) {
+        setCleanupConfirm({
+          title: '确认强制清理',
+          blockedNodes: res.blockedNodes,
+          failedNodes: res.failedNodes,
+          confirmLabel: '强制清理',
+          onConfirmForce: () => executeCleanup(wfId, runId, { ...options, force: true }),
+        });
+        return;
+      }
+
+      if (res.failedNodes.length > 0) {
+        showToast(res.failedNodes[0].error || '清理失败');
+        return;
+      }
+
+      if (res.cleanedNodeIds.length > 0) {
+        showToast(`已清理 ${res.cleanedNodeIds.length} 项`);
+      } else {
+        showToast('已清理');
+      }
+    },
+    [loadGlobalRuns, showToast]
+  );
+
+  const handleCleanupActive = useCallback(async () => {
+    const wfId = activeWorkflowIdRef.current;
+    if (!wfId) return;
+    await executeCleanup(wfId, activeRunIdRef.current);
+  }, [executeCleanup]);
+
+  const handleCleanupNode = useCallback(
+    async (nodeId: string) => {
+      const wfId = activeWorkflowIdRef.current;
+      if (!wfId) return;
+      await executeCleanup(wfId, activeRunIdRef.current, { nodeIds: [nodeId] });
+    },
+    [executeCleanup]
+  );
+
+  const applyDeletedWorkflow = useCallback((workflow: WorkflowDocument) => {
+    setActiveWorkflow(workflow);
+    const remainingIds = new Set(workflow.nodes.map((n) => n.id));
     setSelectedNodeIds((prev) => {
       const next = new Set<string>();
       for (const id of prev) {
@@ -1000,24 +1071,90 @@ const WorkspaceCanvas: React.FC = () => {
     });
   }, []);
 
+  const handleDeleteNode = useCallback(
+    async (nodeId: string) => {
+      const wfId = activeWorkflowIdRef.current;
+      if (!wfId) return;
+      try {
+        const res = await api.deleteNode(wfId, nodeId, { cleanup: true, force: false });
+        applyDeletedWorkflow(res.workflow);
+      } catch (err) {
+        if (err instanceof CleanupConflictError) {
+          setCleanupConfirm({
+            title: err.needsForce ? '确认强制清理' : '清理失败',
+            blockedNodes: err.blockedNodes,
+            failedNodes: err.failedNodes,
+            confirmLabel: '强制清理并删除',
+            skipLabel: '仅删除节点',
+            onConfirmForce: err.needsForce
+              ? async () => {
+                  const res = await api.deleteNode(wfId, nodeId, { cleanup: true, force: true });
+                  applyDeletedWorkflow(res.workflow);
+                }
+              : undefined,
+            onSkipCleanup: async () => {
+              const res = await api.deleteNode(wfId, nodeId, { cleanup: false });
+              applyDeletedWorkflow(res.workflow);
+            },
+          });
+          return;
+        }
+        showToast(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [applyDeletedWorkflow, showToast]
+  );
+
   const handleBatchDeleteNodes = useCallback(
     async (nodeIds: Iterable<string>) => {
       const wfId = activeWorkflowIdRef.current;
       if (!wfId) return;
       const ids = Array.from(nodeIds).filter((id) => id !== 'root');
       if (ids.length === 0) return;
-      const res = await api.batchDeleteNodes(wfId, ids);
-      setActiveWorkflow(res.workflow);
-      const deletedSet = new Set(res.deletedIds);
-      setSelectedNodeIds((prev) => {
-        const next = new Set<string>();
-        for (const id of prev) {
-          if (!deletedSet.has(id)) next.add(id);
+
+      const applyBatchRes = (res: { workflow: WorkflowDocument; deletedIds: string[] }) => {
+        setActiveWorkflow(res.workflow);
+        const deletedSet = new Set(res.deletedIds);
+        setSelectedNodeIds((prev) => {
+          const next = new Set<string>();
+          for (const id of prev) {
+            if (!deletedSet.has(id)) next.add(id);
+          }
+          return next;
+        });
+        if (res.deletedIds.length > 0) {
+          showToast(`已删除 ${res.deletedIds.length} 个节点`);
         }
-        return next;
-      });
-      if (res.deletedIds.length > 0) {
-        showToast(`已删除 ${res.deletedIds.length} 个节点`);
+      };
+
+      try {
+        const res = await api.batchDeleteNodes(wfId, ids, { cleanup: true, force: false });
+        applyBatchRes(res);
+      } catch (err) {
+        if (err instanceof CleanupConflictError) {
+          setCleanupConfirm({
+            title: err.needsForce ? '确认强制清理' : '清理失败',
+            blockedNodes: err.blockedNodes,
+            failedNodes: err.failedNodes,
+            confirmLabel: '强制清理并删除',
+            skipLabel: '仅删除节点',
+            onConfirmForce: err.needsForce
+              ? async () => {
+                  const res = await api.batchDeleteNodes(wfId, ids, {
+                    cleanup: true,
+                    force: true,
+                  });
+                  applyBatchRes(res);
+                }
+              : undefined,
+            onSkipCleanup: async () => {
+              const res = await api.batchDeleteNodes(wfId, ids, { cleanup: false });
+              applyBatchRes(res);
+            },
+          });
+          return;
+        }
+        showToast(err instanceof Error ? err.message : String(err));
       }
     },
     [showToast]
@@ -1180,18 +1317,56 @@ const WorkspaceCanvas: React.FC = () => {
     [loadRunDetail]
   );
 
-  const handleDeleteRunOption = useCallback(async (opt: DropdownOption) => {
-    const wfId = activeWorkflowIdRef.current;
-    if (!wfId || opt.value === BLUEPRINT_VIEW_VALUE) return;
-    await api.deleteRun(wfId, opt.value);
-    setRuns((prev) => prev.filter((r) => r.id !== opt.value));
-    setGlobalRuns((prev) => removeGlobalRun(prev, wfId, opt.value));
-    if (activeRunIdRef.current === opt.value) {
-      setActiveRunId(null);
-      activeRunIdRef.current = null;
-      setActiveRun(null);
-    }
-  }, []);
+  const performDeleteRun = useCallback(
+    async (wfId: string, runId: string, options: { cleanup?: boolean; force?: boolean }) => {
+      await api.deleteRun(wfId, runId, options);
+      setGlobalRuns((prev) => removeGlobalRun(prev, wfId, runId));
+      if (wfId === activeWorkflowIdRef.current) {
+        setRuns((prev) => prev.filter((r) => r.id !== runId));
+        if (activeRunIdRef.current === runId) {
+          setActiveRunId(null);
+          activeRunIdRef.current = null;
+          setActiveRun(null);
+        }
+      }
+    },
+    []
+  );
+
+  const deleteRunWithCleanup = useCallback(
+    async (wfId: string, runId: string) => {
+      try {
+        await performDeleteRun(wfId, runId, { cleanup: true, force: false });
+      } catch (err) {
+        if (err instanceof CleanupConflictError) {
+          void loadGlobalRuns();
+          setCleanupConfirm({
+            title: err.needsForce ? '确认强制清理' : '清理失败',
+            blockedNodes: err.blockedNodes,
+            failedNodes: err.failedNodes,
+            confirmLabel: '强制清理并删除',
+            skipLabel: '仅删除轮次',
+            onConfirmForce: err.needsForce
+              ? () => performDeleteRun(wfId, runId, { cleanup: true, force: true })
+              : undefined,
+            onSkipCleanup: () => performDeleteRun(wfId, runId, { cleanup: false }),
+          });
+          return;
+        }
+        showToast(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [loadGlobalRuns, performDeleteRun, showToast]
+  );
+
+  const handleDeleteRunOption = useCallback(
+    async (opt: DropdownOption) => {
+      const wfId = activeWorkflowIdRef.current;
+      if (!wfId || opt.value === BLUEPRINT_VIEW_VALUE) return;
+      await deleteRunWithCleanup(wfId, opt.value);
+    },
+    [deleteRunWithCleanup]
+  );
 
   const handleToggleSidebar = useCallback(() => {
     setSidebarOpen((prev) => !prev);
@@ -1258,19 +1433,20 @@ const WorkspaceCanvas: React.FC = () => {
     [loadGlobalRuns]
   );
 
-  const handleDeleteGlobalRun = useCallback(async (item: GlobalRunItem) => {
-    if (item.isBlueprint) return;
-    await api.deleteRun(item.workflowId, item.id);
-    setGlobalRuns((prev) => removeGlobalRun(prev, item.workflowId, item.id));
-    if (item.workflowId === activeWorkflowIdRef.current) {
-      setRuns((prev) => prev.filter((r) => r.id !== item.id));
-      if (activeRunIdRef.current === item.id) {
-        setActiveRunId(null);
-        activeRunIdRef.current = null;
-        setActiveRun(null);
-      }
-    }
-  }, []);
+  const handleCleanupGlobalRun = useCallback(
+    async (item: GlobalRunItem) => {
+      await executeCleanup(item.workflowId, item.isBlueprint ? null : item.id);
+    },
+    [executeCleanup]
+  );
+
+  const handleDeleteGlobalRun = useCallback(
+    async (item: GlobalRunItem) => {
+      if (item.isBlueprint) return;
+      await deleteRunWithCleanup(item.workflowId, item.id);
+    },
+    [deleteRunWithCleanup]
+  );
 
   const ensureNodeVisible = useCallback(
     (nodeId: string, willShowDrawer: boolean, duration = 180) => {
@@ -2022,6 +2198,22 @@ const WorkspaceCanvas: React.FC = () => {
     [states]
   );
 
+  const cleanableCount = useMemo(
+    () =>
+      Object.values(states).filter(
+        (s) =>
+          s.cleanupStatus === 'pending' ||
+          s.cleanupStatus === 'needs_force' ||
+          s.cleanupStatus === 'failed'
+      ).length,
+    [states]
+  );
+
+  const anyCleaning = useMemo(
+    () => Object.values(states).some((s) => s.cleanupStatus === 'cleaning'),
+    [states]
+  );
+
   const waitingNodeIds = useMemo(() => {
     if (!activeWorkflow) return [] as string[];
     return activeWorkflow.nodes
@@ -2081,6 +2273,7 @@ const WorkspaceCanvas: React.FC = () => {
           editingNode ||
           showToolsModal ||
           showSaveModal ||
+          cleanupConfirm ||
           showInputsModal ||
           showStartRunModal ||
           showNewWorkflowModal ||
@@ -2286,6 +2479,7 @@ const WorkspaceCanvas: React.FC = () => {
           editingNode ||
           showToolsModal ||
           showSaveModal ||
+          cleanupConfirm ||
           showInputsModal ||
           showStartRunModal ||
           showNewWorkflowModal ||
@@ -2331,6 +2525,7 @@ const WorkspaceCanvas: React.FC = () => {
     editingNode,
     showToolsModal,
     showSaveModal,
+    cleanupConfirm,
     showInputsModal,
     showMemoDrawer,
     showStartRunModal,
@@ -2471,6 +2666,7 @@ const WorkspaceCanvas: React.FC = () => {
         activeRunId={activeRunId}
         onSelectRun={(item) => void handleSelectGlobalRun(item)}
         onStopRun={(item) => void handleStopGlobalRun(item)}
+        onCleanupRun={(item) => void handleCleanupGlobalRun(item)}
         onDeleteRun={(item) => void handleDeleteGlobalRun(item)}
         onTogglePin={handleToggleSidebarPin}
         onClose={() => setSidebarOpen(false)}
@@ -2623,6 +2819,18 @@ const WorkspaceCanvas: React.FC = () => {
             >
               <Icon name="stop" />
               <span>停止</span>
+            </button>
+          )}
+
+          {(cleanableCount > 0 || anyCleaning) && activeWorkflow && (
+            <button
+              type="button"
+              className="icon-btn"
+              disabled={anyCleaning}
+              onClick={() => void handleCleanupActive()}
+            >
+              <Icon name="cleanup" />
+              <span>{anyCleaning ? '清理中…' : '清理'}</span>
             </button>
           )}
 
@@ -2963,6 +3171,7 @@ const WorkspaceCanvas: React.FC = () => {
               onRun={() => void handleRunNode(selectedNode.id)}
               onContinue={() => void handleContinueNode(selectedNode.id)}
               onStop={() => void handleStopNode(selectedNode.id)}
+              onCleanup={() => void handleCleanupNode(selectedNode.id)}
               onOpenExternal={handleOpenExternal}
               onFollowUp={(input) => handleFollowUpNode(selectedNode.id, input)}
               onClose={clearSelection}
@@ -2998,6 +3207,19 @@ const WorkspaceCanvas: React.FC = () => {
           onSaveAsWorkflow={handleSaveAsNewWorkflow}
           onSaveAsTemplate={handleSaveAsTemplate}
           onClose={() => setShowSaveModal(false)}
+        />
+      )}
+
+      {cleanupConfirm && (
+        <CleanupConfirmModal
+          title={cleanupConfirm.title}
+          blockedNodes={cleanupConfirm.blockedNodes}
+          failedNodes={cleanupConfirm.failedNodes}
+          confirmLabel={cleanupConfirm.confirmLabel}
+          skipLabel={cleanupConfirm.skipLabel}
+          onConfirmForce={cleanupConfirm.onConfirmForce}
+          onSkipCleanup={cleanupConfirm.onSkipCleanup}
+          onClose={() => setCleanupConfirm(null)}
         />
       )}
 

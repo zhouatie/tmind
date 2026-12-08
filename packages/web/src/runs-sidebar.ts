@@ -135,6 +135,7 @@ export function upsertGlobalRun(
     workflowName,
     name: run.name,
     status: run.status,
+    ...(run.cleanableCount ? { cleanableCount: run.cleanableCount } : {}),
     createdAt: run.createdAt,
     updatedAt: run.updatedAt,
     startedAt: run.startedAt,

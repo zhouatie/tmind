@@ -2714,12 +2714,19 @@ button {
   transition: opacity 120ms ease;
 }
 
-.runs-sidebar-item-action {
+.runs-sidebar-item-action,
+.runs-sidebar-item-actions {
   position: absolute;
   right: 0;
   opacity: 0;
   pointer-events: none;
   transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.runs-sidebar-item-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .runs-sidebar-item.has-hover-action:hover .runs-sidebar-item-status,
@@ -2730,7 +2737,9 @@ button {
 }
 
 .runs-sidebar-item.has-hover-action:hover .runs-sidebar-item-action,
-.runs-sidebar-item.has-hover-action:focus-within .runs-sidebar-item-action {
+.runs-sidebar-item.has-hover-action:focus-within .runs-sidebar-item-action,
+.runs-sidebar-item.has-hover-action:hover .runs-sidebar-item-actions,
+.runs-sidebar-item.has-hover-action:focus-within .runs-sidebar-item-actions {
   opacity: 1;
   pointer-events: auto;
 }
@@ -2950,4 +2959,38 @@ button {
 
 .root-drawer-memo .memo-view:hover {
   color: var(--text-primary);
+}
+
+.cleanup-confirm-panel {
+  width: min(460px, calc(100vw - 32px));
+}
+
+.cleanup-confirm-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  margin-bottom: 24px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.cleanup-confirm-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cleanup-confirm-name {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text-primary);
+  word-break: break-word;
+}
+
+.cleanup-confirm-reason {
+  font-size: 14px;
+  font-weight: 400;
+  color: var(--text-secondary);
+  line-height: 1.5;
+  word-break: break-word;
 }

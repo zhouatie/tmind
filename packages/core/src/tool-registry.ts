@@ -51,6 +51,50 @@ export function validateToolManifest(raw: unknown): ToolManifest {
     };
   }
 
+  let cleanup: ToolManifest['cleanup'];
+  if (obj.cleanup !== undefined) {
+    if (!obj.cleanup || typeof obj.cleanup !== 'object' || Array.isArray(obj.cleanup)) {
+      throw new Error(`Tool "${obj.id}" "cleanup" must be an object`);
+    }
+    const rawCleanup = obj.cleanup as Record<string, unknown>;
+    if (typeof rawCleanup.command !== 'string' || !rawCleanup.command.trim()) {
+      throw new Error(`Tool "${obj.id}" "cleanup" requires a non-empty "command"`);
+    }
+    const requiresContext = Array.isArray(rawCleanup.requiresContext)
+      ? rawCleanup.requiresContext.filter(
+          (x): x is string => typeof x === 'string' && x.trim().length > 0
+        )
+      : [];
+    if (requiresContext.length === 0) {
+      throw new Error(`Tool "${obj.id}" "cleanup" requires a non-empty "requiresContext" array`);
+    }
+    const confirmForceExitCodes = Array.isArray(rawCleanup.confirmForceExitCodes)
+      ? rawCleanup.confirmForceExitCodes.filter(
+          (x): x is number => typeof x === 'number' && Number.isInteger(x) && x > 0
+        )
+      : undefined;
+    cleanup = {
+      command: rawCleanup.command,
+      forceCommand:
+        typeof rawCleanup.forceCommand === 'string' && rawCleanup.forceCommand.trim()
+          ? rawCleanup.forceCommand
+          : undefined,
+      requiresContext,
+      cwd:
+        typeof rawCleanup.cwd === 'string' && rawCleanup.cwd.trim()
+          ? rawCleanup.cwd.trim()
+          : undefined,
+      resourceLabel:
+        typeof rawCleanup.resourceLabel === 'string' && rawCleanup.resourceLabel.trim()
+          ? rawCleanup.resourceLabel.trim()
+          : undefined,
+      confirmForceExitCodes:
+        confirmForceExitCodes && confirmForceExitCodes.length > 0
+          ? confirmForceExitCodes
+          : undefined,
+    };
+  }
+
   const awaitInputExitCodes = Array.isArray(obj.awaitInputExitCodes)
     ? obj.awaitInputExitCodes.filter(
         (x): x is number => typeof x === 'number' && Number.isInteger(x) && x > 0
@@ -86,6 +130,7 @@ export function validateToolManifest(raw: unknown): ToolManifest {
     awaitInputExitCodes:
       awaitInputExitCodes && awaitInputExitCodes.length > 0 ? awaitInputExitCodes : undefined,
     followUp,
+    cleanup,
     readyPattern: typeof obj.readyPattern === 'string' ? obj.readyPattern : undefined,
     readyTimeoutMs: typeof obj.readyTimeoutMs === 'number' ? obj.readyTimeoutMs : undefined,
     checkCommand: typeof obj.checkCommand === 'string' ? obj.checkCommand : undefined,
