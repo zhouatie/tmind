@@ -1,0 +1,124 @@
+export interface KeyEventLike {
+  key: string;
+  metaKey: boolean;
+  ctrlKey: boolean;
+  shiftKey: boolean;
+  altKey: boolean;
+  isComposing?: boolean;
+  repeat?: boolean;
+}
+
+export interface TargetElementLike {
+  closest?: (selector: string) => unknown;
+  isContentEditable?: boolean;
+}
+
+export type CanvasShortcutAction = 'new-run' | 'execute-selected' | null;
+
+export interface CanvasShortcutContext {
+  hasActiveWorkflow: boolean;
+  hasBlockingOverlay: boolean;
+  hasOpenDropdown: boolean;
+  isEditable: boolean;
+  selectedNodeKind: 'root' | 'tool' | null;
+}
+
+const EDITABLE_SELECTOR =
+  'input, textarea, select, [contenteditable="true"], [contenteditable=""]';
+const TOPBAR_OR_POPOVER_SELECTOR = '.topbar, .dropdown-menu, [role="combobox"]';
+
+export const NEW_RUN_ARIA_KEYSHORTCUTS = 'Meta+Shift+Enter Control+Shift+Enter';
+export const EXECUTE_ARIA_KEYSHORTCUTS = 'Meta+Enter Control+Enter';
+
+export function isMacPlatform(
+  platform: string = typeof navigator !== 'undefined'
+    ? navigator.platform || navigator.userAgent || ''
+    : ''
+): boolean {
+  return /mac|iphone|ipad|ipod/i.test(platform);
+}
+
+export function getNewRunShortcutLabel(isMac = isMacPlatform()): string {
+  return isMac ? '⌘⇧↵' : 'Ctrl+Shift+Enter';
+}
+
+export function getExecuteShortcutLabel(isMac = isMacPlatform()): string {
+  return isMac ? '⌘↵' : 'Ctrl+Enter';
+}
+
+export function isEditableTarget(target: TargetElementLike | null | undefined): boolean {
+  if (!target) return false;
+  if (target.isContentEditable) return true;
+  return Boolean(target.closest?.(EDITABLE_SELECTOR));
+}
+
+export function isTopbarOrPopoverTarget(target: TargetElementLike | null | undefined): boolean {
+  if (!target) return false;
+  return Boolean(target.closest?.(TOPBAR_OR_POPOVER_SELECTOR));
+}
+
+/**
+ * Global shortcut to always trigger a new workflow run ("新一轮"):
+ * Cmd + Shift + Enter (macOS) / Ctrl + Shift + Enter (Windows / Linux).
+ */
+export function isNewRunShortcut(e: KeyEventLike): boolean {
+  return (
+    !e.isComposing &&
+    !e.repeat &&
+    e.key === 'Enter' &&
+    (e.metaKey || e.ctrlKey) &&
+    e.shiftKey &&
+    !e.altKey
+  );
+}
+
+/**
+ * Contextual execute shortcut:
+ * Cmd + Enter (macOS) / Ctrl + Enter (Windows / Linux).
+ */
+export function isExecuteShortcut(e: KeyEventLike): boolean {
+  return (
+    !e.isComposing &&
+    !e.repeat &&
+    e.key === 'Enter' &&
+    (e.metaKey || e.ctrlKey) &&
+    !e.shiftKey &&
+    !e.altKey
+  );
+}
+
+/**
+ * Modal confirm shortcut inside StartRunModal:
+ * Cmd/Ctrl + Enter (with or without Shift).
+ */
+export function isModalSubmitShortcut(e: KeyEventLike): boolean {
+  return (
+    !e.isComposing &&
+    !e.repeat &&
+    e.key === 'Enter' &&
+    (e.metaKey || e.ctrlKey) &&
+    !e.altKey
+  );
+}
+
+export function resolveCanvasShortcutAction(
+  e: KeyEventLike,
+  ctx: CanvasShortcutContext
+): CanvasShortcutAction {
+  if (!ctx.hasActiveWorkflow || ctx.hasBlockingOverlay || ctx.hasOpenDropdown) {
+    return null;
+  }
+
+  if (isNewRunShortcut(e)) {
+    return 'new-run';
+  }
+
+  if (!ctx.isEditable && isExecuteShortcut(e)) {
+    if (!ctx.selectedNodeKind || ctx.selectedNodeKind === 'root') {
+      return 'new-run';
+    }
+    return 'execute-selected';
+  }
+
+  return null;
+}

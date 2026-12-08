@@ -1,7 +1,12 @@
-import React, { useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import type { ToolParamField } from '../types';
 import type { MissingNodeParamItem } from '../workflow-inputs';
+import {
+  EXECUTE_ARIA_KEYSHORTCUTS,
+  getExecuteShortcutLabel,
+  isModalSubmitShortcut,
+} from '../shortcuts';
 import { Dropdown } from './Dropdown';
 import { Icon } from './Icon';
 
@@ -62,6 +67,8 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
   const [pickingKey, setPickingKey] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const executeShortcutLabel = useMemo(() => getExecuteShortcutLabel(), []);
+  const submitFormRef = useRef<() => Promise<void>>(async () => {});
 
   const setField = (key: string, val: unknown) => {
     setValues((prev) => ({ ...prev, [key]: val }));
@@ -91,8 +98,8 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
     }
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const submitForm = async () => {
+    if (submitting) return;
     for (const f of inputs) {
       if (f.required) {
         const val = values[f.key];
@@ -131,6 +138,36 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
       setSubmitting(false);
     }
   };
+
+  submitFormRef.current = submitForm;
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void submitForm();
+  };
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing || document.querySelector('.dropdown-menu')) {
+        return;
+      }
+      if (e.key === 'Escape') {
+        if (submitting) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onCancel();
+        return;
+      }
+      if (isModalSubmitShortcut(e)) {
+        if (submitting) return;
+        e.preventDefault();
+        e.stopPropagation();
+        void submitFormRef.current();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => window.removeEventListener('keydown', handleKeyDown, true);
+  }, [onCancel, submitting]);
 
   const renderControl = (
     id: string,
@@ -303,7 +340,13 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
             <button type="button" className="icon-btn" onClick={onCancel}>
               取消
             </button>
-            <button type="submit" className="primary-btn" disabled={submitting}>
+            <button
+              type="submit"
+              className="primary-btn"
+              title={`开始 (${executeShortcutLabel})`}
+              aria-keyshortcuts={EXECUTE_ARIA_KEYSHORTCUTS}
+              disabled={submitting}
+            >
               <Icon name="play" color="#FFFFFF" />
               <span>开始</span>
             </button>

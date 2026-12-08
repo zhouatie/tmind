@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import type {
   ToolManifest,
   ToolParamField,
@@ -11,6 +11,7 @@ import {
   type MissingNodeParamItem,
   type WorkflowRequiredInputs,
 } from '../workflow-inputs';
+import { getNewRunShortcutLabel, NEW_RUN_ARIA_KEYSHORTCUTS } from '../shortcuts';
 import { Icon } from './Icon';
 
 export interface WorkflowInputsDrawerProps {
@@ -42,6 +43,7 @@ export const WorkflowInputsDrawer: React.FC<WorkflowInputsDrawerProps> = ({
 }) => {
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const newRunShortcutLabel = useMemo(() => getNewRunShortcutLabel(), []);
 
   const nodeById = new Map(workflow.nodes.map((n) => [n.id, n]));
 
@@ -147,7 +149,8 @@ export const WorkflowInputsDrawer: React.FC<WorkflowInputsDrawerProps> = ({
           <button
             type="button"
             className="node-action-btn accent"
-            title={runActionLabel}
+            title={`${runActionLabel} (${newRunShortcutLabel})`}
+            aria-keyshortcuts={NEW_RUN_ARIA_KEYSHORTCUTS}
             onClick={onStartRun}
           >
             <Icon name="play" color="#0071E3" />
@@ -304,7 +307,13 @@ export const WorkflowInputsDrawer: React.FC<WorkflowInputsDrawerProps> = ({
             <span>配置输入</span>
           </button>
         )}
-        <button type="button" className="primary-btn" onClick={onStartRun}>
+        <button
+          type="button"
+          className="primary-btn"
+          title={`${runActionLabel} (${newRunShortcutLabel})`}
+          aria-keyshortcuts={NEW_RUN_ARIA_KEYSHORTCUTS}
+          onClick={onStartRun}
+        >
           <Icon name="play" color="#FFFFFF" />
           <span>{runActionLabel}</span>
         </button>

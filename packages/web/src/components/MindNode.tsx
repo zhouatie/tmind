@@ -1,6 +1,7 @@
 import React from 'react';
 import { Handle, Position, type NodeProps, type Node } from '@xyflow/react';
 import type { MindNodeData } from '../layout';
+import { getNewRunShortcutLabel, NEW_RUN_ARIA_KEYSHORTCUTS } from '../shortcuts';
 import { Icon } from './Icon';
 
 export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, selected }) => {
@@ -108,7 +109,8 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
             <button
               type="button"
               className="node-action-btn accent"
-              title="开始新一轮"
+              title={`开始新一轮 (${getNewRunShortcutLabel()})`}
+              aria-keyshortcuts={NEW_RUN_ARIA_KEYSHORTCUTS}
               onClick={(e) => {
                 e.stopPropagation();
                 onStartRun();

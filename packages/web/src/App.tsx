@@ -43,6 +43,13 @@ import {
   suggestInputKey,
   type MissingNodeParamItem,
 } from './workflow-inputs';
+import {
+  getNewRunShortcutLabel,
+  isEditableTarget,
+  isTopbarOrPopoverTarget,
+  NEW_RUN_ARIA_KEYSHORTCUTS,
+  resolveCanvasShortcutAction,
+} from './shortcuts';
 
 const nodeTypes = {
   mindNode: MindNode,
@@ -105,9 +112,12 @@ const WorkspaceCanvas: React.FC = () => {
   const activeRunIdRef = useRef<string | null>(null);
   activeRunIdRef.current = activeRunId;
   const deletingWorkflowIdRef = useRef<string | null>(null);
+  const startingRunRef = useRef(false);
   const hoveredNodeIdRef = useRef<string | null>(null);
   const lastVisitedChildByParentRef = useRef<Map<string, string>>(new Map());
   const measuredByIdRef = useRef<Map<string, { width: number; height: number }>>(new Map());
+
+  const newRunShortcutLabel = useMemo(() => getNewRunShortcutLabel(), []);
 
   const states = useMemo<Record<string, NodeRuntimeState>>(
     () => (activeRunId ? activeRun?.states || {} : blueprintStates),
@@ -368,36 +378,41 @@ const WorkspaceCanvas: React.FC = () => {
       } = {}
     ) => {
       const wfId = activeWorkflowIdRef.current;
-      if (!wfId) return;
-      const res = await api.createRun(wfId, {
-        name: payload.name,
-        inputs: payload.inputs,
-        paramOverridesByNode: payload.paramOverridesByNode,
-        start: true,
-      });
-      setRuns((prev) => {
-        const filtered = prev.filter((r) => r.id !== res.run.id);
-        return [
-          {
-            id: res.run.id,
-            workflowId: res.run.workflowId,
-            name: res.run.name,
-            status: res.run.status,
-            inputs: res.run.inputs,
-            ...(res.run.paramOverridesByNode
-              ? { paramOverridesByNode: res.run.paramOverridesByNode }
-              : {}),
-            createdAt: res.run.createdAt,
-            updatedAt: res.run.updatedAt,
-            startedAt: res.run.startedAt,
-            endedAt: res.run.endedAt,
-          },
-          ...filtered,
-        ];
-      });
-      setActiveRunId(res.run.id);
-      activeRunIdRef.current = res.run.id;
-      setActiveRun(res.run);
+      if (!wfId || startingRunRef.current) return;
+      startingRunRef.current = true;
+      try {
+        const res = await api.createRun(wfId, {
+          name: payload.name,
+          inputs: payload.inputs,
+          paramOverridesByNode: payload.paramOverridesByNode,
+          start: true,
+        });
+        setRuns((prev) => {
+          const filtered = prev.filter((r) => r.id !== res.run.id);
+          return [
+            {
+              id: res.run.id,
+              workflowId: res.run.workflowId,
+              name: res.run.name,
+              status: res.run.status,
+              inputs: res.run.inputs,
+              ...(res.run.paramOverridesByNode
+                ? { paramOverridesByNode: res.run.paramOverridesByNode }
+                : {}),
+              createdAt: res.run.createdAt,
+              updatedAt: res.run.updatedAt,
+              startedAt: res.run.startedAt,
+              endedAt: res.run.endedAt,
+            },
+            ...filtered,
+          ];
+        });
+        setActiveRunId(res.run.id);
+        activeRunIdRef.current = res.run.id;
+        setActiveRun(res.run);
+      } finally {
+        startingRunRef.current = false;
+      }
     },
     []
   );
@@ -971,46 +986,53 @@ const WorkspaceCanvas: React.FC = () => {
       if (e.isComposing) {
         return;
       }
-      if (
-        !activeWorkflow ||
+      const hasBlockingOverlay = Boolean(
         contextMenu ||
-        pendingTool ||
-        editingNode ||
-        showToolsModal ||
-        showSaveModal ||
-        showInputsModal ||
-        showStartRunModal ||
-        showNewWorkflowModal ||
-        deletingWorkflow
-      ) {
+          pendingTool ||
+          editingNode ||
+          showToolsModal ||
+          showSaveModal ||
+          showInputsModal ||
+          showStartRunModal ||
+          showNewWorkflowModal ||
+          deletingWorkflow
+      );
+      if (!activeWorkflow || hasBlockingOverlay) {
         return;
       }
 
       const targetEl = e.target as HTMLElement | null;
-      if (
-        document.querySelector('.dropdown-menu') ||
-        (targetEl &&
-          (targetEl.closest('input, textarea, select, [contenteditable="true"]') ||
-            targetEl.closest('.topbar, .dropdown-menu, [role="combobox"]')))
-      ) {
+      const hasOpenDropdown = Boolean(document.querySelector('.dropdown-menu'));
+      const isEditable = isEditableTarget(targetEl);
+
+      const shortcutAction = resolveCanvasShortcutAction(e, {
+        hasActiveWorkflow: Boolean(activeWorkflow),
+        hasBlockingOverlay,
+        hasOpenDropdown,
+        isEditable,
+        selectedNodeKind: selectedNode?.kind ?? null,
+      });
+
+      if (shortcutAction === 'new-run') {
+        e.preventDefault();
+        e.stopPropagation();
+        handleTriggerNewRun();
         return;
       }
 
-      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
-        if (!selectedNode) return;
+      if (shortcutAction === 'execute-selected' && selectedNode) {
         e.preventDefault();
         e.stopPropagation();
-
-        if (selectedNode.kind === 'root') {
-          handleTriggerNewRun();
-        } else {
-          const st = states[selectedNode.id]?.status;
-          if (st === 'waiting') {
-            void handleContinueNode(selectedNode.id);
-          } else if (st !== 'running' && st !== 'ready') {
-            void handleRunNode(selectedNode.id);
-          }
+        const st = states[selectedNode.id]?.status;
+        if (st === 'waiting') {
+          void handleContinueNode(selectedNode.id);
+        } else if (st !== 'running' && st !== 'ready') {
+          void handleRunNode(selectedNode.id);
         }
+        return;
+      }
+
+      if (hasOpenDropdown || isEditable || isTopbarOrPopoverTarget(targetEl)) {
         return;
       }
 
@@ -1317,6 +1339,8 @@ const WorkspaceCanvas: React.FC = () => {
             <button
               type="button"
               className="icon-btn"
+              title={`${runActionLabel} (${newRunShortcutLabel})`}
+              aria-keyshortcuts={NEW_RUN_ARIA_KEYSHORTCUTS}
               onClick={handleTriggerNewRun}
             >
               <Icon name="play" />
@@ -1338,6 +1362,8 @@ const WorkspaceCanvas: React.FC = () => {
               <button
                 type="button"
                 className="primary-btn"
+                title={`${runActionLabel} (${newRunShortcutLabel})`}
+                aria-keyshortcuts={NEW_RUN_ARIA_KEYSHORTCUTS}
                 onClick={handleTriggerNewRun}
               >
                 <Icon name="play" color="#FFFFFF" />

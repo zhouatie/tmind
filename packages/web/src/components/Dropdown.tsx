@@ -221,7 +221,7 @@ export const Dropdown: React.FC<DropdownProps> = ({
       return;
     }
 
-    if (e.key === 'Enter' || e.key === ' ') {
+    if ((e.key === 'Enter' || e.key === ' ') && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
       if (!open) {
         openMenu();

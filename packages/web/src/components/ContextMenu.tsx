@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { InstalledTool, NodeRunStatus, ToolParamField, WorkflowNode } from '../types';
 import { formatToolMeta, renderCommandPreview } from '../preview';
+import { getNewRunShortcutLabel, NEW_RUN_ARIA_KEYSHORTCUTS } from '../shortcuts';
 import { Icon } from './Icon';
 
 interface Point {
@@ -873,6 +874,8 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                 }}
                 type="button"
                 className={`context-menu-item ${isDanger ? 'is-danger' : ''} ${isAccent ? 'is-accent' : ''} ${stateClass}`}
+                title={item.kind === 'start-run' ? `新一轮 (${getNewRunShortcutLabel()})` : undefined}
+                aria-keyshortcuts={item.kind === 'start-run' ? NEW_RUN_ARIA_KEYSHORTCUTS : undefined}
                 onMouseEnter={(e) => handleNonCategoryEnter(idx, e)}
                 onClick={() => activatePrimaryItem(idx)}
               >
