@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { subscribeDropdownDismiss } from '../dropdown-dismiss';
 import { Icon } from './Icon';
 
 export interface DropdownOption {
@@ -129,29 +130,18 @@ export const Dropdown: React.FC<DropdownProps> = ({
   useEffect(() => {
     if (!open) return;
 
-    const handleOutsideMouseDown = (e: MouseEvent) => {
-      const target = e.target as Node;
-      if (triggerRef.current?.contains(target) || menuRef.current?.contains(target)) {
-        return;
-      }
-      setOpen(false);
-    };
-
-    const handleScroll = (e: Event) => {
-      const target = e.target as Node | null;
-      if (target && menuRef.current?.contains(target)) return;
-      updatePosition();
-    };
-
-    window.addEventListener('mousedown', handleOutsideMouseDown);
-    window.addEventListener('resize', updatePosition);
-    window.addEventListener('scroll', handleScroll, true);
-
-    return () => {
-      window.removeEventListener('mousedown', handleOutsideMouseDown);
-      window.removeEventListener('resize', updatePosition);
-      window.removeEventListener('scroll', handleScroll, true);
-    };
+    return subscribeDropdownDismiss({
+      targetWindow: window,
+      getTrigger: () => triggerRef.current,
+      getMenu: () => menuRef.current,
+      onDismiss: () => setOpen(false),
+      onEscape: () => {
+        setOpen(false);
+        triggerRef.current?.focus();
+      },
+      onResize: updatePosition,
+      onScrollOutside: updatePosition,
+    });
   }, [open, updatePosition]);
 
   useEffect(() => {
