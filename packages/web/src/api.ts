@@ -302,4 +302,35 @@ export const api = {
     const query = path ? `?path=${encodeURIComponent(path)}` : '';
     return request(`/api/system/fs-list${query}`);
   },
+  async uploadImage(file: File): Promise<{
+    upload: {
+      id: string;
+      name: string;
+      path: string;
+      url: string;
+      mimeType: string;
+      size: number;
+    };
+  }> {
+    const formData = new FormData();
+    formData.append('file', file, file.name || 'image.png');
+    const res = await fetch('/api/uploads', {
+      method: 'POST',
+      body: formData,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new Error((data as { error?: string }).error || `Upload failed: ${res.status}`);
+    }
+    return data as {
+      upload: {
+        id: string;
+        name: string;
+        path: string;
+        url: string;
+        mimeType: string;
+        size: number;
+      };
+    };
+  },
 };

@@ -75,6 +75,8 @@ export function resolveWorkflowInputs(
   return result;
 }
 
+const MARKDOWN_IMAGE_RE = /!\[[^\]]*\]\([^)\r\n]+\)/g;
+
 export function computeNodeTitle(
   manifest: ToolManifest,
   params: Record<string, unknown>,
@@ -87,16 +89,26 @@ export function computeNodeTitle(
     return explicitTitle.trim();
   }
   if (manifest.titleTemplate) {
-    const rendered = renderTemplate(manifest.titleTemplate, {
+    const rawRendered = renderTemplate(manifest.titleTemplate, {
       params,
       inputs,
       context,
       parent: { output: '', outputFile: '' },
       node: { id: '', title: manifest.name },
       output,
-    })
+    });
+    const imageMatches = rawRendered.match(MARKDOWN_IMAGE_RE);
+    const cleaned = rawRendered
+      .replace(MARKDOWN_IMAGE_RE, ' ')
       .replace(/\s+/g, ' ')
       .trim();
+    const rendered =
+      cleaned ||
+      (imageMatches && imageMatches.length > 0
+        ? imageMatches.length === 1
+          ? '图片'
+          : `${imageMatches.length} 张图片`
+        : '');
     if (rendered) {
       const maxLen = manifest.titleTemplate.includes('basename:') ? 120 : 42;
       return rendered.length > maxLen ? `${rendered.slice(0, maxLen)}…` : rendered;

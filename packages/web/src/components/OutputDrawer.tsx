@@ -1,4 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { api } from '../api';
+import {
+  ACCEPTED_IMAGE_INPUT,
+  composeTextWithImages,
+  extractImageFilesFromDataTransfer,
+  isSupportedImageFile,
+  type ImageAttachment,
+} from '../image-attachments';
 import type { NodeRuntimeState, ToolFollowUpConfig, WorkflowNode } from '../types';
 import { Icon } from './Icon';
 
@@ -37,7 +45,13 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
 }) => {
   const outputRef = useRef<HTMLPreElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const dragDepthRef = useRef(0);
+  const mountedRef = useRef(true);
   const [draft, setDraft] = useState('');
+  const [attachments, setAttachments] = useState<ImageAttachment[]>([]);
+  const [uploadingCount, setUploadingCount] = useState(0);
+  const [dragOver, setDragOver] = useState(false);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
 
@@ -57,7 +71,18 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
       status === 'stopped');
 
   useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
     setDraft('');
+    setAttachments([]);
+    setUploadingCount(0);
+    setDragOver(false);
+    dragDepthRef.current = 0;
     setSendError(null);
   }, [node.id, runtime?.runId]);
 
@@ -80,16 +105,128 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
     el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
   }, [draft]);
 
+  const handleUploadFiles = async (rawFiles: File[]) => {
+    if (isRunning || sending || rawFiles.length === 0) return;
+
+    const validFiles = rawFiles.filter(isSupportedImageFile);
+    if (validFiles.length === 0) {
+      setSendError('仅支持 PNG、JPG、GIF、WebP、BMP、AVIF 图片');
+      return;
+    }
+
+    setSendError(null);
+    setUploadingCount((c) => c + validFiles.length);
+
+    try {
+      const results = await Promise.allSettled(
+        validFiles.map((file) => api.uploadImage(file))
+      );
+      if (!mountedRef.current) return;
+
+      const uploaded: ImageAttachment[] = [];
+      let firstError: string | null = null;
+      for (const res of results) {
+        if (res.status === 'fulfilled') {
+          const item = res.value.upload;
+          uploaded.push({
+            id: item.id,
+            name: item.name,
+            path: item.path,
+            url: item.url,
+          });
+        } else if (!firstError) {
+          firstError =
+            res.reason instanceof Error ? res.reason.message : String(res.reason);
+        }
+      }
+
+      if (uploaded.length > 0) {
+        setAttachments((prev) => [...prev, ...uploaded]);
+      }
+      if (firstError) {
+        setSendError(firstError);
+      }
+    } finally {
+      if (mountedRef.current) {
+        setUploadingCount((c) => Math.max(0, c - validFiles.length));
+      }
+    }
+  };
+
+  const handlePaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = extractImageFilesFromDataTransfer(e.clipboardData);
+    if (files.length === 0) return;
+    e.preventDefault();
+    void handleUploadFiles(files);
+  };
+
+  const handleDragEnter = (e: React.DragEvent<HTMLFormElement>) => {
+    if (isRunning || sending) return;
+    if (!Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setDragOver(true);
+  };
+
+  const handleDragOver = (e: React.DragEvent<HTMLFormElement>) => {
+    if (isRunning || sending) return;
+    if (!Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  };
+
+  const handleDragLeave = (e: React.DragEvent<HTMLFormElement>) => {
+    if (isRunning || sending) return;
+    if (!Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setDragOver(false);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLFormElement>) => {
+    if (isRunning || sending) return;
+    dragDepthRef.current = 0;
+    setDragOver(false);
+    const files = extractImageFilesFromDataTransfer(e.dataTransfer);
+    if (files.length === 0) {
+      if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+        e.preventDefault();
+        setSendError('仅支持 PNG、JPG、GIF、WebP、BMP、AVIF 图片');
+      }
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    void handleUploadFiles(files);
+  };
+
+  const handleFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
+    if (files.length > 0) {
+      void handleUploadFiles(files);
+    }
+  };
+
+  const canSend =
+    Boolean(draft.trim() || attachments.length > 0) &&
+    !isRunning &&
+    !sending &&
+    uploadingCount === 0;
+
   const handleSubmit = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!onFollowUp || isRunning || sending) return;
-    const text = draft.trim();
-    if (!text) return;
+    if (!onFollowUp || isRunning || sending || uploadingCount > 0) return;
+    const payload = composeTextWithImages(draft.trim(), attachments);
+    if (!payload) return;
     setSending(true);
     setSendError(null);
     try {
-      await onFollowUp(text);
+      await onFollowUp(payload);
       setDraft('');
+      setAttachments([]);
     } catch (err) {
       setSendError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -187,25 +324,92 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
       )}
 
       {showComposer && (
-        <form className="drawer-composer" onSubmit={(e) => void handleSubmit(e)}>
-          <textarea
-            ref={inputRef}
-            className="drawer-composer-input"
-            rows={1}
-            value={draft}
-            disabled={isRunning || sending}
-            placeholder={followUp?.placeholder || '继续输入…'}
-            onChange={(e) => setDraft(e.target.value)}
-            onKeyDown={handleKeyDown}
-          />
-          <button
-            type="submit"
-            className="drawer-send-btn"
-            title="发送"
-            disabled={isRunning || sending || !draft.trim()}
-          >
-            <Icon name="send" color="#FFFFFF" />
-          </button>
+        <form
+          className={`drawer-composer ${dragOver ? 'is-drag-over' : ''}`}
+          onSubmit={(e) => void handleSubmit(e)}
+          onDragEnter={handleDragEnter}
+          onDragOver={handleDragOver}
+          onDragLeave={handleDragLeave}
+          onDrop={handleDrop}
+        >
+          {(attachments.length > 0 || uploadingCount > 0) && (
+            <div className="attachment-strip attachment-strip--compact">
+              {attachments.map((img, idx) => (
+                <div key={`${img.id}-${idx}`} className="attachment-thumb">
+                  <a
+                    href={img.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="attachment-thumb-link"
+                    title={img.name}
+                  >
+                    <img src={img.url} alt={img.name} className="attachment-thumb-img" />
+                  </a>
+                  {!isRunning && !sending && (
+                    <button
+                      type="button"
+                      className="attachment-remove-btn"
+                      title="移除图片"
+                      aria-label={`移除 ${img.name}`}
+                      onClick={() =>
+                        setAttachments((prev) => prev.filter((_, i) => i !== idx))
+                      }
+                    >
+                      <Icon name="close" color="#FFFFFF" />
+                    </button>
+                  )}
+                </div>
+              ))}
+              {Array.from({ length: uploadingCount }).map((_, idx) => (
+                <div
+                  key={`uploading-${idx}`}
+                  className="attachment-thumb attachment-thumb--loading"
+                  aria-label="正在上传图片"
+                />
+              ))}
+            </div>
+          )}
+
+          <div className="drawer-composer-row">
+            <input
+              ref={fileInputRef}
+              type="file"
+              accept={ACCEPTED_IMAGE_INPUT}
+              multiple
+              hidden
+              disabled={isRunning || sending}
+              onChange={handleFileInputChange}
+            />
+            <button
+              type="button"
+              className="drawer-attach-btn"
+              title="上传图片（支持粘贴或拖拽）"
+              aria-label="上传图片"
+              disabled={isRunning || sending}
+              onClick={() => fileInputRef.current?.click()}
+            >
+              <Icon name="image" />
+            </button>
+            <textarea
+              ref={inputRef}
+              className="drawer-composer-input"
+              rows={1}
+              value={draft}
+              disabled={isRunning || sending}
+              placeholder={followUp?.placeholder || '继续输入…'}
+              onChange={(e) => setDraft(e.target.value)}
+              onKeyDown={handleKeyDown}
+              onPaste={handlePaste}
+            />
+            <button
+              type="submit"
+              className="drawer-send-btn"
+              title="发送"
+              disabled={!canSend}
+            >
+              <Icon name="send" color="#FFFFFF" />
+            </button>
+          </div>
         </form>
       )}
     </aside>

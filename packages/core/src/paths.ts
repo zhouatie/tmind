@@ -27,6 +27,10 @@ export function getRunsDir(): string {
   return path.join(getTmindHome(), 'runs');
 }
 
+export function getUploadsDir(): string {
+  return path.join(getTmindHome(), 'uploads');
+}
+
 export function ensureDir(dirPath: string): void {
   fs.mkdirSync(dirPath, { recursive: true });
 }

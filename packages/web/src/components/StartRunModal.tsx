@@ -13,6 +13,7 @@ import {
 } from '../shortcuts';
 import { Dropdown } from './Dropdown';
 import { Icon } from './Icon';
+import { ImageTextarea } from './ImageTextarea';
 
 export interface StartRunModalProps {
   workflowName: string;
@@ -71,8 +72,13 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
     return initial;
   });
   const [pickingKey, setPickingKey] = useState<string | null>(null);
+  const [uploadingKeys, setUploadingKeys] = useState<Record<string, boolean>>({});
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const isUploading = useMemo(
+    () => Object.values(uploadingKeys).some(Boolean),
+    [uploadingKeys]
+  );
   const executeShortcutLabel = useMemo(() => getExecuteShortcutLabel(), []);
   const submitFormRef = useRef<() => Promise<void>>(async () => {});
 
@@ -105,7 +111,7 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
   };
 
   const submitForm = async () => {
-    if (submitting) return;
+    if (submitting || isUploading) return;
     for (const f of inputs) {
       if (f.required) {
         const val = values[f.key];
@@ -165,7 +171,7 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
         return;
       }
       if (isModalSubmitShortcut(e)) {
-        if (submitting) return;
+        if (submitting || isUploading) return;
         e.preventDefault();
         e.stopPropagation();
         void submitFormRef.current();
@@ -173,7 +179,7 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [onCancel, submitting]);
+  }, [onCancel, submitting, isUploading]);
 
   const renderControl = (
     id: string,
@@ -209,13 +215,18 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
     }
     if (field.type === 'textarea') {
       return (
-        <textarea
+        <ImageTextarea
           id={id}
-          className="textarea-input"
           value={String(val ?? '')}
           placeholder={field.placeholder || ''}
-          onChange={(e) => onChange(e.target.value)}
           autoFocus={autoFocus}
+          onChange={onChange}
+          onError={setError}
+          onUploadingChange={(uploading) =>
+            setUploadingKeys((prev) =>
+              Boolean(prev[pickId]) === uploading ? prev : { ...prev, [pickId]: uploading }
+            )
+          }
         />
       );
     }
@@ -363,7 +374,7 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
               className="primary-btn"
               title={`开始 (${executeShortcutLabel})`}
               aria-keyshortcuts={EXECUTE_ARIA_KEYSHORTCUTS}
-              disabled={submitting}
+              disabled={submitting || isUploading}
             >
               <Icon name="play" color="#FFFFFF" />
               <span>开始</span>

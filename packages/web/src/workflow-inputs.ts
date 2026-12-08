@@ -1,3 +1,4 @@
+import { summarizeTextWithImages } from './image-attachments';
 import { resolveClientNodeContext } from './layout';
 import { buildInitialParamValues, isParamFieldVisible } from './param-visibility';
 import type {
@@ -193,7 +194,7 @@ export function formatParamValue(value: unknown, field?: ToolParamField): string
     const matched = field.options.find((opt) => opt.value === str);
     if (matched) return matched.label;
   }
-  return str.replace(/\s+/g, ' ');
+  return summarizeTextWithImages(str);
 }
 
 export function suggestInputKey(

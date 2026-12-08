@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Server } from 'node:http';
@@ -16,6 +17,8 @@ import {
   computeNodeTitle,
   computeRunStatus,
   createId,
+  ensureDir,
+  getUploadsDir,
   hasDynamicTemplatePlaceholder,
   instantiatePastedSubtrees,
   parseOutputJson,
@@ -63,6 +66,29 @@ const MIME_TYPES: Record<string, string> = {
   '.woff2': 'font/woff2',
   '.ttf': 'font/ttf',
 };
+
+const UPLOAD_IMAGE_EXT_BY_MIME: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/jpg': 'jpg',
+  'image/gif': 'gif',
+  'image/webp': 'webp',
+  'image/bmp': 'bmp',
+  'image/avif': 'avif',
+};
+
+const UPLOAD_IMAGE_MIME_BY_EXT: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.bmp': 'image/bmp',
+  '.avif': 'image/avif',
+};
+
+const SAFE_UPLOAD_FILENAME_RE = /^[a-zA-Z0-9_-]+\.(png|jpe?g|gif|webp|bmp|avif)$/i;
+const MAX_UPLOAD_BYTES = 20 * 1024 * 1024;
 
 function shallowRecordEqual(
   a?: Record<string, string>,
@@ -1044,6 +1070,95 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   app.get('/api/system/fs-list', (c) => {
     const p = c.req.query('path');
     return c.json(listSubdirectories(p));
+  });
+
+  // Generic local image uploads (persisted under ~/.tmind/uploads)
+  app.post('/api/uploads', async (c) => {
+    const formData = await c.req.formData().catch(() => null);
+    if (!formData) {
+      return c.json({ error: 'Multipart form data is required' }, 400);
+    }
+
+    const entry = formData.get('file');
+    if (
+      !entry ||
+      typeof entry !== 'object' ||
+      typeof (entry as Blob).arrayBuffer !== 'function'
+    ) {
+      return c.json({ error: 'Image file is required' }, 400);
+    }
+
+    const blob = entry as Blob & { name?: unknown };
+    if (blob.size <= 0) {
+      return c.json({ error: 'Image file is empty' }, 400);
+    }
+    if (blob.size > MAX_UPLOAD_BYTES) {
+      return c.json({ error: '图片大小不能超过 20MB' }, 413);
+    }
+
+    const rawMime = (blob.type || '').toLowerCase().split(';')[0].trim();
+    const rawName = typeof blob.name === 'string' ? path.basename(blob.name).trim() : '';
+    const rawExt = path.extname(rawName).toLowerCase();
+
+    let ext = UPLOAD_IMAGE_EXT_BY_MIME[rawMime];
+    if (!ext && rawExt && UPLOAD_IMAGE_MIME_BY_EXT[rawExt]) {
+      ext = rawExt === '.jpeg' ? 'jpg' : rawExt.slice(1);
+    }
+    if (!ext) {
+      return c.json({ error: '仅支持 PNG、JPG、GIF、WebP、BMP、AVIF 图片' }, 400);
+    }
+
+    const mimeType = UPLOAD_IMAGE_MIME_BY_EXT[`.${ext}`] || 'image/png';
+    const displayName = rawName || `image.${ext}`;
+    const buf = Buffer.from(await blob.arrayBuffer());
+    if (buf.length === 0) {
+      return c.json({ error: 'Image file is empty' }, 400);
+    }
+    if (buf.length > MAX_UPLOAD_BYTES) {
+      return c.json({ error: '图片大小不能超过 20MB' }, 413);
+    }
+
+    const uploadsDir = getUploadsDir();
+    ensureDir(uploadsDir);
+    const id = `img_${crypto.randomBytes(6).toString('hex')}.${ext}`;
+    const targetPath = path.join(uploadsDir, id);
+    fs.writeFileSync(targetPath, buf);
+
+    return c.json(
+      {
+        upload: {
+          id,
+          name: displayName,
+          path: targetPath,
+          url: `/api/uploads/${encodeURIComponent(id)}`,
+          mimeType,
+          size: buf.length,
+        },
+      },
+      201
+    );
+  });
+
+  app.get('/api/uploads/:filename', (c) => {
+    const filename = c.req.param('filename');
+    if (!SAFE_UPLOAD_FILENAME_RE.test(filename)) {
+      return c.json({ error: 'Invalid upload filename' }, 400);
+    }
+    const target = path.join(getUploadsDir(), filename);
+    if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+      return c.json({ error: 'Upload not found' }, 404);
+    }
+    const ext = path.extname(target).toLowerCase();
+    const contentType = UPLOAD_IMAGE_MIME_BY_EXT[ext] || 'application/octet-stream';
+    const content = fs.readFileSync(target);
+    return new Response(content, {
+      status: 200,
+      headers: {
+        'Content-Type': contentType,
+        'Cache-Control': 'public, max-age=31536000, immutable',
+        'X-Content-Type-Options': 'nosniff',
+      },
+    });
   });
 
   // Static Web UI serving

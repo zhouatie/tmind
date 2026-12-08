@@ -1327,6 +1327,166 @@ button {
   line-height: 1.5;
 }
 
+/* Unified Flat Textarea with Inline Image Attachments (4px grid, no nested boxes) */
+.rich-textarea {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  border-radius: 10px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  transition: border-color 140ms ease, background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.rich-textarea:focus-within {
+  background: var(--bg-canvas);
+  border-color: var(--accent);
+}
+
+.rich-textarea.is-drag-over {
+  background: var(--bg-canvas);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.12);
+}
+
+.rich-textarea-input {
+  width: 100%;
+  min-height: 76px;
+  padding: 8px 12px 4px 12px;
+  border: none;
+  outline: none;
+  resize: vertical;
+  background: transparent;
+  color: var(--text-primary);
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.rich-textarea-input::placeholder {
+  color: var(--text-secondary);
+}
+
+.rich-textarea-input:disabled {
+  opacity: 0.55;
+}
+
+.rich-textarea-footer {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 8px 8px 12px;
+}
+
+.rich-textarea-footer.has-attachments {
+  padding-top: 4px;
+}
+
+.attachment-strip {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.attachment-thumb {
+  position: relative;
+  width: 56px;
+  height: 56px;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--bg-hover);
+  flex-shrink: 0;
+}
+
+.attachment-strip--compact .attachment-thumb {
+  width: 48px;
+  height: 48px;
+}
+
+.attachment-thumb--loading {
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.attachment-thumb-link {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
+.attachment-thumb-img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.attachment-remove-btn {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  background: rgba(24, 24, 24, 0.72);
+  color: #ffffff;
+  opacity: 0;
+  transition: opacity 120ms ease, background-color 120ms ease;
+}
+
+.attachment-remove-btn .reicon-box {
+  width: 16px;
+  height: 16px;
+}
+
+.attachment-remove-btn svg {
+  width: 12px;
+  height: 12px;
+}
+
+.attachment-thumb:hover .attachment-remove-btn,
+.attachment-thumb:focus-within .attachment-remove-btn {
+  opacity: 1;
+}
+
+.attachment-remove-btn:hover {
+  background: var(--text-primary);
+}
+
+.attachment-trigger-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  color: var(--text-secondary);
+  opacity: 0.6;
+  flex-shrink: 0;
+  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+}
+
+.rich-textarea:hover .attachment-trigger-btn,
+.rich-textarea:focus-within .attachment-trigger-btn,
+.rich-textarea-footer.has-attachments .attachment-trigger-btn {
+  opacity: 1;
+}
+
+.attachment-trigger-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.attachment-trigger-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
 .modal-footer {
   display: flex;
   align-items: center;
@@ -1725,18 +1885,51 @@ button {
 
 .drawer-composer {
   display: flex;
-  align-items: flex-end;
+  flex-direction: column;
   gap: 8px;
   margin-top: 16px;
-  padding: 8px 8px 8px 12px;
+  padding: 8px;
   border-radius: 12px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-canvas);
-  transition: border-color 140ms ease;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
 }
 
 .drawer-composer:focus-within {
   border-color: var(--accent);
+}
+
+.drawer-composer.is-drag-over {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(0, 113, 227, 0.12);
+}
+
+.drawer-composer-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.drawer-attach-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+  transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
+}
+
+.drawer-attach-btn:hover:not(:disabled) {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.drawer-attach-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
 }
 
 .drawer-composer-input {

@@ -6,11 +6,13 @@ import {
   isParamFieldModified,
   isParamFieldVisible,
 } from '../param-visibility';
+import { insertTokenIntoTextWithImages } from '../image-attachments';
 import { formatToolMeta, renderCommandPreview } from '../preview';
 import type { InstalledTool, ToolParamField } from '../types';
 import { extractReferencedInputKeys, suggestInputKey } from '../workflow-inputs';
 import { Dropdown } from './Dropdown';
 import { Icon } from './Icon';
+import { ImageTextarea } from './ImageTextarea';
 
 export interface ParamModalProps {
   tool: InstalledTool;
@@ -60,7 +62,13 @@ export const ParamModal: React.FC<ParamModalProps> = ({
   const [pendingInputs, setPendingInputs] = useState<ToolParamField[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [pickingKey, setPickingKey] = useState<string | null>(null);
+  const [uploadingKeys, setUploadingKeys] = useState<Record<string, boolean>>({});
   const [error, setError] = useState<string | null>(null);
+
+  const isUploading = useMemo(
+    () => Object.values(uploadingKeys).some(Boolean),
+    [uploadingKeys]
+  );
 
   const allWorkflowInputs = useMemo(
     () => [...workflowInputs, ...pendingInputs],
@@ -127,12 +135,7 @@ export const ParamModal: React.FC<ParamModalProps> = ({
   const insertInputToken = (fieldKey: string, inputKey: string) => {
     const token = `{{inputs.${inputKey}}}`;
     const current = String(values[fieldKey] ?? '');
-    if (!current.trim()) {
-      setField(fieldKey, token);
-      return;
-    }
-    if (current.includes(token)) return;
-    setField(fieldKey, `${current}${current.endsWith(' ') ? '' : ' '}${token}`);
+    setField(fieldKey, insertTokenIntoTextWithImages(current, token));
   };
 
   const promoteFieldToInput = (field: ToolParamField) => {
@@ -173,6 +176,7 @@ export const ParamModal: React.FC<ParamModalProps> = ({
   };
 
   const validateAndSubmit = async (autoRun: boolean) => {
+    if (submitting || isUploading) return;
     for (const f of visibleFields) {
       if (f.required) {
         const val = values[f.key];
@@ -297,13 +301,20 @@ export const ParamModal: React.FC<ParamModalProps> = ({
             </button>
           </div>
         ) : field.type === 'textarea' ? (
-          <textarea
+          <ImageTextarea
             id={`field-${field.key}`}
-            className="textarea-input"
             value={String(values[field.key] ?? '')}
             placeholder={field.placeholder || ''}
-            onChange={(e) => setField(field.key, e.target.value)}
             autoFocus={shouldAutoFocus}
+            onChange={(next) => setField(field.key, next)}
+            onError={setError}
+            onUploadingChange={(uploading) =>
+              setUploadingKeys((prev) =>
+                Boolean(prev[field.key]) === uploading
+                  ? prev
+                  : { ...prev, [field.key]: uploading }
+              )
+            }
           />
         ) : field.type === 'select' ? (
           <Dropdown
@@ -416,7 +427,11 @@ export const ParamModal: React.FC<ParamModalProps> = ({
               取消
             </button>
             {preferSaveOnly ? (
-              <button type="submit" className="primary-btn" disabled={submitting}>
+              <button
+                type="submit"
+                className="primary-btn"
+                disabled={submitting || isUploading}
+              >
                 {mode === 'edit' ? '保存' : '添加'}
               </button>
             ) : (
@@ -424,12 +439,16 @@ export const ParamModal: React.FC<ParamModalProps> = ({
                 <button
                   type="button"
                   className="icon-btn"
-                  disabled={submitting}
+                  disabled={submitting || isUploading}
                   onClick={() => void validateAndSubmit(false)}
                 >
                   {mode === 'edit' ? '仅保存' : '仅添加'}
                 </button>
-                <button type="submit" className="primary-btn" disabled={submitting}>
+                <button
+                  type="submit"
+                  className="primary-btn"
+                  disabled={submitting || isUploading}
+                >
                   {mode === 'edit' ? '保存并执行' : '添加并执行'}
                 </button>
               </>
