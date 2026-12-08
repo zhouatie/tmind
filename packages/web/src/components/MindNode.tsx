@@ -13,6 +13,7 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     node,
     displayTitle,
     hasChildren,
+    layoutDirection,
     tool,
     runtime,
     rootParams,
@@ -37,6 +38,7 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     onClickRootParam,
   } = data;
   const isRoot = node.kind === 'root';
+  const isVertical = layoutDirection === 'vertical';
   const visibleRootParams = isRoot && rootParams ? rootParams.slice(0, 5) : [];
   const hiddenRootParams =
     isRoot && rootParams && rootParams.length > 5 ? rootParams.slice(5) : [];
@@ -98,18 +100,20 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
 
   const nodePill = (
     <div
-      className={`mind-node ${isRoot ? 'is-root' : ''} ${selected ? 'is-selected' : ''} ${isMultiSelected ? 'is-multi-selected' : ''} ${isWaiting ? 'is-waiting' : ''} ${paramRoleClass}`}
+      className={`mind-node ${isRoot ? 'is-root' : ''} ${isVertical ? 'is-vertical' : ''} ${selected ? 'is-selected' : ''} ${isMultiSelected ? 'is-multi-selected' : ''} ${isWaiting ? 'is-waiting' : ''} ${paramRoleClass}`}
       data-node-id={node.id}
       onContextMenu={handleContextMenu}
     >
-      {!isRoot && <Handle type="target" position={Position.Left} />}
+      {!isRoot && <Handle type="target" position={isVertical ? Position.Top : Position.Left} />}
 
       <Icon
         name={isRoot ? 'hierarchy' : tool?.icon || 'command'}
         color={isRoot ? '#FFFFFF' : '#181818'}
       />
 
-      <span className="mind-node-title">{displayTitle}</span>
+      <span className="mind-node-title" title={displayTitle}>
+        {displayTitle}
+      </span>
 
       {!isRoot && node.pauseAfter && (
         <span className="mind-node-pause" title="执行后暂停">
@@ -242,13 +246,13 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
         )}
       </div>
 
-      <Handle type="source" position={Position.Right} />
+      <Handle type="source" position={isVertical ? Position.Bottom : Position.Right} />
     </div>
   );
 
   if (isRoot && visibleRootParams.length > 0) {
     return (
-      <div className="mind-node-root-wrap">
+      <div className={`mind-node-root-wrap ${isVertical ? 'is-vertical' : ''}`}>
         <div
           className="root-inputs-anchor"
           onClick={(e) => {

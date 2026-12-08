@@ -3,12 +3,17 @@ import type { Edge, Node } from '@xyflow/react';
 import type { InstalledTool, NodeRuntimeState, WorkflowDocument, WorkflowNode } from './types';
 import type { RootDisplayParamItem } from './workflow-inputs';
 
+export type LayoutDirection = 'horizontal' | 'vertical';
+
 export type NodeParamHighlightRole = 'target' | 'path' | 'dimmed';
 
 export interface MindNodeData extends Record<string, unknown> {
   node: WorkflowNode;
   displayTitle: string;
   hasChildren: boolean;
+  layoutDirection: LayoutDirection;
+  estimatedWidth: number;
+  estimatedHeight: number;
   tool?: InstalledTool['manifest'];
   runtime?: NodeRuntimeState;
   rootParams?: RootDisplayParamItem[];
@@ -41,8 +46,15 @@ interface TreeItem {
   children: TreeItem[];
 }
 
-const HORIZONTAL_GAP = 64;
+const HORIZONTAL_GAP = 48;
+const VERTICAL_LEVEL_GAP = 52;
+const VERTICAL_SIBLING_GAP = 32;
 const MIN_NODE_WIDTH = 128;
+const MAX_NODE_WIDTH_HORIZONTAL = 240;
+const MAX_ROOT_WIDTH_HORIZONTAL = 280;
+const MAX_NODE_WIDTH_VERTICAL = 320;
+const MAX_ROOT_WIDTH_VERTICAL = 340;
+const NODE_PILL_HEIGHT = 42;
 
 let measureCtx: CanvasRenderingContext2D | null | undefined;
 
@@ -73,14 +85,16 @@ function measureTitleWidth(title: string, isRoot: boolean): number {
 
 const ROOT_INPUT_MAX_WIDTH = 220;
 const ROOT_INPUT_CONNECTOR_WIDTH = 16;
+const ROOT_INPUT_ROW_MAX_WIDTH = 520;
+const ROOT_INPUT_ROW_GAP = 8;
 
-function estimateRootInputsWidth(
+function measureRootInputPillWidths(
   rootParams?: RootDisplayParamItem[],
   isRunMode = false
-): number {
-  if (!rootParams || rootParams.length === 0) return 0;
+): number[] {
+  if (!rootParams || rootParams.length === 0) return [];
   const visible = rootParams.slice(0, 5);
-  let maxPillWidth = 0;
+  const widths: number[] = [];
   for (const item of visible) {
     const labelFont = isRunMode
       ? "400 12px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif"
@@ -96,20 +110,175 @@ function estimateRootInputsWidth(
     if (item.value) {
       w += 8 + measureTextWidth(item.value, valueFont, 13, 7.5);
     }
-    maxPillWidth = Math.max(maxPillWidth, Math.min(ROOT_INPUT_MAX_WIDTH, w));
+    widths.push(Math.min(ROOT_INPUT_MAX_WIDTH, w));
   }
   if (rootParams.length > 5) {
-    maxPillWidth = Math.max(maxPillWidth, 44);
+    widths.push(44);
   }
-  return maxPillWidth + ROOT_INPUT_CONNECTOR_WIDTH;
+  return widths;
 }
 
-function estimateNodeWidth(node: WorkflowNode, displayTitle: string): number {
+function estimateRootInputsWidth(
+  rootParams?: RootDisplayParamItem[],
+  isRunMode = false
+): number {
+  const widths = measureRootInputPillWidths(rootParams, isRunMode);
+  if (widths.length === 0) return 0;
+  return Math.max(...widths) + ROOT_INPUT_CONNECTOR_WIDTH;
+}
+
+function estimateRootInputsVerticalBox(
+  rootParams?: RootDisplayParamItem[],
+  isRunMode = false
+): { width: number; height: number } {
+  const widths = measureRootInputPillWidths(rootParams, isRunMode);
+  if (widths.length === 0) return { width: 0, height: 0 };
+
+  let rows = 1;
+  let currentRowW = 0;
+  let maxRowW = 0;
+  for (const w of widths) {
+    const nextW = currentRowW === 0 ? w : currentRowW + ROOT_INPUT_ROW_GAP + w;
+    if (currentRowW > 0 && nextW > ROOT_INPUT_ROW_MAX_WIDTH) {
+      maxRowW = Math.max(maxRowW, currentRowW);
+      rows += 1;
+      currentRowW = w;
+    } else {
+      currentRowW = nextW;
+    }
+  }
+  maxRowW = Math.max(maxRowW, currentRowW);
+  const pillsHeight = rows * 28 + Math.max(0, rows - 1) * ROOT_INPUT_ROW_GAP;
+  return {
+    width: Math.ceil(maxRowW / 4) * 4,
+    height: pillsHeight + ROOT_INPUT_CONNECTOR_WIDTH,
+  };
+}
+
+function estimateNodeWidth(
+  node: WorkflowNode,
+  displayTitle: string,
+  direction: LayoutDirection = 'horizontal'
+): number {
   const isRoot = node.kind === 'root';
   const textWidth = measureTitleWidth(displayTitle, isRoot);
   // padding (24) + border (2) + icon (24) + gap (8) + reserved status-dot space (16 for non-root) + optional pause icon (24)
   const chromeWidth = isRoot ? 58 : 74 + (node.pauseAfter ? 28 : 0);
-  return Math.max(MIN_NODE_WIDTH, chromeWidth + textWidth);
+  const maxWidth =
+    direction === 'vertical'
+      ? isRoot
+        ? MAX_ROOT_WIDTH_VERTICAL
+        : MAX_NODE_WIDTH_VERTICAL
+      : isRoot
+        ? MAX_ROOT_WIDTH_HORIZONTAL
+        : MAX_NODE_WIDTH_HORIZONTAL;
+  return Math.min(maxWidth, Math.max(MIN_NODE_WIDTH, chromeWidth + textWidth));
+}
+
+/**
+ * Recommend the best initial layout direction based on tree topology:
+ * long narrow serial pipelines default to 'vertical' so nodes stay crisp at 100% scale;
+ * shallow or wide branching trees stay in classic 'horizontal' mindmap mode.
+ */
+export function recommendLayoutDirection(doc: WorkflowDocument | null): LayoutDirection {
+  if (!doc || doc.nodes.length === 0) return 'horizontal';
+
+  const byParent = new Map<string | null, WorkflowNode[]>();
+  for (const n of doc.nodes) {
+    const list = byParent.get(n.parentId) || [];
+    list.push(n);
+    byParent.set(n.parentId, list);
+  }
+
+  const rootNode = doc.nodes.find((n) => n.parentId === null) || doc.nodes[0];
+  if (!rootNode) return 'horizontal';
+
+  const levelCounts = new Map<number, number>();
+  let longestPathNodes = 1;
+  const visited = new Set<string>();
+  const queue: Array<{ id: string; depth: number }> = [{ id: rootNode.id, depth: 1 }];
+  visited.add(rootNode.id);
+
+  while (queue.length > 0) {
+    const current = queue.shift()!;
+    longestPathNodes = Math.max(longestPathNodes, current.depth);
+    levelCounts.set(current.depth, (levelCounts.get(current.depth) || 0) + 1);
+    const children = byParent.get(current.id) || [];
+    for (const child of children) {
+      if (!visited.has(child.id)) {
+        visited.add(child.id);
+        queue.push({ id: child.id, depth: current.depth + 1 });
+      }
+    }
+  }
+
+  let maxLevelWidth = 1;
+  for (const count of levelCounts.values()) {
+    maxLevelWidth = Math.max(maxLevelWidth, count);
+  }
+
+  if (longestPathNodes >= 5 && maxLevelWidth <= 2) {
+    return 'vertical';
+  }
+  if (longestPathNodes >= 6 && longestPathNodes >= maxLevelWidth * 2) {
+    return 'vertical';
+  }
+  return 'horizontal';
+}
+
+/**
+ * Find the highest-priority active node to auto-focus during pipeline execution:
+ * waiting nodes (needing user action) take priority over running nodes; within the same
+ * status, pick the deepest/latest node in tree order.
+ */
+export function findPrimaryActiveNodeId(
+  doc: WorkflowDocument | null,
+  states: Record<string, NodeRuntimeState>
+): string | null {
+  if (!doc || doc.nodes.length === 0) return null;
+
+  const byParent = new Map<string | null, WorkflowNode[]>();
+  for (const n of doc.nodes) {
+    const list = byParent.get(n.parentId) || [];
+    list.push(n);
+    byParent.set(n.parentId, list);
+  }
+
+  const rootNode = doc.nodes.find((n) => n.parentId === null) || doc.nodes[0];
+  if (!rootNode) return null;
+
+  let bestWaiting: { id: string; depth: number; order: number } | null = null;
+  let bestRunning: { id: string; depth: number; order: number } | null = null;
+
+  const visited = new Set<string>();
+  const queue: Array<{ node: WorkflowNode; depth: number }> = [{ node: rootNode, depth: 0 }];
+  visited.add(rootNode.id);
+  let order = 0;
+
+  while (queue.length > 0) {
+    const { node, depth } = queue.shift()!;
+    const st = states[node.id]?.status;
+    if (node.kind === 'tool') {
+      if (st === 'waiting') {
+        if (!bestWaiting || depth >= bestWaiting.depth) {
+          bestWaiting = { id: node.id, depth, order };
+        }
+      } else if (st === 'running') {
+        if (!bestRunning || depth >= bestRunning.depth) {
+          bestRunning = { id: node.id, depth, order };
+        }
+      }
+    }
+    order += 1;
+    for (const child of byParent.get(node.id) || []) {
+      if (!visited.has(child.id)) {
+        visited.add(child.id);
+        queue.push({ node: child, depth: depth + 1 });
+      }
+    }
+  }
+
+  return bestWaiting?.id ?? bestRunning?.id ?? null;
 }
 
 export function buildMindmapGraph(
@@ -137,8 +306,10 @@ export function buildMindmapGraph(
   options: {
     rootParams?: RootDisplayParamItem[];
     isRunMode?: boolean;
+    direction?: LayoutDirection;
   } = {}
 ): { nodes: Node<MindNodeData>[]; edges: Edge[] } {
+  const direction: LayoutDirection = options.direction ?? 'horizontal';
   const byParent = new Map<string | null, WorkflowNode[]>();
   for (const n of doc.nodes) {
     const list = byParent.get(n.parentId) || [];
@@ -162,6 +333,126 @@ export function buildMindmapGraph(
   });
 
   const rootHierarchy = hierarchy<TreeItem>(buildItem(rootNode), (d) => d.children);
+  const flowNodes: Node<MindNodeData>[] = [];
+  const flowEdges: Edge[] = [];
+
+  if (direction === 'vertical') {
+    const rootInputsBox = estimateRootInputsVerticalBox(options.rootParams, options.isRunMode);
+    const visualWidthById = new Map<string, number>();
+    const visualHeightById = new Map<string, number>();
+    const subtreeWidthById = new Map<string, number>();
+
+    rootHierarchy.eachAfter((hNode) => {
+      const wfNode = hNode.data.node;
+      const pillW = estimateNodeWidth(wfNode, getDisplayTitle(wfNode), 'vertical');
+      const visualW =
+        wfNode.kind === 'root' && rootInputsBox.width > 0
+          ? Math.max(pillW, rootInputsBox.width)
+          : pillW;
+      const visualH =
+        wfNode.kind === 'root' && rootInputsBox.height > 0
+          ? NODE_PILL_HEIGHT + rootInputsBox.height
+          : NODE_PILL_HEIGHT;
+
+      visualWidthById.set(wfNode.id, visualW);
+      visualHeightById.set(wfNode.id, visualH);
+
+      const children = hNode.children || [];
+      if (children.length === 0) {
+        subtreeWidthById.set(wfNode.id, visualW);
+      } else {
+        const childrenSpan =
+          children.reduce((sum, c) => sum + (subtreeWidthById.get(c.data.node.id) ?? MIN_NODE_WIDTH), 0) +
+          (children.length - 1) * VERTICAL_SIBLING_GAP;
+        subtreeWidthById.set(wfNode.id, Math.max(visualW, childrenSpan));
+      }
+    });
+
+    const centerXById = new Map<string, number>();
+    const nodeYById = new Map<string, number>();
+
+    rootHierarchy.eachBefore((hNode) => {
+      const wfNode = hNode.data.node;
+      if (!hNode.parent) {
+        centerXById.set(wfNode.id, 0);
+        nodeYById.set(wfNode.id, 0);
+      }
+      const centerX = centerXById.get(wfNode.id) ?? 0;
+      const currentY = nodeYById.get(wfNode.id) ?? 0;
+      const currentH = visualHeightById.get(wfNode.id) ?? NODE_PILL_HEIGHT;
+      const children = hNode.children || [];
+      if (children.length === 0) return;
+
+      const childrenSpan =
+        children.reduce((sum, c) => sum + (subtreeWidthById.get(c.data.node.id) ?? MIN_NODE_WIDTH), 0) +
+        (children.length - 1) * VERTICAL_SIBLING_GAP;
+      const childY = Math.ceil((currentY + currentH + VERTICAL_LEVEL_GAP) / 4) * 4;
+      let cursorX = centerX - childrenSpan / 2;
+
+      for (const child of children) {
+        const cId = child.data.node.id;
+        const cSubW = subtreeWidthById.get(cId) ?? MIN_NODE_WIDTH;
+        centerXById.set(cId, cursorX + cSubW / 2);
+        nodeYById.set(cId, childY);
+        cursorX += cSubW + VERTICAL_SIBLING_GAP;
+      }
+    });
+
+    for (const hNode of rootHierarchy.descendants()) {
+      const wfNode = hNode.data.node;
+      const hasChildren = (byParent.get(wfNode.id)?.length || 0) > 0;
+      const visualW = visualWidthById.get(wfNode.id) ?? MIN_NODE_WIDTH;
+      const visualH = visualHeightById.get(wfNode.id) ?? NODE_PILL_HEIGHT;
+      const centerX = centerXById.get(wfNode.id) ?? 0;
+      const posX = Math.round((centerX - visualW / 2) / 4) * 4;
+      const posY = nodeYById.get(wfNode.id) ?? 0;
+
+      flowNodes.push({
+        id: wfNode.id,
+        type: 'mindNode',
+        position: { x: posX, y: posY },
+        data: {
+          node: wfNode,
+          displayTitle: getDisplayTitle(wfNode),
+          hasChildren,
+          layoutDirection: 'vertical',
+          estimatedWidth: visualW,
+          estimatedHeight: visualH,
+          tool: wfNode.toolId ? toolsById.get(wfNode.toolId) : undefined,
+          runtime: states[wfNode.id],
+          ...(wfNode.kind === 'root'
+            ? {
+                rootParams: options.rootParams,
+                isRunMode: options.isRunMode,
+              }
+            : {}),
+          ...callbacks,
+        },
+      });
+    }
+
+    for (const link of rootHierarchy.links()) {
+      const targetRuntime = states[link.target.data.node.id];
+      const isActive =
+        targetRuntime?.status === 'running' ||
+        targetRuntime?.status === 'ready' ||
+        targetRuntime?.status === 'waiting';
+
+      flowEdges.push({
+        id: `${link.source.data.node.id}->${link.target.data.node.id}`,
+        source: link.source.data.node.id,
+        target: link.target.data.node.id,
+        type: 'default',
+        animated: targetRuntime?.status === 'running',
+        style: {
+          stroke: isActive ? '#0071E3' : '#D2D2D7',
+          strokeWidth: 1.5,
+        },
+      });
+    }
+
+    return { nodes: flowNodes, edges: flowEdges };
+  }
 
   // Horizontal mindmap layout: x = vertical slot; horizontal x is computed from measured node widths
   const layout = tree<TreeItem>()
@@ -171,24 +462,27 @@ export function buildMindmapGraph(
   const laidOut = layout(rootHierarchy);
 
   const rootInputsWidth = estimateRootInputsWidth(options.rootParams, options.isRunMode);
+  const roundedRootInputsWidth = Math.ceil(rootInputsWidth / 4) * 4;
   const nodeX = new Map<string, number>();
+  const nodeWidthById = new Map<string, number>();
+
   laidOut.eachBefore((hNode) => {
     const wfNode = hNode.data.node;
+    const width =
+      estimateNodeWidth(wfNode, getDisplayTitle(wfNode), 'horizontal') +
+      (wfNode.kind === 'root' ? roundedRootInputsWidth : 0);
+    nodeWidthById.set(wfNode.id, width);
+
     if (!hNode.parent) {
-      nodeX.set(wfNode.id, -Math.ceil(rootInputsWidth / 4) * 4);
+      nodeX.set(wfNode.id, -roundedRootInputsWidth);
       return;
     }
     const parentNode = hNode.parent.data.node;
     const parentX = nodeX.get(parentNode.id) ?? 0;
-    const parentWidth =
-      estimateNodeWidth(parentNode, getDisplayTitle(parentNode)) +
-      (parentNode.kind === 'root' ? Math.ceil(rootInputsWidth / 4) * 4 : 0);
+    const parentWidth = nodeWidthById.get(parentNode.id) ?? MIN_NODE_WIDTH;
     const rawX = parentX + parentWidth + HORIZONTAL_GAP;
     nodeX.set(wfNode.id, Math.ceil(rawX / 4) * 4);
   });
-
-  const flowNodes: Node<MindNodeData>[] = [];
-  const flowEdges: Edge[] = [];
 
   const visibleRootParamCount =
     options.rootParams && options.rootParams.length > 0
@@ -198,12 +492,16 @@ export function buildMindmapGraph(
     visibleRootParamCount > 0
       ? visibleRootParamCount * 28 + Math.max(0, visibleRootParamCount - 1) * 4
       : 0;
-  const rootYOffset = rootListHeight > 42 ? -Math.round((rootListHeight - 42) / 2) : 0;
+  const rootYOffset = rootListHeight > NODE_PILL_HEIGHT ? -Math.round((rootListHeight - NODE_PILL_HEIGHT) / 2) : 0;
 
   for (const hNode of laidOut.descendants()) {
     const wfNode = hNode.data.node;
     const hasChildren = (byParent.get(wfNode.id)?.length || 0) > 0;
     const baseY = Math.round(hNode.x / 4) * 4;
+    const estimatedW = nodeWidthById.get(wfNode.id) ?? MIN_NODE_WIDTH;
+    const estimatedH =
+      wfNode.kind === 'root' ? Math.max(NODE_PILL_HEIGHT, rootListHeight) : NODE_PILL_HEIGHT;
+
     flowNodes.push({
       id: wfNode.id,
       type: 'mindNode',
@@ -215,6 +513,9 @@ export function buildMindmapGraph(
         node: wfNode,
         displayTitle: getDisplayTitle(wfNode),
         hasChildren,
+        layoutDirection: 'horizontal',
+        estimatedWidth: estimatedW,
+        estimatedHeight: estimatedH,
         tool: wfNode.toolId ? toolsById.get(wfNode.toolId) : undefined,
         runtime: states[wfNode.id],
         ...(wfNode.kind === 'root'
@@ -353,7 +654,8 @@ export function findNextMindmapNode(
   flowNodes: Node<MindNodeData>[],
   currentNodeId: string | null,
   direction: NavDirection,
-  lastVisitedChildByParent: Map<string, string>
+  lastVisitedChildByParent: Map<string, string>,
+  layoutDirection: LayoutDirection = 'horizontal'
 ): string | null {
   if (doc.nodes.length === 0) return null;
 
@@ -366,8 +668,16 @@ export function findNextMindmapNode(
     return rootNode.id;
   }
 
-  const posById = new Map(flowNodes.map((n) => [n.id, n.position]));
-  const yOf = (id: string) => posById.get(id)?.y ?? 0;
+  const nodeById = new Map(flowNodes.map((n) => [n.id, n]));
+  const crossAxisOf = (id: string) => {
+    const n = nodeById.get(id);
+    if (!n) return 0;
+    if (layoutDirection === 'vertical') {
+      const w = n.data?.estimatedWidth ?? 0;
+      return n.position.x + w / 2;
+    }
+    return n.position.y;
+  };
 
   const depthById = new Map<string, number>();
   const getDepth = (id: string): number => {
@@ -387,8 +697,11 @@ export function findNextMindmapNode(
   }
 
   const current = byId.get(currentNodeId)!;
+  const parentKey: NavDirection = layoutDirection === 'vertical' ? 'ArrowUp' : 'ArrowLeft';
+  const childKey: NavDirection = layoutDirection === 'vertical' ? 'ArrowDown' : 'ArrowRight';
+  const prevSiblingKey: NavDirection = layoutDirection === 'vertical' ? 'ArrowLeft' : 'ArrowUp';
 
-  if (direction === 'ArrowLeft') {
+  if (direction === parentKey) {
     if (current.parentId && byId.has(current.parentId)) {
       lastVisitedChildByParent.set(current.parentId, current.id);
       return current.parentId;
@@ -396,10 +709,10 @@ export function findNextMindmapNode(
     return current.id;
   }
 
-  if (direction === 'ArrowRight') {
+  if (direction === childKey) {
     const children = doc.nodes
       .filter((n) => n.parentId === current.id)
-      .sort((a, b) => yOf(a.id) - yOf(b.id));
+      .sort((a, b) => crossAxisOf(a.id) - crossAxisOf(b.id));
     if (children.length === 0) return current.id;
 
     const rememberedId = lastVisitedChildByParent.get(current.id);
@@ -407,11 +720,11 @@ export function findNextMindmapNode(
       return rememberedId;
     }
 
-    const currentY = yOf(current.id);
+    const currentAxis = crossAxisOf(current.id);
     let best = children[0];
-    let bestDist = Math.abs(yOf(best.id) - currentY);
+    let bestDist = Math.abs(crossAxisOf(best.id) - currentAxis);
     for (let i = 1; i < children.length; i++) {
-      const dist = Math.abs(yOf(children[i].id) - currentY);
+      const dist = Math.abs(crossAxisOf(children[i].id) - currentAxis);
       if (dist < bestDist) {
         best = children[i];
         bestDist = dist;
@@ -420,16 +733,16 @@ export function findNextMindmapNode(
     return best.id;
   }
 
-  // ArrowUp / ArrowDown: navigate siblings and same-depth cousins in visual vertical order
+  // Cross-axis keys: navigate siblings and same-depth cousins in visual order
   const currentDepth = getDepth(current.id);
   const sameDepth = doc.nodes
     .filter((n) => getDepth(n.id) === currentDepth)
-    .sort((a, b) => yOf(a.id) - yOf(b.id));
+    .sort((a, b) => crossAxisOf(a.id) - crossAxisOf(b.id));
 
   const idx = sameDepth.findIndex((n) => n.id === current.id);
   if (idx === -1) return current.id;
 
-  const nextIdx = direction === 'ArrowUp' ? idx - 1 : idx + 1;
+  const nextIdx = direction === prevSiblingKey ? idx - 1 : idx + 1;
   if (nextIdx < 0 || nextIdx >= sameDepth.length) return current.id;
 
   const nextNode = sameDepth[nextIdx];
