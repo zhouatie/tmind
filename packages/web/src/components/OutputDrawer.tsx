@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import {
   ACCEPTED_IMAGE_INPUT,
@@ -7,6 +7,7 @@ import {
   isSupportedImageFile,
   type ImageAttachment,
 } from '../image-attachments';
+import { extractOutputImages, tokenizeOutputUrls } from '../output-rich';
 import type { NodeRuntimeState, ToolFollowUpConfig, WorkflowNode } from '../types';
 import { Icon } from './Icon';
 
@@ -54,6 +55,15 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
   const [dragOver, setDragOver] = useState(false);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
+  const [brokenImages, setBrokenImages] = useState<Record<string, true>>({});
+
+  const outputText = runtime?.output || '';
+  const outputImages = useMemo(() => extractOutputImages(outputText), [outputText]);
+  const visibleImages = useMemo(
+    () => outputImages.filter((img) => !brokenImages[img.url]),
+    [outputImages, brokenImages]
+  );
+  const outputTokens = useMemo(() => tokenizeOutputUrls(outputText), [outputText]);
 
   const status = runtime?.status || 'idle';
   const isLiveWaiting = status === 'waiting' && !runtime?.endedAt && Boolean(runtime?.pid);
@@ -84,6 +94,7 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
     setDragOver(false);
     dragDepthRef.current = 0;
     setSendError(null);
+    setBrokenImages({});
   }, [node.id, runtime?.runId]);
 
   useEffect(() => {
@@ -290,9 +301,53 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
 
       {runtime?.command && <div className="drawer-command">$ {runtime.command}</div>}
 
-      {runtime?.output ? (
+      {visibleImages.length > 0 && (
+        <div
+          className={`drawer-media-grid ${visibleImages.length === 1 ? 'is-single' : ''}`}
+        >
+          {visibleImages.map((img) => (
+            <a
+              key={img.url}
+              href={img.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="drawer-media-item"
+              title={img.label || img.url}
+            >
+              <img
+                src={img.url}
+                alt={img.label || 'output image'}
+                className="drawer-media-img"
+                loading="lazy"
+                onError={() =>
+                  setBrokenImages((prev) =>
+                    prev[img.url] ? prev : { ...prev, [img.url]: true }
+                  )
+                }
+              />
+              {img.label && <span className="drawer-media-caption">{img.label}</span>}
+            </a>
+          ))}
+        </div>
+      )}
+
+      {outputText ? (
         <pre ref={outputRef} className="drawer-output">
-          {runtime.output}
+          {outputTokens.map((token, idx) =>
+            token.type === 'url' ? (
+              <a
+                key={idx}
+                href={token.value}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="drawer-output-link"
+              >
+                {token.value}
+              </a>
+            ) : (
+              <React.Fragment key={idx}>{token.value}</React.Fragment>
+            )
+          )}
         </pre>
       ) : runtime?.error ? (
         <div className="drawer-body">

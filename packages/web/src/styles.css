@@ -1692,6 +1692,54 @@ button {
   word-break: break-all;
 }
 
+.drawer-media-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-bottom: 16px;
+  max-height: 248px;
+  overflow-y: auto;
+  flex-shrink: 0;
+}
+
+.drawer-media-grid.is-single {
+  grid-template-columns: minmax(0, 200px);
+}
+
+.drawer-media-item {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  text-decoration: none;
+  color: inherit;
+}
+
+.drawer-media-img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1 / 1;
+  object-fit: contain;
+  background: #ffffff;
+  padding: 8px;
+  border-radius: 12px;
+  transition: opacity 0.15s ease;
+}
+
+.drawer-media-item:hover .drawer-media-img {
+  opacity: 0.9;
+}
+
+.drawer-media-caption {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .drawer-output {
   flex: 1;
   min-height: 0;
@@ -1702,6 +1750,15 @@ button {
   color: var(--text-primary);
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.drawer-output-link {
+  color: var(--accent);
+  text-decoration: none;
+}
+
+.drawer-output-link:hover {
+  text-decoration: underline;
 }
 
 .drawer-body {
