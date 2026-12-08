@@ -2,10 +2,10 @@
 import { spawn } from 'node:child_process';
 import {
   EXIT_CODES,
+  formatCommandErrorDetail,
   formatHelp,
   parseArgs,
   runCommand,
-  stripAnsi,
 } from '../src/core.mjs';
 
 function execRaven(args, options = {}) {
@@ -43,10 +43,10 @@ function execRaven(args, options = {}) {
         resolve({ stdout, stderr, exitCode: 0 });
         return;
       }
-      const detail = stripAnsi((stderr || stdout).trim());
+      const detail = formatCommandErrorDetail(stdout, stderr, 1200);
       reject(
         new Error(
-          `raven ${args.join(' ')} 退出码 ${code}${detail ? `: ${detail.slice(0, 800)}` : ''}`
+          `raven ${args.join(' ')} 退出码 ${code}${detail ? `: ${detail}` : ''}`
         )
       );
     });

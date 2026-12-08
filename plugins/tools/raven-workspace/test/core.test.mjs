@@ -7,10 +7,12 @@ import {
   extractJsonFromStdout,
   findExistingWorkspace,
   findLocalPoolRemote,
+  formatCommandErrorDetail,
   parseArgs,
   parseManifestYaml,
   parseRepoInput,
   parseTarget,
+  resolveWorkflowConfig,
   runAddRepo,
   runArchiveWorkspace,
   runEnsureWorkspace,
@@ -374,4 +376,146 @@ test('findExistingWorkspace falls back to suffix match when manifest is missing'
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('resolveWorkflowConfig follows flag > env > config.json > workflow-config.json > workflow-history.json', () => {
+  const home = makeTempDir();
+  try {
+    const ravenDir = path.join(home, '.raven');
+    fs.mkdirSync(ravenDir, { recursive: true });
+
+    // Empty when nothing configured
+    assert.deepEqual(resolveWorkflowConfig({}, home, fs, {}), { name: '', source: '' });
+
+    // Falls back to workflow-history.json sorted by lastUsedAt desc
+    fs.writeFileSync(
+      path.join(ravenDir, 'workflow-history.json'),
+      JSON.stringify({
+        entries: [
+          { configName: '旧工作流', lastUsedAt: '2026-11-01T00:00:00.000Z' },
+          { configName: '最新工作流', lastUsedAt: '2026-12-02T00:00:00.000Z' },
+        ],
+      }),
+      'utf-8'
+    );
+    assert.deepEqual(resolveWorkflowConfig({}, home, fs, {}), {
+      name: '最新工作流',
+      source: 'workflow-history',
+    });
+
+    // workflow-config.json overrides workflow-history.json
+    fs.writeFileSync(
+      path.join(ravenDir, 'workflow-config.json'),
+      JSON.stringify({ configName: '社区终端组 SDD 工作流' }),
+      'utf-8'
+    );
+    assert.deepEqual(resolveWorkflowConfig({}, home, fs, {}), {
+      name: '社区终端组 SDD 工作流',
+      source: 'workflow-config',
+    });
+
+    // config.json overrides workflow-config.json
+    fs.writeFileSync(
+      path.join(ravenDir, 'config.json'),
+      JSON.stringify({ 'init.defaultWorkflowConfig': '全局默认工作流' }),
+      'utf-8'
+    );
+    assert.deepEqual(resolveWorkflowConfig({}, home, fs, {}), {
+      name: '全局默认工作流',
+      source: 'raven-config',
+    });
+
+    // RAVEN_WORKFLOW_CONFIG env defers to raven natively
+    assert.deepEqual(
+      resolveWorkflowConfig({}, home, fs, { RAVEN_WORKFLOW_CONFIG: '环境变量工作流' }),
+      { name: '', source: 'env' }
+    );
+
+    // Explicit flag overrides everything
+    assert.deepEqual(
+      resolveWorkflowConfig(
+        { workflowConfig: '显式指定工作流' },
+        home,
+        fs,
+        { RAVEN_WORKFLOW_CONFIG: '环境变量工作流' }
+      ),
+      { name: '显式指定工作流', source: 'flag' }
+    );
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('runEnsureWorkspace forwards saved ~/.raven/workflow-config.json to raven new', async () => {
+  const root = makeTempDir();
+  try {
+    fs.mkdirSync(path.join(root, '.raven'), { recursive: true });
+    fs.writeFileSync(
+      path.join(root, '.raven', 'workflow-config.json'),
+      JSON.stringify({ configName: '社区终端组 SDD 工作流' }),
+      'utf-8'
+    );
+
+    const calls = [];
+    const expectedDir = path.join(root, 'active', '无迭代工单-OMMUSIC-4060301');
+    const opts = parseArgs([
+      'ensure',
+      '--target',
+      'OMMUSIC-4060301',
+      '--platform',
+      'febase',
+      '--raven-root',
+      root,
+    ]);
+
+    const { exitCode } = await runEnsureWorkspace(opts, {
+      homeDir: root,
+      env: {},
+      execRaven: async (args) => {
+        calls.push(args);
+        if (args[0] === 'om') {
+          return {
+            stdout: JSON.stringify({
+              ok: true,
+              data: { issueKey: 'OMMUSIC-4060301', title: '无迭代工单', sprintName: '' },
+            }),
+            stderr: '',
+            exitCode: 0,
+          };
+        }
+        if (args[0] === 'new') {
+          fs.mkdirSync(expectedDir, { recursive: true });
+          fs.writeFileSync(
+            path.join(expectedDir, 'manifest.yaml'),
+            `name: 无迭代工单\nissueKey: OMMUSIC-4060301\n`,
+            'utf-8'
+          );
+        }
+        return { stdout: '', stderr: '', exitCode: 0 };
+      },
+    });
+
+    assert.equal(exitCode, 0);
+    assert.deepEqual(calls[1], [
+      'new',
+      'OMMUSIC-4060301',
+      '--yes',
+      '--agent-bootstrap',
+      '--branch',
+      'feat/OMMUSIC-4060301',
+      '--workflow-config',
+      '社区终端组 SDD 工作流',
+    ]);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('formatCommandErrorDetail keeps the tail of long failure output', () => {
+  const longPrefix = 'Step 1/17 ok\n'.repeat(200);
+  const actualError = 'Step 12/17 failed: 安装 skills 失败';
+  const detail = formatCommandErrorDetail(`${longPrefix}${actualError}`, '', 200);
+  assert.ok(detail.startsWith('...'));
+  assert.ok(detail.includes(actualError));
+  assert.ok(detail.length <= 203);
 });

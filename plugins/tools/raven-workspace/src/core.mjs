@@ -16,6 +16,89 @@ export function stripAnsi(text) {
   return typeof text === 'string' ? text.replace(ANSI_RE, '') : '';
 }
 
+export function formatCommandErrorDetail(stdout, stderr, maxChars = 1200) {
+  const cleanOut = stripAnsi(stdout || '').trim();
+  const cleanErr = stripAnsi(stderr || '').trim();
+  const combined =
+    cleanOut && cleanErr && cleanErr !== cleanOut
+      ? `${cleanOut}\n${cleanErr}`
+      : cleanErr || cleanOut;
+  if (!combined) return '';
+  if (combined.length <= maxChars) return combined;
+  return `...${combined.slice(-maxChars)}`;
+}
+
+function readJsonFileSafe(filePath, fsImpl = fs) {
+  if (!fsImpl.existsSync(filePath)) return null;
+  try {
+    return JSON.parse(fsImpl.readFileSync(filePath, 'utf-8'));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve workflow config name for non-TTY `raven new` invocations.
+ * Priority:
+ *  1. explicit --workflow-config flag
+ *  2. env RAVEN_WORKFLOW_CONFIG (return '' so raven reads env natively)
+ *  3. ~/.raven/config.json (init.defaultWorkflowConfig / agent.workflowConfig)
+ *  4. ~/.raven/workflow-config.json (configName)
+ *  5. ~/.raven/workflow-history.json (most recently used entry)
+ */
+export function resolveWorkflowConfig(opts, homeDir, fsImpl = fs, env = process.env) {
+  const explicit = typeof opts?.workflowConfig === 'string' ? opts.workflowConfig.trim() : '';
+  if (explicit) {
+    return { name: explicit, source: 'flag' };
+  }
+
+  if (typeof env?.RAVEN_WORKFLOW_CONFIG === 'string' && env.RAVEN_WORKFLOW_CONFIG.trim()) {
+    return { name: '', source: 'env' };
+  }
+
+  const ravenConfigDir = path.join(homeDir, '.raven');
+
+  const globalConfig = readJsonFileSafe(path.join(ravenConfigDir, 'config.json'), fsImpl);
+  if (globalConfig && typeof globalConfig === 'object') {
+    const defaultInitCfg =
+      typeof globalConfig['init.defaultWorkflowConfig'] === 'string'
+        ? globalConfig['init.defaultWorkflowConfig'].trim()
+        : '';
+    if (defaultInitCfg) {
+      return { name: defaultInitCfg, source: 'raven-config' };
+    }
+    const agentCfg =
+      typeof globalConfig['agent.workflowConfig'] === 'string'
+        ? globalConfig['agent.workflowConfig'].trim()
+        : '';
+    if (agentCfg) {
+      return { name: agentCfg, source: 'raven-config' };
+    }
+  }
+
+  const savedWorkflow = readJsonFileSafe(path.join(ravenConfigDir, 'workflow-config.json'), fsImpl);
+  if (savedWorkflow && typeof savedWorkflow.configName === 'string' && savedWorkflow.configName.trim()) {
+    return { name: savedWorkflow.configName.trim(), source: 'workflow-config' };
+  }
+
+  const history = readJsonFileSafe(path.join(ravenConfigDir, 'workflow-history.json'), fsImpl);
+  if (history && Array.isArray(history.entries) && history.entries.length > 0) {
+    const valid = history.entries
+      .filter((entry) => entry && typeof entry.configName === 'string' && entry.configName.trim())
+      .map((entry, idx) => ({
+        name: entry.configName.trim(),
+        ts: Date.parse(entry.lastUsedAt || '') || 0,
+        idx,
+      }))
+      .sort((a, b) => (b.ts !== a.ts ? b.ts - a.ts : a.idx - b.idx));
+    if (valid.length > 0) {
+      return { name: valid[0].name, source: 'workflow-history' };
+    }
+  }
+
+  return { name: '', source: '' };
+}
+
 export function formatHelp() {
   return `raven-workspace — 独立 Raven Workspace 管理 CLI（支持非交互幂等建区、加仓、归档）
 
@@ -32,6 +115,7 @@ ensure 选项:
   --base-branch <name>   Base 分支名（可选；留空走 raven 推荐或默认）
   --iteration <name>     迭代名（可选；绑单时自动从 raven om info 读取 sprintName）
   --scenario <names>     预定义场景名，逗号分隔（可选）
+  --workflow-config <n>  指定 Raven 工作流配置名（可选；留空自动复用 ~/.raven 本地配置/历史）
   --raven-root <dir>     Raven 根目录（默认 ~/raven）
 
 add-repo 选项:
@@ -107,6 +191,7 @@ export function parseArgs(argv) {
     baseBranch: '',
     iteration: '',
     scenario: [],
+    workflowConfig: '',
     ravenRoot: '',
   };
 
@@ -143,6 +228,8 @@ export function parseArgs(argv) {
       opts.iteration = nextValue();
     } else if (token === '--scenario' || token === '-s') {
       opts.scenario.push(...splitCsv(nextValue()));
+    } else if (token === '--workflow-config') {
+      opts.workflowConfig = nextValue();
     } else if (token === '--raven-root') {
       opts.ravenRoot = nextValue();
     } else if (!token.startsWith('-') && subcommand === 'ensure' && !opts.target) {
@@ -859,6 +946,13 @@ export async function runEnsureWorkspace(opts, deps) {
   let createOutput = '';
   let needPostAddRepos = false;
 
+  const resolvedWorkflow = resolveWorkflowConfig(opts, homeDir, fsImpl, deps.env ?? process.env);
+  if (resolvedWorkflow.name) {
+    deps.log?.(
+      `[raven-workspace] 使用工作流配置: ${resolvedWorkflow.name} (${resolvedWorkflow.source})`
+    );
+  }
+
   if (target.kind === 'named') {
     const args = ['new', target.workspaceName, '--yes', '--agent-bootstrap'];
     if (opts.branch) {
@@ -866,6 +960,9 @@ export async function runEnsureWorkspace(opts, deps) {
     }
     if (iteration) {
       args.push('--iteration', iteration);
+    }
+    if (resolvedWorkflow.name) {
+      args.push('--workflow-config', resolvedWorkflow.name);
     }
     deps.log?.(`[raven-workspace] 创建无单工作空间: raven ${args.join(' ')}`);
     const res = await deps.execRaven(args);
@@ -886,6 +983,9 @@ export async function runEnsureWorkspace(opts, deps) {
     if (opts.baseBranch) {
       args.push('--base-branch', opts.baseBranch);
     }
+    if (resolvedWorkflow.name) {
+      args.push('--workflow-config', resolvedWorkflow.name);
+    }
     deps.log?.(`[raven-workspace] 创建工作空间: raven ${args.join(' ')}`);
     const res = await deps.execRaven(args);
     createOutput = `${res.stdout || ''}\n${res.stderr || ''}`;
@@ -897,6 +997,9 @@ export async function runEnsureWorkspace(opts, deps) {
     }
     if (iteration) {
       args.push('--iteration', iteration);
+    }
+    if (resolvedWorkflow.name) {
+      args.push('--workflow-config', resolvedWorkflow.name);
     }
     deps.log?.(`[raven-workspace] 轻建区模式创建工作空间: raven ${args.join(' ')}`);
     const res = await deps.execRaven(args);
