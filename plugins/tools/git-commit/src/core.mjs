@@ -9,7 +9,7 @@ export const EXIT_CODES = {
 };
 
 export const VALID_STAGE_MODES = new Set(['all', 'tracked', 'staged']);
-export const VALID_AI_PROVIDERS = new Set(['auto', 'claude', 'codex', 'custom', 'heuristic']);
+export const VALID_AI_PROVIDERS = new Set(['auto', 't3', 'claude', 'codex', 'custom', 'heuristic']);
 export const VALID_STYLES = new Set(['conventional', 'concise', 'detailed']);
 export const VALID_LANGS = new Set(['auto', 'zh', 'en']);
 export const VALID_IF_CLEAN = new Set(['skip', 'fail']);
@@ -41,7 +41,7 @@ export function formatHelp() {
   --repo, --cwd, -C <dir>       可选：Git 仓库目录或其任意 worktree/子目录（默认当前目录）
   --stage <mode>                可选：暂存策略：all（默认，git add -A）| tracked（git add -u）| staged（仅提交已暂存）
   --message, -m <text>          可选：显式指定提交信息（填写后直接提交，不再自动生成）
-  --ai <provider>               可选：提交信息生成方式：auto（默认，优先 claude 其次 codex，不可用时回退内置规则）
+  --ai <provider>               可选：提交信息生成方式：t3 | auto（默认，优先 t3，其次 claude/codex，不可用时回退内置规则）
                                       | claude | codex | custom | heuristic
   --ai-cmd <cmd>                可选：--ai custom 时执行的自定义命令（支持 GIT_COMMIT_* 环境变量，stdout 作为提交信息）
   --ai-prompt <text>            可选：追加给 AI 的补充说明（如需求背景、关联单号、风格偏好）
@@ -709,12 +709,14 @@ export function buildCommitPrompt(ctx) {
         : `遵循 Conventional Commits 规范，仅输出单行标题（不超过 72 字符，格式：<type>(<scope>): <summary>，scope 可选；常用 type：feat / fix / refactor / docs / test / chore / perf / style），不要附加正文。`;
 
   const lines = [
-    `请根据以下 Git 变更生成一条准确、具体的 Git commit message。`,
+    `你正在协助自动化流水线生成一条准确、具体的 Git commit message。`,
     ``,
     `- 分支: ${ctx.branch || '(detached)'}`,
     `- 语言: ${langLabel}`,
     `- 格式要求: ${styleRule}`,
-    `- 严格约束: 只输出最终的 commit message 原文，不要包含 Markdown 代码块、引号、解释性前后缀或多余内容。`,
+    `- 自动化约束: 当前运行在无人值守流水线中，不要向用户提问或等待确认。`,
+    `- 只读约束: 严禁修改任何文件，严禁执行 git add、git commit、git push、git reset 等写操作；提交将由外层脚本完成。`,
+    `- 输出约束: 只输出最终的 commit message 原文，不要包含 Markdown 代码块、引号、解释性前后缀或多余内容。`,
     ``,
   ];
 
@@ -757,6 +759,98 @@ async function isBinaryAvailable(bin, deps) {
   return res.exitCode === 0;
 }
 
+export function parseT3JsonOutput(raw) {
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+  if (!trimmed) return null;
+
+  const tryParse = (text) => {
+    try {
+      const parsed = JSON.parse(text);
+      return parsed && typeof parsed === 'object' ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const direct = tryParse(trimmed);
+  if (direct) return direct;
+
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (lines[i].startsWith('{')) {
+      const parsed = tryParse(lines[i]);
+      if (parsed) return parsed;
+    }
+  }
+
+  if (trimmed.endsWith('}')) {
+    let idx = trimmed.lastIndexOf('\n{');
+    while (idx >= 0) {
+      const parsed = tryParse(trimmed.slice(idx + 1));
+      if (parsed) return parsed;
+      idx = trimmed.lastIndexOf('\n{', idx - 1);
+    }
+  }
+
+  return null;
+}
+
+function pickNonEmptyString(...values) {
+  for (const val of values) {
+    if (typeof val === 'string' && val.trim()) {
+      return val.trim();
+    }
+  }
+  return '';
+}
+
+export function extractT3ReplyText(parsed) {
+  if (!parsed || typeof parsed !== 'object') {
+    return '';
+  }
+
+  const direct = pickNonEmptyString(
+    parsed.reply,
+    parsed.text,
+    parsed.message,
+    parsed.response,
+    parsed.result,
+    parsed.answer,
+    typeof parsed.output === 'string' ? parsed.output : ''
+  );
+  if (direct) {
+    return direct;
+  }
+
+  if (parsed.output && typeof parsed.output === 'object') {
+    const nested = pickNonEmptyString(
+      parsed.output.commitMessage,
+      parsed.output.message,
+      parsed.output.subject,
+      parsed.output.text
+    );
+    if (nested) {
+      return nested;
+    }
+  }
+
+  if (Array.isArray(parsed.messages)) {
+    for (let i = parsed.messages.length - 1; i >= 0; i -= 1) {
+      const msg = parsed.messages[i];
+      if (!msg || typeof msg !== 'object') continue;
+      if (msg.role === 'assistant') {
+        const text = pickNonEmptyString(msg.text, msg.content, msg.message);
+        if (text) return text;
+      }
+    }
+  }
+
+  return '';
+}
+
 export async function resolveAiProviderCandidates(requested, aiCmd, deps) {
   const mode = String(requested || 'auto').trim().toLowerCase();
   if (mode === 'heuristic') {
@@ -768,7 +862,7 @@ export async function resolveAiProviderCandidates(requested, aiCmd, deps) {
     }
     return ['custom'];
   }
-  if (mode === 'claude' || mode === 'codex') {
+  if (mode === 't3' || mode === 'claude' || mode === 'codex') {
     const ok = await isBinaryAvailable(mode, deps);
     if (!ok) {
       throw new Error(`未检测到 AI CLI "${mode}"，请先安装或切换 --ai 选项`);
@@ -777,11 +871,10 @@ export async function resolveAiProviderCandidates(requested, aiCmd, deps) {
   }
   if (mode === 'auto') {
     const candidates = [];
-    if (await isBinaryAvailable('claude', deps)) {
-      candidates.push('claude');
-    }
-    if (await isBinaryAvailable('codex', deps)) {
-      candidates.push('codex');
+    for (const candidate of ['t3', 'claude', 'codex']) {
+      if (await isBinaryAvailable(candidate, deps)) {
+        candidates.push(candidate);
+      }
     }
     candidates.push('heuristic');
     return candidates;
@@ -791,6 +884,7 @@ export async function resolveAiProviderCandidates(requested, aiCmd, deps) {
 
 async function invokeAiMessageGenerator(provider, ctx, deps) {
   const fsImpl = deps.fs || fs;
+  const log = typeof deps.log === 'function' ? deps.log : () => {};
   const prompt = buildCommitPrompt(ctx);
 
   if (typeof deps.runAiGenerator === 'function') {
@@ -799,6 +893,70 @@ async function invokeAiMessageGenerator(provider, ctx, deps) {
 
   const baseEnv = { ...process.env };
   delete baseEnv.CLAUDECODE;
+
+  if (provider === 't3') {
+    // Ensure worktree directory is registered in T3 Code (best-effort)
+    await deps
+      .execCmd('t3', ['project', 'add', ctx.worktreeRoot], {
+        cwd: ctx.worktreeRoot,
+        env: baseEnv,
+        allowNonZero: true,
+      })
+      .catch(() => {});
+
+    const scopeLabel = ctx.branch || path.basename(ctx.worktreeRoot) || 'repo';
+    const title = `生成提交信息: ${scopeLabel}`;
+    const args = [
+      'thread',
+      'start',
+      '--wait',
+      '--json',
+      '--title',
+      title,
+      ctx.worktreeRoot,
+      '-',
+    ];
+    const res = await deps.execCmd('t3', args, {
+      cwd: ctx.worktreeRoot,
+      env: baseEnv,
+      input: prompt,
+      forwardStderr: true,
+      allowNonZero: true,
+    });
+
+    const parsed = parseT3JsonOutput(res?.stdout);
+    const thread =
+      parsed?.thread && typeof parsed.thread === 'object' ? parsed.thread : null;
+    const t3ThreadLink = pickNonEmptyString(parsed?.link, thread?.link);
+    const t3ThreadId = pickNonEmptyString(
+      parsed?.threadId,
+      parsed?.id,
+      thread?.threadId,
+      thread?.id
+    );
+    const reply = extractT3ReplyText(parsed);
+
+    if (t3ThreadLink) {
+      log(`[git-commit] T3 会话: ${t3ThreadLink}`);
+    }
+    if (res?.exitCode === 2) {
+      log('[git-commit] T3 返回等待输入状态（退出码 2），尝试提取已生成的提交信息...');
+    }
+
+    const errorText = pickNonEmptyString(
+      parsed?.error,
+      typeof parsed?.error === 'object' ? parsed?.error?.message : ''
+    );
+    const effectiveExitCode = res?.exitCode === 2 && reply ? 0 : res?.exitCode ?? 1;
+    return {
+      ...res,
+      exitCode: effectiveExitCode,
+      stdout: reply || (parsed ? '' : res?.stdout || ''),
+      stderr: res?.stderr || errorText || '',
+      ...(t3ThreadLink ? { t3ThreadLink } : {}),
+      ...(t3ThreadId ? { t3ThreadId } : {}),
+    };
+  }
 
   if (provider === 'claude') {
     const args = [
@@ -937,6 +1095,8 @@ async function generateCommitMessage(opts, ctx, deps, log) {
       return {
         message: cleaned,
         source: provider,
+        ...(res.t3ThreadLink ? { aiThreadLink: res.t3ThreadLink } : {}),
+        ...(res.t3ThreadId ? { aiThreadId: res.t3ThreadId } : {}),
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1077,7 +1237,12 @@ export async function runCommit(opts, deps) {
   }
 
   const effectiveLang = detectLanguage(opts.lang, recentCommits);
-  const { message, source: messageSource } = await generateCommitMessage(
+  const {
+    message,
+    source: messageSource,
+    aiThreadLink,
+    aiThreadId,
+  } = await generateCommitMessage(
     opts,
     {
       worktreeRoot,
@@ -1114,6 +1279,8 @@ export async function runCommit(opts, deps) {
         summary: subject,
         message,
         messageSource,
+        ...(aiThreadLink ? { aiThreadLink } : {}),
+        ...(aiThreadId ? { aiThreadId } : {}),
         stage: opts.stage,
         filesChanged: changeCtx.files.length,
         files: changeCtx.files.map((f) => f.path),
@@ -1162,6 +1329,8 @@ export async function runCommit(opts, deps) {
       summary: subject,
       message,
       messageSource,
+      ...(aiThreadLink ? { aiThreadLink } : {}),
+      ...(aiThreadId ? { aiThreadId } : {}),
       stage: opts.stage,
       filesChanged: changeCtx.files.length,
       files: changeCtx.files.map((f) => f.path),

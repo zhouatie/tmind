@@ -8,8 +8,10 @@ import { fileURLToPath } from 'node:url';
 import {
   buildCommitPrompt,
   detectLanguage,
+  extractT3ReplyText,
   generateHeuristicCommitMessage,
   parseArgs,
+  parseT3JsonOutput,
   resolveAiProviderCandidates,
   runCommit,
   sanitizeCommitMessage,
@@ -138,6 +140,9 @@ test('parseArgs parses options, defaults, inline values, and rejects invalid inp
   assert.equal(o.noVerify, true);
   assert.equal(o.dryRun, true);
 
+  const t3Opt = parseArgs(['--ai', 't3']);
+  assert.equal(t3Opt.ai, 't3');
+
   assert.throws(() => parseArgs(['--stage', 'weird']), /--stage/);
   assert.throws(() => parseArgs(['--ai', 'gpt99']), /--ai/);
   assert.throws(() => parseArgs(['--style', 'poem']), /--style/);
@@ -191,17 +196,26 @@ test('generateHeuristicCommitMessage infers type, scope, language, and detailed 
   assert.match(msg2, /^docs: update guide\.md, README\.md \(2 files\)\n\n- Update docs\/guide\.md\n- Update README\.md$/);
 });
 
-test('resolveAiProviderCandidates resolves auto priority and validates explicit providers', async () => {
+test('resolveAiProviderCandidates resolves auto priority (t3 first) and validates explicit providers', async () => {
   const autoAll = await resolveAiProviderCandidates('auto', '', {
     checkBinary: async () => true,
   });
-  assert.deepEqual(autoAll, ['claude', 'codex', 'heuristic']);
+  assert.deepEqual(autoAll, ['t3', 'claude', 'codex', 'heuristic']);
 
   const autoNone = await resolveAiProviderCandidates('auto', '', {
     checkBinary: async () => false,
   });
   assert.deepEqual(autoNone, ['heuristic']);
 
+  const explicitT3 = await resolveAiProviderCandidates('t3', '', {
+    checkBinary: async (bin) => bin === 't3',
+  });
+  assert.deepEqual(explicitT3, ['t3']);
+
+  await assert.rejects(
+    () => resolveAiProviderCandidates('t3', '', { checkBinary: async () => false }),
+    /未检测到 AI CLI "t3"/
+  );
   await assert.rejects(
     () => resolveAiProviderCandidates('claude', '', { checkBinary: async () => false }),
     /未检测到 AI CLI/
@@ -210,6 +224,75 @@ test('resolveAiProviderCandidates resolves auto priority and validates explicit 
     () => resolveAiProviderCandidates('custom', '', {}),
     /--ai-cmd/
   );
+});
+
+test('parseT3JsonOutput and extractT3ReplyText parse T3 JSON output reliably', () => {
+  const parsed = parseT3JsonOutput(
+    'some banner line\n{"threadId":"th_123","link":"t3://thread/th_123","reply":"feat(core): 支持 T3 自动提交"}'
+  );
+  assert.equal(parsed?.threadId, 'th_123');
+  assert.equal(extractT3ReplyText(parsed), 'feat(core): 支持 T3 自动提交');
+
+  assert.equal(
+    extractT3ReplyText({
+      messages: [
+        { role: 'user', text: 'hi' },
+        { role: 'assistant', text: 'fix(ui): 修复弹窗滚动' },
+      ],
+    }),
+    'fix(ui): 修复弹窗滚动'
+  );
+});
+
+test('runCommit invokes T3 Code CLI natively and exposes aiThreadLink / aiThreadId', async () => {
+  const tmp = makeTempDir();
+  try {
+    const repoDir = initGitRepo(tmp);
+    fs.writeFileSync(path.join(repoDir, 't3-feature.ts'), 'export const ok = true;\n', 'utf-8');
+
+    const calls = [];
+    const res = await runCommit(parseArgs(['--repo', repoDir, '--ai', 't3', '--lang', 'zh']), {
+      execGit: execGitAsync,
+      execShell: execShellAsync,
+      checkBinary: async (bin) => bin === 't3',
+      execCmd: async (bin, args, options) => {
+        calls.push({ bin, args, input: options?.input });
+        if (bin === 't3' && args[0] === 'project') {
+          return { exitCode: 0, stdout: '', stderr: '' };
+        }
+        if (bin === 't3' && args[0] === 'thread') {
+          assert.ok(args.includes('start'));
+          assert.ok(args.includes('--wait'));
+          assert.ok(args.includes('--json'));
+          assert.match(options?.input || '', /严禁修改任何文件/);
+          assert.match(options?.input || '', /t3-feature\.ts/);
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              threadId: 'th_commit_01',
+              link: 't3://thread/th_commit_01',
+              reply: '```text\nfeat(git-commit): 新增 t3-feature 导出\n```',
+            }),
+            stderr: '',
+          };
+        }
+        return execCmdAsync(bin, args, options);
+      },
+    });
+
+    assert.equal(calls.length, 2);
+    assert.equal(calls[0].bin, 't3');
+    assert.deepEqual(calls[0].args, ['project', 'add', fs.realpathSync(repoDir)]);
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.result.committed, true);
+    assert.equal(res.result.messageSource, 't3');
+    assert.equal(res.result.subject, 'feat(git-commit): 新增 t3-feature 导出');
+    assert.equal(res.result.aiThreadLink, 't3://thread/th_commit_01');
+    assert.equal(res.result.aiThreadId, 'th_commit_01');
+    assert.equal(gitSync(repoDir, ['log', '-1', '--pretty=%B']), 'feat(git-commit): 新增 t3-feature 导出');
+  } finally {
+    removeTempDir(tmp);
+  }
 });
 
 test('runCommit skips cleanly when working tree is clean (default) and fails with --if-clean fail', async () => {
