@@ -1,0 +1,15 @@
+{
+  "name": "disk-cleanup-cli",
+  "version": "0.1.0",
+  "description": "Standalone CLI to scan and safely clean macOS caches, developer build artifacts, old simulator runtimes, and downloaded installers.",
+  "type": "module",
+  "bin": {
+    "disk-cleanup-cli": "./bin/disk-cleanup-cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

@@ -130,6 +130,7 @@ node packages/cli/dist/index.js
 | `overmind-task` | 任务 | oneshot | 通过独立 CLI + `mws` 创建 Overmind `TASK` 或 `SUB_TASK` 任务（自动识别父单类型、规避子任务接口坑、内置标题查重、提交前 `mws --dry-run` 校验、建后回读及父子挂载核验，支持手动 / T3 Code AI 起草 / JSON / 文件 / 上游输出导入），向下提供 `issueKey`、`issueUrl`、`issueType`、`parentIssueKey`、`issueTitle` |
 | `overmind-testcase` | 测试 | oneshot | 通过独立 CLI + `mws` 为 Overmind 任务自动查询或创建测试计划、添加 `TESTCASE_EXE` 用例、写入前置条件/步骤/预期/是否冒烟，默认支持 T3 Code 自动生成，以及手动/JSON/文件/上游输出导入、可选流转「测试通过」及回读校验 |
 | `febase-pretest-deploy` | 部署 | oneshot | 通过独立 CLI + `mws` 一键部署 Febase 预发测试环境（仅限 `PRETEST`） |
+| `disk-cleanup` | 系统 | oneshot | 通过独立 CLI 按分类扫描并安全清理应用缓存、开发构建缓存、旧版模拟器及 Downloads 安装包（支持仅扫描预览） |
 
 示例插件都是普通 JSON，可按同一协议自建工具。
 
