@@ -123,7 +123,6 @@ node packages/cli/dist/index.js
 | `raven-ws-archive` | 工作区 | oneshot | 手动归档当前 Raven 工作空间 |
 | `shell-command` | 开发 | oneshot | 执行任意 Shell 命令 |
 | `node-service` | 开发 | daemon | 在 `cwd` 中启动 Node 服务 |
-| `agent-claude` | AI | oneshot | 调用 `claude -p`，可读取上游输出 |
 | `t3-thread` | AI | oneshot | 在 `cwd` 中启动 t3 开发任务 |
 | `popo-doc` | 文档 | oneshot | 通过 `popo-cli` 读取 POPO 文档 |
 | `bugbash-doc` | 文档 | oneshot | 通过独立 CLI + `mws` + `popo-cli` 自动补全 Febase 发布单与客户端测试包二维码，在 POPO 个人空间「开发记录」目录创建或更新标准 Bugbash 文档 |

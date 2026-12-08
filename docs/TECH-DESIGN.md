@@ -14,7 +14,6 @@ tmind/
 ├── plugins/           # 完全独立于 tmind 核心的示例 CLI 工具清单（通过 tmind tool install 安装）
 │   ├── project-dir.json
 │   ├── node-service.json
-│   ├── agent-claude.json
 │   ├── t3-thread.json
 │   └── popo-doc.json
 ├── docs/
@@ -228,6 +227,5 @@ export interface WorkflowDocument {
 1. `project-dir.json` — 项目目录（`category: "工作区"`，`applicableParents: ["root", "*"]`，`provides.cwd`，`directory` 选择器）
 2. `node-service.json` — 启动 Node 服务（`category: "开发"`，`mode: "daemon"`，`applicableParents: ["capability:cwd"]`，支持自定义脚本如 `npm run dev`）
 3. `shell-command.json` — 执行 Shell 命令（`category: "开发"`，`mode: "oneshot"`，`applicableParents: ["*"]`）
-4. `agent-claude.json` — Agent 节点（`category: "AI"`，`mode: "oneshot"`，弹窗输入 Prompt，自动注入 `{{parent.output}}`）
-5. `t3-thread.json` — T3 开发任务（`category: "AI"`，`mode: "oneshot"`，调用 `t3-thread-cli`）
-6. `popo-doc.json` — 读取 POPO 文档（`category: "文档"`，`mode: "oneshot"`，调用 `popo-cli popo doc_get_doc_detail`）
+4. `t3-thread.json` — T3 开发任务（`category: "AI"`，`mode: "oneshot"`，调用 `t3-thread-cli`）
+5. `popo-doc.json` — 读取 POPO 文档（`category: "文档"`，`mode: "oneshot"`，调用 `popo-cli popo doc_get_doc_detail`）
