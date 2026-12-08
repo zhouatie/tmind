@@ -110,7 +110,7 @@ node packages/cli/dist/index.js
 
 ### 内置插件
 
-仓库根目录 `plugins/` 提供 7 个通用内置插件（与核心解耦，用 `tmind tool install ./plugins` 安装）：
+仓库根目录 `plugins/` 提供 8 个通用内置插件（与核心解耦，用 `tmind tool install ./plugins` 安装）：
 
 | 插件 | 分类 | 模式 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -118,6 +118,7 @@ node packages/cli/dist/index.js
 | `git-worktree` | 工作区 | oneshot | 通过独立 CLI + `git worktree` 幂等创建或复用独立分支工作树（并发安全、支持依赖自动同步/CoW 克隆/软链、`.worktree.json` 及初始化命令），向下提供 `cwd`、`branch`、`repoRoot` |
 | `git-commit` | 工作区 | oneshot | 通过独立 CLI 自动暂存变更并调用 T3 Code（或内置规则 / 自定义命令）生成提交信息完成 Git 提交，无变更时可自动跳过，向下提供 `cwd`、`branch`、`repoRoot`、`commit` |
 | `git-merge` | 工作区 | oneshot | 通过独立 CLI 将开发分支合并到主干分支，遇冲突自动调用 AI（Claude Code / Codex / 自定义命令）解决并校验提交，完成后可自动删除本地/远程开发分支及关联 Worktree，向下提供主干 `cwd`、`branch`、`repoRoot` |
+| `git-push` | 工作区 | oneshot | 通过独立 CLI 将本地分支推送到远程仓库，支持自动建立上游跟踪、安全强推（`--force-with-lease`）、推送标签、无新提交跳过与演练模式，向下提供 `cwd`、`branch`、`repoRoot`、`commit`、`remote`、`remoteBranch` |
 | `shell-command` | 开发 | oneshot | 执行任意 Shell 命令 |
 | `node-service` | 开发 | daemon | 在 `cwd` 中启动 Node 服务 |
 | `t3-thread` | AI | oneshot | 在 `cwd` 中启动 t3 开发任务 |

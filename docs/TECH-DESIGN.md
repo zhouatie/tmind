@@ -16,6 +16,7 @@ tmind/
 │   ├── git-worktree.json
 │   ├── git-commit.json
 │   ├── git-merge.json
+│   ├── git-push.json
 │   ├── node-service.json
 │   ├── shell-command.json
 │   └── t3-thread.json
@@ -225,14 +226,15 @@ export interface WorkflowDocument {
 
 ## 7. 内置通用插件包（`plugins/`）
 
-为提供开箱即用的通用开发能力且保持与核心零耦合，在项目根目录 `plugins/` 下提供 7 个内置 JSON 清单，用户可通过 `tmind tool install ./plugins` 一键安装到 `~/.tmind/tools/`：
+为提供开箱即用的通用开发能力且保持与核心零耦合，在项目根目录 `plugins/` 下提供 8 个内置 JSON 清单，用户可通过 `tmind tool install ./plugins` 一键安装到 `~/.tmind/tools/`：
 
 1. `project-dir.json` — 项目目录（`category: "工作区"`，`applicableParents: ["root", "*"]`，`provides.cwd`，`directory` 选择器）
 2. `git-worktree.json` — Git Worktree（`category: "工作区"`，`mode: "oneshot"`，调用 `git-worktree-cli`）
 3. `git-commit.json` — Git 自动提交（`category: "工作区"`，`mode: "oneshot"`，调用 `git-commit-cli`）
 4. `git-merge.json` — Git 合并主干（`category: "工作区"`，`mode: "oneshot"`，调用 `git-merge-cli`）
-5. `node-service.json` — 启动 Node 服务（`category: "开发"`，`mode: "daemon"`，`applicableParents: ["capability:cwd"]`，支持自定义脚本如 `npm run dev`）
-6. `shell-command.json` — 执行 Shell 命令（`category: "开发"`，`mode: "oneshot"`，`applicableParents: ["*"]`）
-7. `t3-thread.json` — T3 开发任务（`category: "AI"`，`mode: "oneshot"`，调用 `t3-thread-cli`）
+5. `git-push.json` — Git 推送远程（`category: "工作区"`，`mode: "oneshot"`，调用 `git-push-cli`）
+6. `node-service.json` — 启动 Node 服务（`category: "开发"`，`mode: "daemon"`，`applicableParents: ["capability:cwd"]`，支持自定义脚本如 `npm run dev`）
+7. `shell-command.json` — 执行 Shell 命令（`category: "开发"`，`mode: "oneshot"`，`applicableParents: ["*"]`）
+8. `t3-thread.json` — T3 开发任务（`category: "AI"`，`mode: "oneshot"`，调用 `t3-thread-cli`）
 
 其余业务或外部插件维护在独立插件仓库中，通过同一 `tmind tool install <dir>` 协议加载。

@@ -39,6 +39,7 @@ import {
   Target,
   TerminalSquare,
   Trash,
+  Upload,
   Xmark,
   type IconComponent,
 } from 'reicon-react';
@@ -83,6 +84,7 @@ const ICON_MAP: Record<string, IconComponent> = {
   stop: Stop,
   terminal: TerminalSquare,
   trash: Trash,
+  upload: Upload,
   close: Xmark,
 };
 
