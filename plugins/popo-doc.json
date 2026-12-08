@@ -1,6 +1,7 @@
 {
   "id": "popo-doc",
   "name": "POPO 文档",
+  "description": "抓取指定 POPO 文档内容并输出给下游节点",
   "category": "文档",
   "icon": "document",
   "mode": "oneshot",

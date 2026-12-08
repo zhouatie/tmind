@@ -60,6 +60,10 @@ export function validateToolManifest(raw: unknown): ToolManifest {
   return {
     id: obj.id.trim(),
     name: obj.name.trim(),
+    description:
+      typeof obj.description === 'string' && obj.description.trim()
+        ? obj.description.trim()
+        : undefined,
     category: obj.category.trim(),
     icon: typeof obj.icon === 'string' ? obj.icon.trim() : undefined,
     mode: obj.mode,

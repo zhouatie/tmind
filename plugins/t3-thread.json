@@ -1,6 +1,7 @@
 {
   "id": "t3-thread",
   "name": "T3 开发任务",
+  "description": "在 T3 中发起自动化开发任务，支持 Worktree 隔离",
   "category": "AI",
   "icon": "sparkles",
   "mode": "oneshot",

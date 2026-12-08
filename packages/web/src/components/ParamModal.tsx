@@ -1,11 +1,13 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { api } from '../api';
+import { formatToolMeta, renderCommandPreview } from '../preview';
 import type { InstalledTool, ToolParamField } from '../types';
 import { Dropdown } from './Dropdown';
 import { Icon } from './Icon';
 
 export interface ParamModalProps {
   tool: InstalledTool;
+  parentContext?: Record<string, string>;
   initialValues?: Record<string, unknown>;
   submitLabel?: string;
   onCancel: () => void;
@@ -14,6 +16,7 @@ export interface ParamModalProps {
 
 export const ParamModal: React.FC<ParamModalProps> = ({
   tool,
+  parentContext,
   initialValues,
   submitLabel = '执行',
   onCancel,
@@ -39,6 +42,16 @@ export const ParamModal: React.FC<ParamModalProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [pickingKey, setPickingKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  const previewMeta = useMemo(
+    () => formatToolMeta(tool.manifest, parentContext),
+    [tool.manifest, parentContext]
+  );
+
+  const commandPreview = useMemo(
+    () => renderCommandPreview(tool.manifest, parentContext, values),
+    [tool.manifest, parentContext, values]
+  );
 
   const setField = (key: string, val: unknown) => {
     setValues((prev) => ({ ...prev, [key]: val }));
@@ -161,6 +174,11 @@ export const ParamModal: React.FC<ParamModalProps> = ({
                 )}
               </div>
             ))}
+          </div>
+
+          <div className="command-preview">
+            <div className="command-preview-meta">{previewMeta}</div>
+            <div className="command-preview-code">$ {commandPreview}</div>
           </div>
 
           {error && <p className="error-text">{error}</p>}

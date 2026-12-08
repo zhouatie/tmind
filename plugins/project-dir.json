@@ -1,6 +1,7 @@
 {
   "id": "project-dir",
   "name": "项目目录",
+  "description": "绑定本地项目目录，向子节点提供工作目录上下文",
   "category": "工作区",
   "icon": "folder",
   "mode": "oneshot",

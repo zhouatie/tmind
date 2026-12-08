@@ -1,6 +1,7 @@
 {
   "id": "agent-claude",
   "name": "Agent",
+  "description": "调用 Claude CLI 执行自然语言任务，可接收上游输出",
   "category": "AI",
   "icon": "sparkles",
   "mode": "oneshot",

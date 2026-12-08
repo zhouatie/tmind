@@ -1,6 +1,7 @@
 {
   "id": "git-worktree",
   "name": "Git Worktree",
+  "description": "创建或复用指定分支的 Git Worktree 目录并提供工作区上下文",
   "category": "工作区",
   "icon": "hierarchy",
   "mode": "oneshot",

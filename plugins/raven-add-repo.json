@@ -1,6 +1,7 @@
 {
   "id": "raven-add-repo",
   "name": "Raven 添加仓库",
+  "description": "向当前 Raven 工作区追加代码仓库",
   "category": "工作区",
   "icon": "add",
   "mode": "oneshot",

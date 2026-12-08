@@ -1,6 +1,7 @@
 {
   "id": "t3-serve",
   "name": "T3 服务",
+  "description": "以当前目录在后台启动 T3 本地服务",
   "category": "AI",
   "icon": "code",
   "mode": "daemon",

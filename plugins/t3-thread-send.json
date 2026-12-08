@@ -1,6 +1,7 @@
 {
   "id": "t3-thread-send",
   "name": "T3 继续对话",
+  "description": "向上游 T3 开发线程发送下一轮指令并等待响应",
   "category": "AI",
   "icon": "send",
   "mode": "oneshot",

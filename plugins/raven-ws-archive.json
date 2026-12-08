@@ -1,6 +1,7 @@
 {
   "id": "raven-ws-archive",
   "name": "Raven 归档工作区",
+  "description": "归档当前或指定工单的 Raven 工作区",
   "category": "工作区",
   "icon": "box",
   "mode": "oneshot",

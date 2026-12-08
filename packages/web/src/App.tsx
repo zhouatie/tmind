@@ -706,17 +706,22 @@ const WorkspaceCanvas: React.FC = () => {
     [toolsById]
   );
 
-  const applicableToolsForMenu = useMemo(() => {
-    if (!contextMenu || !activeWorkflow) return [];
+  const menuContextInfo = useMemo(() => {
+    if (!contextMenu || !activeWorkflow) {
+      return { context: {} as Record<string, string>, tools: [] as InstalledTool[] };
+    }
     const { context: parentCtx, capabilities } = resolveClientNodeContext(
       activeWorkflow,
       contextMenu.node.id,
       toolsById,
       states
     );
-    return tools.filter((t) =>
-      isToolApplicableClient(t.manifest, contextMenu.node, parentCtx, capabilities)
-    );
+    return {
+      context: parentCtx,
+      tools: tools.filter((t) =>
+        isToolApplicableClient(t.manifest, contextMenu.node, parentCtx, capabilities)
+      ),
+    };
   }, [contextMenu, activeWorkflow, tools, toolsById, states]);
 
   const selectedNodeFollowUp = useMemo(() => {
@@ -741,6 +746,26 @@ const WorkspaceCanvas: React.FC = () => {
         : Boolean(states[selectedNode.id] || selectedNode.resolvedContext);
     return { config, canFollowUp: hasRequiredContext };
   }, [selectedNode, activeWorkflow, toolsById, states]);
+
+  const pendingParentContext = useMemo(() => {
+    if (!pendingTool || !activeWorkflow) return {};
+    return resolveClientNodeContext(
+      activeWorkflow,
+      pendingTool.parentNode.id,
+      toolsById,
+      states
+    ).context;
+  }, [pendingTool, activeWorkflow, toolsById, states]);
+
+  const editingParentContext = useMemo(() => {
+    if (!editingNode || !activeWorkflow || !editingNode.node.parentId) return {};
+    return resolveClientNodeContext(
+      activeWorkflow,
+      editingNode.node.parentId,
+      toolsById,
+      states
+    ).context;
+  }, [editingNode, activeWorkflow, toolsById, states]);
 
   const workflowOptions = useMemo(
     () => workflows.map((wf) => ({ value: wf.id, label: wf.name })),
@@ -851,7 +876,8 @@ const WorkspaceCanvas: React.FC = () => {
           x={contextMenu.x}
           y={contextMenu.y}
           targetNode={contextMenu.node}
-          tools={applicableToolsForMenu}
+          parentContext={menuContextInfo.context}
+          tools={menuContextInfo.tools}
           isRunning={
             states[contextMenu.node.id]?.status === 'running' ||
             states[contextMenu.node.id]?.status === 'ready'
@@ -871,6 +897,7 @@ const WorkspaceCanvas: React.FC = () => {
       {pendingTool && (
         <ParamModal
           tool={pendingTool.tool}
+          parentContext={pendingParentContext}
           onCancel={() => setPendingTool(null)}
           onSubmit={handleSubmitParams}
         />
@@ -879,6 +906,7 @@ const WorkspaceCanvas: React.FC = () => {
       {editingNode && (
         <ParamModal
           tool={editingNode.tool}
+          parentContext={editingParentContext}
           initialValues={editingNode.node.params}
           submitLabel="更新并执行"
           onCancel={() => setEditingNode(null)}

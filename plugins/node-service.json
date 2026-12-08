@@ -1,6 +1,7 @@
 {
   "id": "node-service",
   "name": "Node 服务",
+  "description": "在当前目录后台启动 Node 服务，匹配就绪日志后放行下游",
   "category": "开发",
   "icon": "server",
   "mode": "daemon",

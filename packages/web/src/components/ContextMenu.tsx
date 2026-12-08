@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { InstalledTool, WorkflowNode } from '../types';
+import { formatToolMeta, renderCommandPreview } from '../preview';
 import { Icon } from './Icon';
 
 interface Point {
@@ -33,11 +34,15 @@ function isPointInTriangle(p: Point, a: Point, b: Point, c: Point): boolean {
 
 const OPEN_DELAY_MS = 100;
 const CLOSE_DELAY_MS = 220;
+const PREVIEW_OPEN_DELAY_MS = 300;
+const PREVIEW_SWITCH_DELAY_MS = 80;
+const PREVIEW_WIDTH = 280;
 
 export interface ContextMenuProps {
   x: number;
   y: number;
   targetNode: WorkflowNode;
+  parentContext?: Record<string, string>;
   tools: InstalledTool[];
   isRunning: boolean;
   canEditNode?: boolean;
@@ -55,6 +60,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   x,
   y,
   targetNode,
+  parentContext,
   tools,
   isRunning,
   canEditNode,
@@ -70,6 +76,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   const menuRef = useRef<HTMLDivElement>(null);
   const subMenuRef = useRef<HTMLDivElement>(null);
   const primaryItemRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const subItemRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   const categories = useMemo(() => {
     const grouped = new Map<string, InstalledTool[]>();
@@ -122,19 +129,40 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     top: 0,
     flipped: false,
   });
+  const [previewTool, setPreviewTool] = useState<InstalledTool | null>(null);
+  const [previewPos, setPreviewPos] = useState<{ left: number; top: number }>({
+    left: 0,
+    top: 0,
+  });
 
   const openTimerRef = useRef<number | null>(null);
   const closeTimerRef = useRef<number | null>(null);
+  const previewTimerRef = useRef<number | null>(null);
+  const previewOpenRef = useRef(false);
   const lastPointerRef = useRef<Point>({ x, y });
   const triangleApexRef = useRef<Point>({ x, y });
   const pendingCategoryRef = useRef<{ category: string; el: HTMLElement; index: number } | null>(
     null
   );
 
+  previewOpenRef.current = previewTool !== null;
+
   const activeCategoryItems = useMemo(() => {
     if (!activeCategory) return [];
     return categories.find((c) => c.name === activeCategory)?.items || [];
   }, [activeCategory, categories]);
+
+  const clearPreviewTimer = useCallback(() => {
+    if (previewTimerRef.current !== null) {
+      window.clearTimeout(previewTimerRef.current);
+      previewTimerRef.current = null;
+    }
+  }, []);
+
+  const hidePreview = useCallback(() => {
+    clearPreviewTimer();
+    setPreviewTool(null);
+  }, [clearPreviewTimer]);
 
   const clearTimers = useCallback(() => {
     if (openTimerRef.current !== null) {
@@ -145,7 +173,8 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       window.clearTimeout(closeTimerRef.current);
       closeTimerRef.current = null;
     }
-  }, []);
+    clearPreviewTimer();
+  }, [clearPreviewTimer]);
 
   useEffect(() => {
     const handleOutside = (e: MouseEvent) => {
@@ -189,10 +218,11 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         Math.max(16, rect.top - 4),
         Math.max(16, window.innerHeight - subHeight - 16)
       );
+      hidePreview();
       setSubMenuPos({ left, top, flipped: !fitsRight });
       setActiveCategory(category);
     },
-    [categories]
+    [categories, hidePreview]
   );
 
   const syncSubmenuForPrimaryIndex = useCallback(
@@ -206,10 +236,11 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           openCategoryNow(item.category, el);
         }
       } else {
+        hidePreview();
         setActiveCategory(null);
       }
     },
-    [clearTimers, openCategoryNow, primaryItems]
+    [clearTimers, hidePreview, openCategoryNow, primaryItems]
   );
 
   // When opened via Tab, immediately open the first category's submenu if applicable
@@ -362,6 +393,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           }
         } else if (e.key === exitSubKey) {
           if (focusedColumn === 'sub') {
+            hidePreview();
             setFocusedColumn('primary');
           }
         }
@@ -377,6 +409,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         if (focusedColumn === 'sub') {
           const tool = activeCategoryItems[subIndex];
           if (tool) {
+            hidePreview();
             onSelectTool(tool);
             onClose();
           }
@@ -399,12 +432,81 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     activeCategoryItems,
     subMenuPos.flipped,
     clearTimers,
+    hidePreview,
     openCategoryNow,
     syncSubmenuForPrimaryIndex,
     activatePrimaryItem,
     onSelectTool,
     onClose,
   ]);
+
+  const computePreviewPos = useCallback(
+    (itemEl: HTMLElement): { left: number; top: number } => {
+      const itemRect = itemEl.getBoundingClientRect();
+      const subRect = subMenuRef.current?.getBoundingClientRect() ?? itemRect;
+      const menuRect = menuRef.current?.getBoundingClientRect();
+      const margin = 16;
+      const gap = 8;
+      const estHeight = 132;
+      const sideTop = Math.min(
+        Math.max(margin, itemRect.top - 4),
+        window.innerHeight - estHeight - margin
+      );
+
+      if (!subMenuPos.flipped && subRect.right + gap + PREVIEW_WIDTH <= window.innerWidth - margin) {
+        return { left: subRect.right + gap, top: sideTop };
+      }
+      if (subMenuPos.flipped && subRect.left - PREVIEW_WIDTH - gap >= margin) {
+        return { left: subRect.left - PREVIEW_WIDTH - gap, top: sideTop };
+      }
+      if (!subMenuPos.flipped && menuRect && menuRect.left - PREVIEW_WIDTH - gap >= margin) {
+        return { left: menuRect.left - PREVIEW_WIDTH - gap, top: sideTop };
+      }
+      if (
+        subMenuPos.flipped &&
+        menuRect &&
+        menuRect.right + gap + PREVIEW_WIDTH <= window.innerWidth - margin
+      ) {
+        return { left: menuRect.right + gap, top: sideTop };
+      }
+
+      const fallbackLeft = Math.min(
+        Math.max(margin, subRect.left),
+        window.innerWidth - PREVIEW_WIDTH - margin
+      );
+      if (subRect.bottom + gap + estHeight <= window.innerHeight - margin) {
+        return { left: fallbackLeft, top: subRect.bottom + gap };
+      }
+      return { left: fallbackLeft, top: Math.max(margin, subRect.top - estHeight - gap) };
+    },
+    [subMenuPos.flipped]
+  );
+
+  const schedulePreview = useCallback(
+    (tool: InstalledTool, itemEl: HTMLElement) => {
+      clearPreviewTimer();
+      const delay = previewOpenRef.current ? PREVIEW_SWITCH_DELAY_MS : PREVIEW_OPEN_DELAY_MS;
+      previewTimerRef.current = window.setTimeout(() => {
+        setPreviewPos(computePreviewPos(itemEl));
+        setPreviewTool(tool);
+      }, delay);
+    },
+    [clearPreviewTimer, computePreviewPos]
+  );
+
+  useEffect(() => {
+    if (!activeCategory || focusedColumn !== 'sub') {
+      hidePreview();
+      return;
+    }
+    const tool = activeCategoryItems[subIndex];
+    const itemEl = subItemRefs.current[subIndex];
+    if (tool && itemEl) {
+      schedulePreview(tool, itemEl);
+    } else {
+      hidePreview();
+    }
+  }, [activeCategory, focusedColumn, subIndex, activeCategoryItems, schedulePreview, hidePreview]);
 
   const isCursorInSafeTriangle = (current: Point): boolean => {
     if (!activeCategory || !subMenuRef.current) return false;
@@ -492,6 +594,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     }
     if (activeCategory && closeTimerRef.current === null) {
       closeTimerRef.current = window.setTimeout(() => {
+        hidePreview();
         setActiveCategory(null);
       }, CLOSE_DELAY_MS);
     }
@@ -504,6 +607,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     }
     if (activeCategory) {
       closeTimerRef.current = window.setTimeout(() => {
+        hidePreview();
         setActiveCategory(null);
       }, CLOSE_DELAY_MS);
     }
@@ -518,6 +622,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   };
 
   const handleSubMenuLeave = () => {
+    hidePreview();
     closeTimerRef.current = window.setTimeout(() => {
       setActiveCategory(null);
     }, CLOSE_DELAY_MS);
@@ -533,6 +638,16 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           item.kind === 'delete'
       ),
     [primaryItems]
+  );
+
+  const previewMeta = useMemo(
+    () => (previewTool ? formatToolMeta(previewTool.manifest, parentContext) : ''),
+    [previewTool, parentContext]
+  );
+
+  const previewCommand = useMemo(
+    () => (previewTool ? renderCommandPreview(previewTool.manifest, parentContext) : ''),
+    [previewTool, parentContext]
   );
 
   return (
@@ -654,19 +769,32 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           style={{ left: subMenuPos.left, top: subMenuPos.top }}
           onMouseEnter={handleSubMenuEnter}
           onMouseLeave={handleSubMenuLeave}
+          onBlur={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              hidePreview();
+            }
+          }}
         >
           {activeCategoryItems.map((tool, idx) => {
             const isFocused = focusedColumn === 'sub' && subIndex === idx;
             return (
               <button
                 key={tool.manifest.id}
+                ref={(el) => {
+                  subItemRefs.current[idx] = el;
+                }}
                 type="button"
                 className={`context-menu-item ${isFocused ? 'is-focused' : ''}`}
                 onMouseEnter={() => {
                   setFocusedColumn('sub');
                   setSubIndex(idx);
                 }}
+                onFocus={() => {
+                  setFocusedColumn('sub');
+                  setSubIndex(idx);
+                }}
                 onClick={() => {
+                  hidePreview();
                   onSelectTool(tool);
                   onClose();
                 }}
@@ -681,6 +809,20 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
               </button>
             );
           })}
+        </div>
+      )}
+
+      {activeCategory && previewTool && (
+        <div
+          className="context-menu-preview"
+          role="tooltip"
+          style={{ left: previewPos.left, top: previewPos.top }}
+        >
+          <div className="context-menu-preview-meta">{previewMeta}</div>
+          {previewTool.manifest.description && (
+            <p className="context-menu-preview-desc">{previewTool.manifest.description}</p>
+          )}
+          <div className="context-menu-preview-command">$ {previewCommand}</div>
         </div>
       )}
     </>

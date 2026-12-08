@@ -1,6 +1,7 @@
 {
   "id": "raven-workspace",
   "name": "Raven 工作区",
+  "description": "通过 Raven 创建或复用工单工作区并提供目录上下文",
   "category": "工作区",
   "icon": "folder",
   "mode": "oneshot",

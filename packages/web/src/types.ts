@@ -31,6 +31,7 @@ export interface ToolFollowUpConfig {
 export interface ToolManifest {
   id: string;
   name: string;
+  description?: string;
   category: string;
   icon?: string;
   mode: 'oneshot' | 'daemon';

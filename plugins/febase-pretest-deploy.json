@@ -1,6 +1,7 @@
 {
   "id": "febase-pretest-deploy",
   "name": "Febase 预发测试部署",
+  "description": "将当前目录分支部署到 Febase 预发测试环境",
   "category": "部署",
   "icon": "send",
   "mode": "oneshot",
