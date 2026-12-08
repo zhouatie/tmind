@@ -15,7 +15,9 @@ import {
   type WorkflowRequiredInputs,
 } from '../workflow-inputs';
 import { getNewRunShortcutLabel, NEW_RUN_ARIA_KEYSHORTCUTS } from '../shortcuts';
+import { hasWorkflowMemo } from '../workflow-memo';
 import { Icon } from './Icon';
+import { MemoContentView } from './WorkflowMemoDrawer';
 
 export interface WorkflowInputsDrawerProps {
   workflow: WorkflowDocument;
@@ -27,6 +29,8 @@ export interface WorkflowInputsDrawerProps {
   onHoverParam?: (paramId: string | null, expectedPrevId?: string) => void;
   onFocusNode?: (nodeId: string) => void;
   onRenameWorkflow?: () => void;
+  onOpenMemo?: () => void;
+  onToggleMemoChecklist?: (lineIndex: number) => void;
   onEditInputs: () => void;
   onStartRun: () => void;
   onEditNode: (node: WorkflowNode) => void;
@@ -45,6 +49,8 @@ export const WorkflowInputsDrawer: React.FC<WorkflowInputsDrawerProps> = ({
   onHoverParam,
   onFocusNode,
   onRenameWorkflow,
+  onOpenMemo,
+  onToggleMemoChecklist,
   onEditInputs,
   onStartRun,
   onEditNode,
@@ -198,6 +204,19 @@ export const WorkflowInputsDrawer: React.FC<WorkflowInputsDrawerProps> = ({
               <Icon name="edit" />
             </button>
           )}
+          {onOpenMemo && (
+            <button
+              type="button"
+              className={`node-action-btn ${hasWorkflowMemo(workflow.note) ? 'accent' : ''}`}
+              title="流水线备注"
+              onClick={onOpenMemo}
+            >
+              <Icon
+                name="note"
+                color={hasWorkflowMemo(workflow.note) ? '#0071E3' : undefined}
+              />
+            </button>
+          )}
           <button
             type="button"
             className="node-action-btn"
@@ -222,6 +241,17 @@ export const WorkflowInputsDrawer: React.FC<WorkflowInputsDrawerProps> = ({
       </div>
 
       <div className="drawer-body">
+        {hasWorkflowMemo(workflow.note) && (
+          <div className="root-drawer-memo">
+            <MemoContentView
+              note={workflow.note || ''}
+              maxLines={6}
+              onToggleChecklist={onToggleMemoChecklist}
+              onActivateEdit={onOpenMemo}
+            />
+          </div>
+        )}
+
         {activeRun ? (
           runEntries.length > 0 ? (
             <div className="root-drawer-list">

@@ -22,6 +22,14 @@ export function createId(prefix: string): string {
   return `${prefix}_${crypto.randomBytes(4).toString('hex')}`;
 }
 
+export function normalizeWorkflowNote(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') {
+    return undefined;
+  }
+  const normalized = raw.replace(/\r\n?/g, '\n');
+  return normalized.trim().length > 0 ? normalized : undefined;
+}
+
 export function createEmptyWorkflow(name: string, id?: string): WorkflowDocument {
   const now = new Date().toISOString();
   return {
@@ -526,8 +534,11 @@ export class WorkflowStore {
   }
 
   save(doc: WorkflowDocument, customPath?: string): WorkflowDocument {
+    const normalizedNote = normalizeWorkflowNote(doc.note);
+    const { note: _ignoredNote, ...rest } = doc;
     const updated: WorkflowDocument = {
-      ...doc,
+      ...rest,
+      ...(normalizedNote ? { note: normalizedNote } : {}),
       updatedAt: new Date().toISOString(),
     };
     if (customPath) {
@@ -569,14 +580,31 @@ export class WorkflowStore {
     });
   }
 
+  updateNote(id: string, note: string): WorkflowDocument | undefined {
+    if (!isSafeStoreId(id)) {
+      return undefined;
+    }
+    const target = this.getFilePath(id);
+    if (!fs.existsSync(target)) {
+      return undefined;
+    }
+    const existing = JSON.parse(fs.readFileSync(target, 'utf-8')) as WorkflowDocument;
+    return this.save({
+      ...existing,
+      note: normalizeWorkflowNote(note),
+    });
+  }
+
   clone(source: WorkflowDocument, newName: string): WorkflowDocument {
     const name = newName.trim() || source.name;
     const now = new Date().toISOString();
     const clonedNodes = cloneNodesWithFreshIds(source.nodes, name, false, false);
+    const note = normalizeWorkflowNote(source.note);
     return this.save({
       version: 1,
       id: createId('wf'),
       name,
+      ...(note ? { note } : {}),
       updatedAt: now,
       ...(source.inputs?.length ? { inputs: cloneInputs(source.inputs) } : {}),
       nodes: clonedNodes,
@@ -679,10 +707,12 @@ export class TemplateStore {
   ): TemplateDocument {
     const name = templateName.trim() || workflow.name;
     const now = new Date().toISOString();
+    const note = normalizeWorkflowNote(workflow.note);
     const template: TemplateDocument = {
       version: 1,
       id: createId('tpl'),
       name,
+      ...(note ? { note } : {}),
       updatedAt: now,
       ...(workflow.inputs?.length ? { inputs: cloneInputs(workflow.inputs) } : {}),
       nodes: cloneNodesWithFreshIds(workflow.nodes, name, Boolean(options.clearParams)),
@@ -707,10 +737,12 @@ export class TemplateStore {
     }
     const name = workflowName?.trim() || tpl.name;
     const now = new Date().toISOString();
+    const note = normalizeWorkflowNote(tpl.note);
     return workflowStore.save({
       version: 1,
       id: createId('wf'),
       name,
+      ...(note ? { note } : {}),
       updatedAt: now,
       ...(tpl.inputs?.length ? { inputs: cloneInputs(tpl.inputs) } : {}),
       nodes: cloneNodesWithFreshIds(tpl.nodes, name, false),

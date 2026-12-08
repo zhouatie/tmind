@@ -18,6 +18,7 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     tool,
     runtime,
     rootParams,
+    hasWorkflowMemo,
     isRunMode,
     isMultiSelected,
     paramHighlightRole,
@@ -33,6 +34,7 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     onDelete,
     onOpenExternal,
     onRenameWorkflow,
+    onOpenMemo,
     onEditInputs,
     onStartRun,
     onSelectRoot,
@@ -165,6 +167,19 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
                 }}
               >
                 <Icon name="edit" />
+              </button>
+            )}
+            {onOpenMemo && (
+              <button
+                type="button"
+                className={`node-action-btn ${hasWorkflowMemo ? 'accent' : ''}`}
+                title="流水线备注"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onOpenMemo();
+                }}
+              >
+                <Icon name="note" color={hasWorkflowMemo ? '#0071E3' : undefined} />
               </button>
             )}
             <button

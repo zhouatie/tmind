@@ -88,6 +88,7 @@ export interface WorkflowDocument {
   version: 1;
   id: string;
   name: string;
+  note?: string;
   updatedAt: string;
   inputs?: ToolParamField[];
   nodes: WorkflowNode[];
@@ -97,6 +98,7 @@ export interface TemplateDocument {
   version: 1;
   id: string;
   name: string;
+  note?: string;
   updatedAt: string;
   inputs?: ToolParamField[];
   nodes: WorkflowNode[];

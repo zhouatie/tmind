@@ -50,6 +50,7 @@ import { NodePicker, type PickerAnchorRect } from './components/NodePicker';
 import { ParamModal } from './components/ParamModal';
 import { OutputDrawer } from './components/OutputDrawer';
 import { WorkflowInputsDrawer } from './components/WorkflowInputsDrawer';
+import { WorkflowMemoDrawer } from './components/WorkflowMemoDrawer';
 import { RunsSidebar } from './components/RunsSidebar';
 import { ToolsModal } from './components/ToolsModal';
 import { SaveModal } from './components/SaveModal';
@@ -96,6 +97,11 @@ import {
   resolveCanvasShortcutAction,
 } from './shortcuts';
 import { useModalEscape } from './use-modal-escape';
+import {
+  hasWorkflowMemo,
+  normalizeMemoText,
+  toggleMemoChecklistLine,
+} from './workflow-memo';
 import {
   buildClipboardEnvelope,
   parseClipboardEnvelope,
@@ -177,6 +183,7 @@ const WorkspaceCanvas: React.FC = () => {
   const [showToolsModal, setShowToolsModal] = useState(false);
   const [showSaveModal, setShowSaveModal] = useState(false);
   const [showInputsModal, setShowInputsModal] = useState(false);
+  const [showMemoDrawer, setShowMemoDrawer] = useState(false);
   const [showStartRunModal, setShowStartRunModal] = useState(false);
   const [showNewWorkflowModal, setShowNewWorkflowModal] = useState(false);
   const [newWorkflowName, setNewWorkflowName] = useState('');
@@ -291,6 +298,7 @@ const WorkspaceCanvas: React.FC = () => {
       setSelectedNodeIds((prev) => (prev.size === 0 ? prev : new Set()));
       return;
     }
+    setShowMemoDrawer(false);
     setSelectedNodeIds((prev) =>
       prev.size === 1 && prev.has(nodeId) ? prev : new Set([nodeId])
     );
@@ -670,16 +678,41 @@ const WorkspaceCanvas: React.FC = () => {
           } else if (msg.type === 'tools:updated') {
             void loadTools();
           } else if (msg.type === 'workflow:updated') {
-            const payload = msg.payload as { workflowId: string; name?: string };
-            if (payload.name) {
+            const payload = msg.payload as {
+              workflowId: string;
+              name?: string;
+              note?: string;
+              noteOnly?: boolean;
+            };
+            if (payload.name !== undefined || payload.note !== undefined) {
+              const normalizedNote =
+                payload.note !== undefined
+                  ? normalizeMemoText(payload.note) || undefined
+                  : undefined;
               setWorkflows((prev) =>
                 prev.map((w) =>
-                  w.id === payload.workflowId ? { ...w, name: payload.name! } : w
+                  w.id === payload.workflowId
+                    ? {
+                        ...w,
+                        ...(payload.name !== undefined ? { name: payload.name } : {}),
+                        ...(payload.note !== undefined ? { note: normalizedNote } : {}),
+                      }
+                    : w
                 )
               );
-              setGlobalRuns((prev) =>
-                renameWorkflowInGlobalRuns(prev, payload.workflowId, payload.name!)
-              );
+              if (payload.name !== undefined) {
+                setGlobalRuns((prev) =>
+                  renameWorkflowInGlobalRuns(prev, payload.workflowId, payload.name!)
+                );
+              }
+              if (payload.noteOnly) {
+                setActiveWorkflow((prev) =>
+                  prev && prev.id === payload.workflowId
+                    ? { ...prev, note: normalizedNote }
+                    : prev
+                );
+                return;
+              }
             }
             if (payload.workflowId === activeWorkflowIdRef.current) {
               void loadWorkflowById(payload.workflowId);
@@ -1285,6 +1318,46 @@ const WorkspaceCanvas: React.FC = () => {
     handleOpenRenameWorkflow({ id: activeWorkflow.id, name: activeWorkflow.name });
   }, [activeWorkflow, handleOpenRenameWorkflow]);
 
+  const handleOpenMemoDrawer = useCallback(() => {
+    if (!activeWorkflow) return;
+    setContextMenu(null);
+    setNodePicker(null);
+    setPinnedParamId(null);
+    setHoveredParamId(null);
+    clearSelection();
+    setShowMemoDrawer(true);
+  }, [activeWorkflow, clearSelection]);
+
+  const handleToggleMemoDrawer = useCallback(() => {
+    if (!activeWorkflow) return;
+    if (showMemoDrawer) {
+      setShowMemoDrawer(false);
+      return;
+    }
+    handleOpenMemoDrawer();
+  }, [activeWorkflow, showMemoDrawer, handleOpenMemoDrawer]);
+
+  const handleSaveWorkflowNote = useCallback(async (workflowId: string, note: string) => {
+    const res = await api.updateWorkflowNote(workflowId, note);
+    setActiveWorkflow((prev) =>
+      prev && prev.id === res.workflow.id ? { ...prev, note: res.workflow.note } : prev
+    );
+    setWorkflows((prev) =>
+      prev.map((w) =>
+        w.id === res.workflow.id ? { ...w, note: res.workflow.note, updatedAt: res.workflow.updatedAt } : w
+      )
+    );
+  }, []);
+
+  const handleToggleRootMemoChecklist = useCallback(
+    (lineIndex: number) => {
+      if (!activeWorkflow) return;
+      const nextNote = toggleMemoChecklistLine(activeWorkflow.note || '', lineIndex);
+      void handleSaveWorkflowNote(activeWorkflow.id, nextNote);
+    },
+    [activeWorkflow, handleSaveWorkflowNote]
+  );
+
   const handleSelectRoot = useCallback(() => {
     setContextMenu(null);
     setNodePicker(null);
@@ -1355,6 +1428,7 @@ const WorkspaceCanvas: React.FC = () => {
         onDelete: (id) => void handleDeleteNode(id),
         onOpenExternal: handleOpenExternal,
         onRenameWorkflow: handleOpenRenameActiveWorkflow,
+        onOpenMemo: handleOpenMemoDrawer,
         onEditInputs: () => setShowInputsModal(true),
         onStartRun: handleTriggerNewRun,
         onSelectRoot: handleSelectRoot,
@@ -1384,6 +1458,7 @@ const WorkspaceCanvas: React.FC = () => {
     handleDeleteNode,
     handleOpenExternal,
     handleOpenRenameActiveWorkflow,
+    handleOpenMemoDrawer,
     handleTriggerNewRun,
     handleSelectRoot,
     handleHoverRootParam,
@@ -1661,6 +1736,7 @@ const WorkspaceCanvas: React.FC = () => {
     setContextMenu(null);
     setNodePicker(null);
     setPinnedParamId(null);
+    setShowMemoDrawer(false);
     if (sidebarOpenRef.current && !sidebarPinnedRef.current) {
       setSidebarOpen(false);
     }
@@ -2039,6 +2115,13 @@ const WorkspaceCanvas: React.FC = () => {
         return;
       }
 
+      if (e.key === 'Escape' && !isEditable && !hasOpenDropdown && showMemoDrawer) {
+        e.preventDefault();
+        e.stopPropagation();
+        setShowMemoDrawer(false);
+        return;
+      }
+
       const hasTextSelection = Boolean(window.getSelection?.()?.toString().trim());
       const effectiveClipboard = clipboardRef.current || readClipboardStorage();
 
@@ -2160,10 +2243,11 @@ const WorkspaceCanvas: React.FC = () => {
         return;
       }
 
-      if (e.key === 'Escape' && (selectedNodeIds.size > 0 || pinnedParamId)) {
+      if (e.key === 'Escape' && (selectedNodeIds.size > 0 || pinnedParamId || showMemoDrawer)) {
         e.preventDefault();
         e.stopPropagation();
         setPinnedParamId(null);
+        setShowMemoDrawer(false);
         clearSelection();
         return;
       }
@@ -2248,6 +2332,7 @@ const WorkspaceCanvas: React.FC = () => {
     showToolsModal,
     showSaveModal,
     showInputsModal,
+    showMemoDrawer,
     showStartRunModal,
     showNewWorkflowModal,
     deletingWorkflow,
@@ -2491,6 +2576,22 @@ const WorkspaceCanvas: React.FC = () => {
         </div>
 
         <div className="topbar-group">
+          {activeWorkflow && (
+            <button
+              type="button"
+              className={`icon-btn ${showMemoDrawer ? 'is-active' : ''}`}
+              title="流水线备注"
+              aria-pressed={showMemoDrawer}
+              onClick={handleToggleMemoDrawer}
+            >
+              <Icon name="note" color={showMemoDrawer ? '#0071E3' : undefined} />
+              <span>备注</span>
+              {hasWorkflowMemo(activeWorkflow.note) && (
+                <span className="topbar-note-dot" aria-hidden="true" />
+              )}
+            </button>
+          )}
+
           {activeWorkflow && (
             <button
               type="button"
@@ -2748,6 +2849,7 @@ const WorkspaceCanvas: React.FC = () => {
           multiSelectToolCount={selectedToolNodeIds.length}
           onAddChild={(node) => handleOpenPicker(node)}
           onRenameWorkflow={handleOpenRenameActiveWorkflow}
+          onOpenMemo={handleOpenMemoDrawer}
           onEditNode={handleStartEditNode}
           onEditInputs={() => setShowInputsModal(true)}
           onStartRun={handleTriggerNewRun}
@@ -2803,7 +2905,16 @@ const WorkspaceCanvas: React.FC = () => {
         />
       )}
 
-      {selectedNode && selectedNode.kind === 'root' && activeWorkflow && (
+      {showMemoDrawer && activeWorkflow && (
+        <WorkflowMemoDrawer
+          workflowId={activeWorkflow.id}
+          note={activeWorkflow.note || ''}
+          onSaveNote={handleSaveWorkflowNote}
+          onClose={() => setShowMemoDrawer(false)}
+        />
+      )}
+
+      {!showMemoDrawer && selectedNode && selectedNode.kind === 'root' && activeWorkflow && (
         <WorkflowInputsDrawer
           workflow={activeWorkflow}
           toolsById={toolsById}
@@ -2814,6 +2925,8 @@ const WorkspaceCanvas: React.FC = () => {
           onHoverParam={handleHoverRootParam}
           onFocusNode={handleFocusNode}
           onRenameWorkflow={handleOpenRenameActiveWorkflow}
+          onOpenMemo={handleOpenMemoDrawer}
+          onToggleMemoChecklist={handleToggleRootMemoChecklist}
           onEditInputs={() => setShowInputsModal(true)}
           onStartRun={handleTriggerNewRun}
           onEditNode={handleStartEditNode}
@@ -2827,7 +2940,7 @@ const WorkspaceCanvas: React.FC = () => {
         />
       )}
 
-      {selectedNode &&
+      {!showMemoDrawer && selectedNode &&
         selectedNode.kind === 'tool' &&
         (() => {
           const selectedDisplay = resolveNodeDisplay(

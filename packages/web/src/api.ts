@@ -61,7 +61,7 @@ export const api = {
   },
   updateWorkflow(
     id: string,
-    payload: { name?: string; nodes?: WorkflowNode[]; inputs?: ToolParamField[] }
+    payload: { name?: string; note?: string; nodes?: WorkflowNode[]; inputs?: ToolParamField[] }
   ): Promise<{ workflow: WorkflowDocument }> {
     return request(`/api/workflows/${encodeURIComponent(id)}`, {
       method: 'PUT',
@@ -72,6 +72,12 @@ export const api = {
     return request(`/api/workflows/${encodeURIComponent(id)}`, {
       method: 'PATCH',
       body: JSON.stringify({ name }),
+    });
+  },
+  updateWorkflowNote(id: string, note: string): Promise<{ workflow: WorkflowDocument }> {
+    return request(`/api/workflows/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ note }),
     });
   },
   deleteWorkflow(id: string): Promise<{ ok: boolean }> {

@@ -19,6 +19,7 @@ export interface MindNodeData extends Record<string, unknown> {
   tool?: InstalledTool['manifest'];
   runtime?: NodeRuntimeState;
   rootParams?: RootDisplayParamItem[];
+  hasWorkflowMemo?: boolean;
   isRunMode?: boolean;
   isMultiSelected?: boolean;
   paramHighlightRole?: NodeParamHighlightRole;
@@ -37,6 +38,7 @@ export interface MindNodeData extends Record<string, unknown> {
   onDelete: (nodeId: string) => void;
   onOpenExternal: (url: string) => void;
   onRenameWorkflow?: () => void;
+  onOpenMemo?: () => void;
   onEditInputs: () => void;
   onStartRun: () => void;
   onSelectRoot?: () => void;
@@ -313,6 +315,7 @@ export function buildMindmapGraph(
     onDelete: (nodeId: string) => void;
     onOpenExternal: (url: string) => void;
     onRenameWorkflow?: () => void;
+    onOpenMemo?: () => void;
     onEditInputs: () => void;
     onStartRun: () => void;
     onSelectRoot?: () => void;
@@ -460,6 +463,7 @@ export function buildMindmapGraph(
           ...(wfNode.kind === 'root'
             ? {
                 rootParams: options.rootParams,
+                hasWorkflowMemo: Boolean(doc.note && doc.note.trim().length > 0),
                 isRunMode: options.isRunMode,
               }
             : {}),
@@ -565,6 +569,7 @@ export function buildMindmapGraph(
         ...(wfNode.kind === 'root'
           ? {
               rootParams: options.rootParams,
+              hasWorkflowMemo: Boolean(doc.note && doc.note.trim().length > 0),
               isRunMode: options.isRunMode,
             }
           : {}),

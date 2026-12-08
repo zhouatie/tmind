@@ -443,11 +443,15 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     }
     const body = (await c.req.json()) as {
       name?: string;
+      note?: unknown;
       nodes?: WorkflowNode[];
       inputs?: ToolParamField[];
     };
     if (body.name !== undefined && !body.name.trim()) {
       return c.json({ error: 'Workflow name is required' }, 400);
+    }
+    if (body.note !== undefined && typeof body.note !== 'string') {
+      return c.json({ error: 'Workflow note must be a string' }, 400);
     }
     const nextNodes = Array.isArray(body.nodes) ? body.nodes : existing.nodes;
     const nextName = body.name?.trim() || existing.name;
@@ -459,25 +463,65 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     const saved = store.save({
       ...existing,
       name: nextName,
+      note: body.note !== undefined ? body.note : existing.note,
       inputs: nextInputs && nextInputs.length > 0 ? nextInputs : undefined,
       nodes: syncedNodes,
     });
-    broadcast({ type: 'workflow:updated', payload: { workflowId: saved.id, name: saved.name } });
+    broadcast({
+      type: 'workflow:updated',
+      payload: {
+        workflowId: saved.id,
+        name: saved.name,
+        ...(body.note !== undefined ? { note: saved.note ?? '' } : {}),
+      },
+    });
     return c.json({ workflow: saved });
   });
 
   app.patch('/api/workflows/:id', async (c) => {
     const id = c.req.param('id');
-    const body = (await c.req.json().catch(() => ({}))) as { name?: unknown };
-    const nextName = typeof body.name === 'string' ? body.name.trim() : '';
-    if (!nextName) {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      name?: unknown;
+      note?: unknown;
+    };
+    const hasName = body.name !== undefined;
+    const hasNote = body.note !== undefined;
+    if (!hasName && !hasNote) {
       return c.json({ error: 'Workflow name is required' }, 400);
     }
-    const saved = store.rename(id, nextName);
+    const nextName = typeof body.name === 'string' ? body.name.trim() : '';
+    if (hasName && !nextName) {
+      return c.json({ error: 'Workflow name is required' }, 400);
+    }
+    if (hasNote && typeof body.note !== 'string') {
+      return c.json({ error: 'Workflow note must be a string' }, 400);
+    }
+
+    let saved;
+    if (hasName) {
+      saved = store.rename(id, nextName);
+      if (!saved) {
+        return c.json({ error: `Workflow not found: ${id}` }, 404);
+      }
+    }
+    if (hasNote) {
+      saved = store.updateNote(id, body.note as string);
+      if (!saved) {
+        return c.json({ error: `Workflow not found: ${id}` }, 404);
+      }
+    }
     if (!saved) {
       return c.json({ error: `Workflow not found: ${id}` }, 404);
     }
-    broadcast({ type: 'workflow:updated', payload: { workflowId: saved.id, name: saved.name } });
+    broadcast({
+      type: 'workflow:updated',
+      payload: {
+        workflowId: saved.id,
+        ...(hasName ? { name: saved.name } : {}),
+        ...(hasNote ? { note: saved.note ?? '' } : {}),
+        ...(hasNote && !hasName ? { noteOnly: true } : {}),
+      },
+    });
     return c.json({ workflow: saved });
   });
 
