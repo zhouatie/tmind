@@ -1,7 +1,14 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { InstalledTool, NodeRunStatus, ToolParamField, WorkflowNode } from '../types';
 import { formatToolMeta, renderCommandPreview } from '../preview';
-import { getNewRunShortcutLabel, NEW_RUN_ARIA_KEYSHORTCUTS } from '../shortcuts';
+import {
+  getCopyShortcutLabel,
+  getCutShortcutLabel,
+  getDeleteShortcutLabel,
+  getNewRunShortcutLabel,
+  getPasteShortcutLabel,
+  NEW_RUN_ARIA_KEYSHORTCUTS,
+} from '../shortcuts';
 import { Icon } from './Icon';
 
 interface Point {
@@ -20,6 +27,9 @@ type PrimaryMenuItem =
   | { kind: 'stop'; id: string }
   | { kind: 'run'; id: string }
   | { kind: 'toggle-pause'; id: string }
+  | { kind: 'copy'; id: string }
+  | { kind: 'cut'; id: string }
+  | { kind: 'paste'; id: string }
   | { kind: 'delete'; id: string };
 
 function cross(o: Point, a: Point, b: Point): number {
@@ -57,6 +67,9 @@ export interface ContextMenuProps {
   externalUrl?: string;
   isRunning: boolean;
   canEditNode?: boolean;
+  canPaste?: boolean;
+  isMultiSelect?: boolean;
+  multiSelectToolCount?: number;
   openedByKeyboard?: boolean;
   onSelectTool: (tool: InstalledTool) => void;
   onEditNode?: (node: WorkflowNode) => void;
@@ -67,7 +80,11 @@ export interface ContextMenuProps {
   onStopNode: (nodeId: string) => void;
   onTogglePauseAfter?: (node: WorkflowNode) => void;
   onOpenExternal?: (url: string) => void;
+  onCopyNodes?: () => void;
+  onCutNodes?: () => void;
+  onPasteNodes?: (parentId: string) => void;
   onDeleteNode: (nodeId: string) => void;
+  onDeleteSelectedNodes?: () => void;
   onOpenToolsModal: () => void;
   onClose: () => void;
 }
@@ -85,6 +102,9 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   externalUrl,
   isRunning,
   canEditNode,
+  canPaste = false,
+  isMultiSelect = false,
+  multiSelectToolCount = 0,
   openedByKeyboard = false,
   onSelectTool,
   onEditNode,
@@ -95,7 +115,11 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   onStopNode,
   onTogglePauseAfter,
   onOpenExternal,
+  onCopyNodes,
+  onCutNodes,
+  onPasteNodes,
   onDeleteNode,
+  onDeleteSelectedNodes,
   onOpenToolsModal,
   onClose,
 }) => {
@@ -117,6 +141,21 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
 
   const primaryItems = useMemo<PrimaryMenuItem[]>(() => {
     const items: PrimaryMenuItem[] = [];
+    if (isMultiSelect) {
+      if (multiSelectToolCount > 0) {
+        if (onCopyNodes) {
+          items.push({ kind: 'copy', id: 'copy' });
+        }
+        if (onCutNodes) {
+          items.push({ kind: 'cut', id: 'cut' });
+        }
+        if (onDeleteSelectedNodes) {
+          items.push({ kind: 'delete', id: 'delete' });
+        }
+      }
+      return items;
+    }
+
     if (categories.length === 0) {
       items.push({ kind: 'install-tools', id: 'install-tools' });
     } else {
@@ -136,6 +175,9 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       }
       if (onStartRun) {
         items.push({ kind: 'start-run', id: 'start-run' });
+      }
+      if (canPaste && onPasteNodes) {
+        items.push({ kind: 'paste', id: 'paste' });
       }
     }
 
@@ -165,22 +207,38 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       if (onTogglePauseAfter) {
         items.push({ kind: 'toggle-pause', id: 'toggle-pause' });
       }
+      if (onCopyNodes) {
+        items.push({ kind: 'copy', id: 'copy' });
+      }
+      if (onCutNodes) {
+        items.push({ kind: 'cut', id: 'cut' });
+      }
+      if (canPaste && onPasteNodes) {
+        items.push({ kind: 'paste', id: 'paste' });
+      }
       items.push({ kind: 'delete', id: 'delete' });
     }
     return items;
   }, [
+    isMultiSelect,
+    multiSelectToolCount,
     categories,
     targetNode.kind,
     nodeStatus,
     hasChildren,
     externalUrl,
     canEditNode,
+    canPaste,
     onEditNode,
     onEditInputs,
     onStartRun,
     onContinueNode,
     onOpenExternal,
     onTogglePauseAfter,
+    onCopyNodes,
+    onCutNodes,
+    onPasteNodes,
+    onDeleteSelectedNodes,
     isRunning,
   ]);
 
@@ -377,8 +435,24 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           onTogglePauseAfter?.(targetNode);
           onClose();
           break;
+        case 'copy':
+          onCopyNodes?.();
+          onClose();
+          break;
+        case 'cut':
+          onCutNodes?.();
+          onClose();
+          break;
+        case 'paste':
+          onPasteNodes?.(targetNode.id);
+          onClose();
+          break;
         case 'delete':
-          onDeleteNode(targetNode.id);
+          if (isMultiSelect && onDeleteSelectedNodes) {
+            onDeleteSelectedNodes();
+          } else {
+            onDeleteNode(targetNode.id);
+          }
           onClose();
           break;
       }
@@ -399,7 +473,12 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       onStopNode,
       onRunNode,
       onTogglePauseAfter,
+      onCopyNodes,
+      onCutNodes,
+      onPasteNodes,
       onDeleteNode,
+      onDeleteSelectedNodes,
+      isMultiSelect,
       targetNode,
     ]
   );
@@ -766,7 +845,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
             focusedColumn === 'sub';
           const stateClass = isFocused ? 'is-focused' : isActiveParent ? 'is-active' : '';
 
-          const showSpacer = idx === firstToolActionIndex;
+          const showSpacer = !isMultiSelect && idx === firstToolActionIndex;
 
           if (item.kind === 'install-tools') {
             return (
@@ -835,7 +914,13 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                           ? 'play'
                           : item.kind === 'toggle-pause'
                             ? 'pause'
-                            : 'trash';
+                            : item.kind === 'copy'
+                              ? 'copy'
+                              : item.kind === 'cut'
+                                ? 'cut'
+                                : item.kind === 'paste'
+                                  ? 'paste'
+                                  : 'trash';
           const label =
             item.kind === 'edit-inputs'
               ? '配置输入'
@@ -861,7 +946,31 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                             ? targetNode.pauseAfter
                               ? '取消暂停点'
                               : '执行后暂停'
-                            : '删除';
+                            : item.kind === 'copy'
+                              ? isMultiSelect
+                                ? `复制 (${multiSelectToolCount})`
+                                : '复制'
+                              : item.kind === 'cut'
+                                ? isMultiSelect
+                                  ? `剪切 (${multiSelectToolCount})`
+                                  : '剪切'
+                                : item.kind === 'paste'
+                                  ? '粘贴'
+                                  : isMultiSelect
+                                    ? `删除 (${multiSelectToolCount})`
+                                    : '删除';
+          const itemTitle =
+            item.kind === 'start-run'
+              ? `新一轮 (${getNewRunShortcutLabel()})`
+              : item.kind === 'copy'
+                ? `复制 (${getCopyShortcutLabel()})`
+                : item.kind === 'cut'
+                  ? `剪切 (${getCutShortcutLabel()})`
+                  : item.kind === 'paste'
+                    ? `粘贴 (${getPasteShortcutLabel()})`
+                    : item.kind === 'delete'
+                      ? `删除 (${getDeleteShortcutLabel()})`
+                      : undefined;
           const isDanger = item.kind === 'delete';
           const isAccent = item.kind === 'continue' && nodeStatus === 'waiting';
 
@@ -874,7 +983,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                 }}
                 type="button"
                 className={`context-menu-item ${isDanger ? 'is-danger' : ''} ${isAccent ? 'is-accent' : ''} ${stateClass}`}
-                title={item.kind === 'start-run' ? `新一轮 (${getNewRunShortcutLabel()})` : undefined}
+                title={itemTitle}
                 aria-keyshortcuts={item.kind === 'start-run' ? NEW_RUN_ARIA_KEYSHORTCUTS : undefined}
                 onMouseEnter={(e) => handleNonCategoryEnter(idx, e)}
                 onClick={() => activatePrimaryItem(idx)}

@@ -12,13 +12,16 @@ import {
   ToolRegistry,
   WorkflowStore,
   collectSubtreeIds,
+  collectSubtreesIds,
   computeNodeTitle,
   computeRunStatus,
   createId,
   hasDynamicTemplatePlaceholder,
+  instantiatePastedSubtrees,
   parseOutputJson,
   resolveNodeContext,
   toRunSummary,
+  type ClipboardNodeInput,
   type NodeLogEvent,
   type NodeRuntimeState,
   type RunWorkflowResult,
@@ -637,6 +640,81 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     }
 
     return c.json({ workflow: saved });
+  });
+
+  app.post('/api/workflows/:id/nodes/batch-delete', async (c) => {
+    const workflowId = c.req.param('id');
+    const doc = store.load(workflowId);
+    if (!doc) {
+      return c.json({ error: `Workflow not found: ${workflowId}` }, 404);
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as { nodeIds?: unknown };
+    const rawIds = Array.isArray(body.nodeIds)
+      ? body.nodeIds.filter((id): id is string => typeof id === 'string')
+      : [];
+
+    const toRemove = collectSubtreesIds(doc, rawIds);
+    if (toRemove.size === 0) {
+      return c.json({ workflow: doc, deletedIds: [] });
+    }
+
+    await Promise.all(
+      Array.from(toRemove).map((id) => engine.stopNode(workflowId, id))
+    );
+
+    const saved = store.save({
+      ...doc,
+      nodes: doc.nodes.filter((n) => !toRemove.has(n.id)),
+    });
+    broadcast({ type: 'workflow:updated', payload: { workflowId: saved.id } });
+    return c.json({ workflow: saved, deletedIds: Array.from(toRemove) });
+  });
+
+  app.post('/api/workflows/:id/nodes/paste', async (c) => {
+    const workflowId = c.req.param('id');
+    const doc = store.load(workflowId);
+    if (!doc) {
+      return c.json({ error: `Workflow not found: ${workflowId}` }, 404);
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      parentId?: string;
+      nodes?: ClipboardNodeInput[];
+    };
+
+    const parentId = typeof body.parentId === 'string' ? body.parentId : '';
+    const parent = doc.nodes.find((n) => n.id === parentId);
+    if (!parent) {
+      return c.json({ error: `Parent node not found: ${parentId}` }, 404);
+    }
+
+    if (!Array.isArray(body.nodes) || body.nodes.length === 0) {
+      return c.json({ error: 'No nodes provided to paste' }, 400);
+    }
+
+    const allTools = await registry.listTools();
+    const fallbackTitleByToolId = new Map(
+      allTools.map((t) => [t.manifest.id, t.manifest.name])
+    );
+
+    const { nodes, pastedRootIds, pastedNodes } = instantiatePastedSubtrees(
+      doc,
+      parent.id,
+      body.nodes,
+      fallbackTitleByToolId
+    );
+
+    if (pastedNodes.length === 0) {
+      return c.json({ error: 'No valid tool nodes to paste' }, 400);
+    }
+
+    const saved = store.save({
+      ...doc,
+      nodes,
+    });
+    broadcast({ type: 'workflow:updated', payload: { workflowId: saved.id } });
+    return c.json({ workflow: saved, pastedRootIds, pastedNodes }, 201);
   });
 
   app.delete('/api/workflows/:id/nodes/:nodeId', async (c) => {

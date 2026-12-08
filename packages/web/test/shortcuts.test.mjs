@@ -215,4 +215,110 @@ test('modal submit shortcut and platform labels work as expected', async () => {
   assert.equal(mod.getNewRunShortcutLabel(false), 'Ctrl+Shift+Enter');
   assert.equal(mod.getExecuteShortcutLabel(true), '⌘↵');
   assert.equal(mod.getExecuteShortcutLabel(false), 'Ctrl+Enter');
+  assert.equal(mod.getCopyShortcutLabel(true), '⌘C');
+  assert.equal(mod.getCopyShortcutLabel(false), 'Ctrl+C');
+  assert.equal(mod.getCutShortcutLabel(true), '⌘X');
+  assert.equal(mod.getCutShortcutLabel(false), 'Ctrl+X');
+  assert.equal(mod.getPasteShortcutLabel(true), '⌘V');
+  assert.equal(mod.getPasteShortcutLabel(false), 'Ctrl+V');
+  assert.equal(mod.getDeleteShortcutLabel(true), '⌫');
+  assert.equal(mod.getDeleteShortcutLabel(false), 'Del');
+});
+
+test('copy, cut, paste, select-all, and delete shortcuts respect selection and focus guards', async () => {
+  const mod = await loadShortcutsModule();
+
+  const ctx = {
+    hasActiveWorkflow: true,
+    hasBlockingOverlay: false,
+    hasOpenDropdown: false,
+    isEditable: false,
+    selectedNodeKind: 'tool',
+    selectedCount: 1,
+    hasSelectedToolNodes: true,
+    hasClipboardNodes: true,
+    hasTextSelection: false,
+    isTopbarOrPopover: false,
+    isDrawerTarget: false,
+  };
+
+  // Copy & Cut
+  assert.equal(mod.resolveCanvasShortcutAction(makeKeyEvent({ key: 'c', metaKey: true }), ctx), 'copy');
+  assert.equal(mod.resolveCanvasShortcutAction(makeKeyEvent({ key: 'C', ctrlKey: true }), ctx), 'copy');
+  assert.equal(mod.resolveCanvasShortcutAction(makeKeyEvent({ key: 'x', metaKey: true }), ctx), 'cut');
+
+  // Do not hijack Copy/Cut when DOM text is selected (e.g., copying logs in OutputDrawer)
+  assert.equal(
+    mod.resolveCanvasShortcutAction(makeKeyEvent({ key: 'c', metaKey: true }), {
+      ...ctx,
+      hasTextSelection: true,
+    }),
+    null
+  );
+  assert.equal(
+    mod.resolveCanvasShortcutAction(makeKeyEvent({ key: 'x', metaKey: true }), {
+      ...ctx,
+      hasTextSelection: true,
+    }),
+    null
+  );
+
+  // Do not Copy/Cut/Delete when only root or nothing is selected
+  assert.equal(
+    mod.resolveCanvasShortcutAction(makeKeyEvent({ key: 'c', metaKey: true }), {
+      ...ctx,
+      selectedNodeKind: 'root',
+      hasSelectedToolNodes: false,
+    }),
+    null
+  );
+  assert.equal(
+    mod.resolveCanvasShortcutAction(makeKeyEvent({ key: 'Backspace' }), {
+      ...ctx,
+      selectedNodeKind: 'root',
+      hasSelectedToolNodes: false,
+    }),
+    null
+  );
+
+  // Paste
+  assert.equal(mod.resolveCanvasShortcutAction(makeKeyEvent({ key: 'v', metaKey: true }), ctx), 'paste');
+  assert.equal(
+    mod.resolveCanvasShortcutAction(makeKeyEvent({ key: 'v', ctrlKey: true }), {
+      ...ctx,
+      hasClipboardNodes: false,
+    }),
+    null
+  );
+
+  // Delete / Backspace
+  assert.equal(mod.resolveCanvasShortcutAction(makeKeyEvent({ key: 'Backspace' }), ctx), 'delete');
+  assert.equal(mod.resolveCanvasShortcutAction(makeKeyEvent({ key: 'Delete' }), ctx), 'delete');
+  assert.equal(
+    mod.resolveCanvasShortcutAction(makeKeyEvent({ key: 'Backspace' }), { ...ctx, isEditable: true }),
+    null
+  );
+
+  // Select All blocked inside drawer, allowed on canvas
+  assert.equal(
+    mod.resolveCanvasShortcutAction(makeKeyEvent({ key: 'a', metaKey: true }), ctx),
+    'select-all'
+  );
+  assert.equal(
+    mod.resolveCanvasShortcutAction(makeKeyEvent({ key: 'a', metaKey: true }), {
+      ...ctx,
+      isDrawerTarget: true,
+    }),
+    null
+  );
+
+  // Multi-select disables Cmd+Enter single-node execute
+  assert.equal(
+    mod.resolveCanvasShortcutAction(makeKeyEvent({ key: 'Enter', metaKey: true }), {
+      ...ctx,
+      selectedNodeKind: null,
+      selectedCount: 3,
+    }),
+    null
+  );
 });

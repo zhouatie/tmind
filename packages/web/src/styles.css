@@ -440,6 +440,7 @@ button {
 .mind-node.is-selected {
   background: var(--bg-canvas);
   border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(0, 113, 227, 0.14);
 }
 
 .mind-node.is-waiting {
@@ -471,6 +472,7 @@ button {
 
 .mind-node.is-root.is-selected {
   border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(0, 113, 227, 0.24);
 }
 
 /* Root Node Left-side Minimal Inputs Strip (in-flow so fitView includes full bounds) */
@@ -632,8 +634,8 @@ button {
   transition: opacity 140ms ease, transform 140ms ease;
 }
 
-.mind-node:hover .mind-node-actions,
-.mind-node.is-selected .mind-node-actions {
+.mind-node:not(.is-multi-selected):hover .mind-node-actions,
+.mind-node.is-selected:not(.is-multi-selected) .mind-node-actions {
   opacity: 1;
   pointer-events: auto;
   transform: translateY(0);
@@ -679,6 +681,98 @@ button {
 .react-flow__node:focus,
 .react-flow__node:focus-visible {
   outline: none;
+}
+
+/* Marquee Box Selection (XMind / Apple minimal style) */
+.react-flow__selection {
+  background: rgba(0, 113, 227, 0.08);
+  border: 1px solid rgba(0, 113, 227, 0.55);
+  border-radius: 8px;
+}
+
+.react-flow__nodesselection {
+  display: none;
+  pointer-events: none;
+}
+
+.react-flow__pane.selection {
+  cursor: default;
+}
+
+/* Intent-based Multi-selection Floating Action Bar (4px grid, flat surface) */
+.selection-toolbar {
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  z-index: 40;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 8px 8px 16px;
+  border-radius: 16px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
+  animation: selection-toolbar-in 140ms ease;
+}
+
+@keyframes selection-toolbar-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, 8px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+.selection-toolbar-count {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  padding-right: 4px;
+  white-space: nowrap;
+}
+
+.selection-toolbar-danger {
+  color: var(--danger);
+}
+
+.selection-toolbar-danger:hover {
+  background: rgba(215, 0, 21, 0.08);
+  color: var(--danger);
+}
+
+/* Minimal Ephemeral Canvas Toast */
+.canvas-toast {
+  position: fixed;
+  top: 64px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 60;
+  padding: 8px 16px;
+  border-radius: 10px;
+  background: var(--text-primary);
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+  pointer-events: none;
+  animation: canvas-toast-in 140ms ease;
+}
+
+@keyframes canvas-toast-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -4px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
 }
 
 /* Desktop Multi-level Context Menu */

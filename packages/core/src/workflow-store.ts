@@ -343,6 +343,129 @@ export function collectSubtreeIds(doc: WorkflowDocument, rootId: string): Set<st
   return result;
 }
 
+export function collectSubtreesIds(doc: WorkflowDocument, nodeIds: string[]): Set<string> {
+  const validNodeById = new Map(doc.nodes.map((n) => [n.id, n]));
+  const result = new Set<string>();
+  for (const rawId of nodeIds) {
+    const node = validNodeById.get(rawId);
+    if (!node || node.kind === 'root' || node.id === 'root') {
+      continue;
+    }
+    for (const id of collectSubtreeIds(doc, node.id)) {
+      result.add(id);
+    }
+  }
+  return result;
+}
+
+export interface ClipboardNodeInput {
+  id: string;
+  parentId: string | null;
+  toolId?: string;
+  title?: string;
+  params?: Record<string, unknown>;
+  pauseAfter?: boolean;
+}
+
+function cloneParamsRecord(params?: Record<string, unknown>): Record<string, unknown> {
+  if (!params || typeof params !== 'object' || Array.isArray(params)) {
+    return {};
+  }
+  try {
+    return structuredClone(params);
+  } catch {
+    return JSON.parse(JSON.stringify(params)) as Record<string, unknown>;
+  }
+}
+
+export function instantiatePastedSubtrees(
+  doc: WorkflowDocument,
+  targetParentId: string,
+  clipboardNodes: ClipboardNodeInput[],
+  fallbackTitleByToolId?: Map<string, string>
+): { nodes: WorkflowNode[]; pastedRootIds: string[]; pastedNodes: WorkflowNode[] } {
+  const validEntries: ClipboardNodeInput[] = [];
+  const seenClipIds = new Set<string>();
+
+  for (const item of clipboardNodes) {
+    if (!item || typeof item !== 'object') continue;
+    const id = typeof item.id === 'string' ? item.id.trim() : '';
+    const toolId = typeof item.toolId === 'string' ? item.toolId.trim() : '';
+    if (!id || !toolId || seenClipIds.has(id)) continue;
+    seenClipIds.add(id);
+    validEntries.push({
+      id,
+      parentId: typeof item.parentId === 'string' && item.parentId.trim() ? item.parentId.trim() : null,
+      toolId,
+      title: typeof item.title === 'string' ? item.title : undefined,
+      params: item.params,
+      pauseAfter: Boolean(item.pauseAfter),
+    });
+  }
+
+  if (validEntries.length === 0) {
+    return { nodes: doc.nodes, pastedRootIds: [], pastedNodes: [] };
+  }
+
+  const childrenByParent = new Map<string, ClipboardNodeInput[]>();
+  const roots: ClipboardNodeInput[] = [];
+
+  for (const entry of validEntries) {
+    if (!entry.parentId || !seenClipIds.has(entry.parentId) || entry.parentId === entry.id) {
+      roots.push(entry);
+    } else {
+      const list = childrenByParent.get(entry.parentId) || [];
+      list.push(entry);
+      childrenByParent.set(entry.parentId, list);
+    }
+  }
+
+  const now = new Date().toISOString();
+  const idMap = new Map<string, string>();
+  const visited = new Set<string>();
+  const pastedNodes: WorkflowNode[] = [];
+  const pastedRootIds: string[] = [];
+
+  const visit = (entry: ClipboardNodeInput, newParentId: string, isRoot: boolean) => {
+    if (visited.has(entry.id)) return;
+    visited.add(entry.id);
+    const newId = createId('n');
+    idMap.set(entry.id, newId);
+    if (isRoot) {
+      pastedRootIds.push(newId);
+    }
+    const toolId = entry.toolId!;
+    const trimmedTitle = entry.title?.trim();
+    const title = trimmedTitle || fallbackTitleByToolId?.get(toolId) || toolId;
+
+    pastedNodes.push({
+      id: newId,
+      parentId: newParentId,
+      kind: 'tool',
+      toolId,
+      title,
+      params: cloneParamsRecord(entry.params),
+      ...(entry.pauseAfter ? { pauseAfter: true } : {}),
+      createdAt: now,
+    });
+
+    const children = childrenByParent.get(entry.id) || [];
+    for (const child of children) {
+      visit(child, newId, false);
+    }
+  };
+
+  for (const root of roots) {
+    visit(root, targetParentId, true);
+  }
+
+  return {
+    nodes: [...doc.nodes, ...pastedNodes],
+    pastedRootIds,
+    pastedNodes,
+  };
+}
+
 function isSafeStoreId(id: string): boolean {
   return Boolean(id) && !id.includes('/') && !id.includes('\\') && id !== '.' && id !== '..';
 }

@@ -13,7 +13,15 @@ export interface TargetElementLike {
   isContentEditable?: boolean;
 }
 
-export type CanvasShortcutAction = 'new-run' | 'execute-selected' | null;
+export type CanvasShortcutAction =
+  | 'new-run'
+  | 'execute-selected'
+  | 'copy'
+  | 'cut'
+  | 'paste'
+  | 'select-all'
+  | 'delete'
+  | null;
 
 export interface CanvasShortcutContext {
   hasActiveWorkflow: boolean;
@@ -21,11 +29,18 @@ export interface CanvasShortcutContext {
   hasOpenDropdown: boolean;
   isEditable: boolean;
   selectedNodeKind: 'root' | 'tool' | null;
+  selectedCount?: number;
+  hasSelectedToolNodes?: boolean;
+  hasClipboardNodes?: boolean;
+  hasTextSelection?: boolean;
+  isTopbarOrPopover?: boolean;
+  isDrawerTarget?: boolean;
 }
 
 const EDITABLE_SELECTOR =
   'input, textarea, select, [contenteditable="true"], [contenteditable=""]';
 const TOPBAR_OR_POPOVER_SELECTOR = '.topbar, .dropdown-menu, [role="combobox"]';
+const DRAWER_SELECTOR = '.output-drawer';
 
 export const NEW_RUN_ARIA_KEYSHORTCUTS = 'Meta+Shift+Enter Control+Shift+Enter';
 export const EXECUTE_ARIA_KEYSHORTCUTS = 'Meta+Enter Control+Enter';
@@ -46,6 +61,22 @@ export function getExecuteShortcutLabel(isMac = isMacPlatform()): string {
   return isMac ? '⌘↵' : 'Ctrl+Enter';
 }
 
+export function getCopyShortcutLabel(isMac = isMacPlatform()): string {
+  return isMac ? '⌘C' : 'Ctrl+C';
+}
+
+export function getCutShortcutLabel(isMac = isMacPlatform()): string {
+  return isMac ? '⌘X' : 'Ctrl+X';
+}
+
+export function getPasteShortcutLabel(isMac = isMacPlatform()): string {
+  return isMac ? '⌘V' : 'Ctrl+V';
+}
+
+export function getDeleteShortcutLabel(isMac = isMacPlatform()): string {
+  return isMac ? '⌫' : 'Del';
+}
+
 export function isEditableTarget(target: TargetElementLike | null | undefined): boolean {
   if (!target) return false;
   if (target.isContentEditable) return true;
@@ -55,6 +86,11 @@ export function isEditableTarget(target: TargetElementLike | null | undefined): 
 export function isTopbarOrPopoverTarget(target: TargetElementLike | null | undefined): boolean {
   if (!target) return false;
   return Boolean(target.closest?.(TOPBAR_OR_POPOVER_SELECTOR));
+}
+
+export function isDrawerTarget(target: TargetElementLike | null | undefined): boolean {
+  if (!target) return false;
+  return Boolean(target.closest?.(DRAWER_SELECTOR));
 }
 
 /**
@@ -101,6 +137,62 @@ export function isModalSubmitShortcut(e: KeyEventLike): boolean {
   );
 }
 
+export function isCopyShortcut(e: KeyEventLike): boolean {
+  return (
+    !e.isComposing &&
+    !e.repeat &&
+    (e.metaKey || e.ctrlKey) &&
+    !e.shiftKey &&
+    !e.altKey &&
+    e.key.toLowerCase() === 'c'
+  );
+}
+
+export function isCutShortcut(e: KeyEventLike): boolean {
+  return (
+    !e.isComposing &&
+    !e.repeat &&
+    (e.metaKey || e.ctrlKey) &&
+    !e.shiftKey &&
+    !e.altKey &&
+    e.key.toLowerCase() === 'x'
+  );
+}
+
+export function isPasteShortcut(e: KeyEventLike): boolean {
+  return (
+    !e.isComposing &&
+    !e.repeat &&
+    (e.metaKey || e.ctrlKey) &&
+    !e.shiftKey &&
+    !e.altKey &&
+    e.key.toLowerCase() === 'v'
+  );
+}
+
+export function isSelectAllShortcut(e: KeyEventLike): boolean {
+  return (
+    !e.isComposing &&
+    !e.repeat &&
+    (e.metaKey || e.ctrlKey) &&
+    !e.shiftKey &&
+    !e.altKey &&
+    e.key.toLowerCase() === 'a'
+  );
+}
+
+export function isDeleteSelectionShortcut(e: KeyEventLike): boolean {
+  return (
+    !e.isComposing &&
+    !e.repeat &&
+    !e.metaKey &&
+    !e.ctrlKey &&
+    !e.shiftKey &&
+    !e.altKey &&
+    (e.key === 'Backspace' || e.key === 'Delete')
+  );
+}
+
 export function resolveCanvasShortcutAction(
   e: KeyEventLike,
   ctx: CanvasShortcutContext
@@ -113,11 +205,58 @@ export function resolveCanvasShortcutAction(
     return 'new-run';
   }
 
-  if (!ctx.isEditable && isExecuteShortcut(e)) {
+  if (ctx.isEditable) {
+    return null;
+  }
+
+  if (isExecuteShortcut(e)) {
+    const selectedCount = ctx.selectedCount ?? (ctx.selectedNodeKind ? 1 : 0);
+    if (selectedCount > 1) {
+      return null;
+    }
     if (!ctx.selectedNodeKind || ctx.selectedNodeKind === 'root') {
       return 'new-run';
     }
     return 'execute-selected';
+  }
+
+  if (ctx.isTopbarOrPopover) {
+    return null;
+  }
+
+  if (isCopyShortcut(e)) {
+    if (!ctx.hasTextSelection && ctx.hasSelectedToolNodes) {
+      return 'copy';
+    }
+    return null;
+  }
+
+  if (isCutShortcut(e)) {
+    if (!ctx.hasTextSelection && ctx.hasSelectedToolNodes) {
+      return 'cut';
+    }
+    return null;
+  }
+
+  if (isPasteShortcut(e)) {
+    if (ctx.hasClipboardNodes) {
+      return 'paste';
+    }
+    return null;
+  }
+
+  if (isSelectAllShortcut(e)) {
+    if (!ctx.isDrawerTarget) {
+      return 'select-all';
+    }
+    return null;
+  }
+
+  if (isDeleteSelectionShortcut(e)) {
+    if (ctx.hasSelectedToolNodes) {
+      return 'delete';
+    }
+    return null;
   }
 
   return null;
