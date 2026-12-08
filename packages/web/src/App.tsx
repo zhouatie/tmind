@@ -29,6 +29,7 @@ import type {
 } from './types';
 import { MindNode } from './components/MindNode';
 import { ContextMenu } from './components/ContextMenu';
+import { NodePicker, type PickerAnchorRect } from './components/NodePicker';
 import { ParamModal } from './components/ParamModal';
 import { OutputDrawer } from './components/OutputDrawer';
 import { WorkflowInputsDrawer } from './components/WorkflowInputsDrawer';
@@ -79,7 +80,14 @@ interface ContextMenuState {
   y: number;
   node: WorkflowNode;
   isMultiSelect?: boolean;
-  openedByKeyboard?: boolean;
+  openedAt: number;
+}
+
+interface NodePickerState {
+  x: number;
+  y: number;
+  anchorRect?: PickerAnchorRect;
+  node: WorkflowNode;
   openedAt: number;
 }
 
@@ -112,6 +120,7 @@ const WorkspaceCanvas: React.FC = () => {
   );
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+  const [nodePicker, setNodePicker] = useState<NodePickerState | null>(null);
   const [pendingTool, setPendingTool] = useState<PendingToolState | null>(null);
   const [editingNode, setEditingNode] = useState<EditingNodeState | null>(null);
   const [showToolsModal, setShowToolsModal] = useState(false);
@@ -267,6 +276,7 @@ const WorkspaceCanvas: React.FC = () => {
     if (!currentId || !listRes.workflows.some((w) => w.id === currentId)) {
       clearSelection();
       setContextMenu(null);
+      setNodePicker(null);
       setPendingTool(null);
       setEditingNode(null);
       setShowSaveModal(false);
@@ -453,19 +463,52 @@ const WorkspaceCanvas: React.FC = () => {
   }, [activeWorkflow]);
 
   const handleOpenMenu = useCallback(
-    (node: WorkflowNode, x: number, y: number, openedByKeyboard = false) => {
+    (node: WorkflowNode, x: number, y: number) => {
       const currentSelected = selectedNodeIdsRef.current;
-      const isMultiSelect =
-        !openedByKeyboard && currentSelected.size > 1 && currentSelected.has(node.id);
+      const isMultiSelect = currentSelected.size > 1 && currentSelected.has(node.id);
       if (!isMultiSelect && (!currentSelected.has(node.id) || currentSelected.size > 1)) {
         selectSingleNode(node.id);
       }
+      setNodePicker(null);
       setContextMenu({
         node,
         x,
         y,
         isMultiSelect,
-        openedByKeyboard,
+        openedAt: Date.now(),
+      });
+    },
+    [selectSingleNode]
+  );
+
+  const handleOpenPicker = useCallback(
+    (node: WorkflowNode, explicitAnchorRect?: PickerAnchorRect) => {
+      selectSingleNode(node.id);
+      setContextMenu(null);
+
+      let anchorRect = explicitAnchorRect;
+      if (!anchorRect) {
+        const nodeEl = document.querySelector<HTMLElement>(
+          `.mind-node[data-node-id="${CSS.escape(node.id)}"]`
+        );
+        if (nodeEl) {
+          const rect = nodeEl.getBoundingClientRect();
+          anchorRect = {
+            left: rect.left,
+            right: rect.right,
+            top: rect.top,
+            bottom: rect.bottom,
+          };
+        }
+      }
+
+      const x = anchorRect ? anchorRect.right + 12 : window.innerWidth / 2 - 140;
+      const y = anchorRect ? anchorRect.top : window.innerHeight / 2 - 160;
+      setNodePicker({
+        node,
+        x,
+        y,
+        anchorRect,
         openedAt: Date.now(),
       });
     },
@@ -817,6 +860,7 @@ const WorkspaceCanvas: React.FC = () => {
 
   const handleSelectRoot = useCallback(() => {
     setContextMenu(null);
+    setNodePicker(null);
     selectSingleNode('root');
   }, [selectSingleNode]);
 
@@ -829,6 +873,7 @@ const WorkspaceCanvas: React.FC = () => {
       states,
       {
         onOpenMenu: handleOpenMenu,
+        onOpenPicker: handleOpenPicker,
         onRun: (id) => void handleRunNode(id),
         onContinue: (id) => void handleContinueNode(id),
         onStop: (id) => void handleStopNode(id),
@@ -854,6 +899,7 @@ const WorkspaceCanvas: React.FC = () => {
     rootDisplayParams,
     activeRunId,
     handleOpenMenu,
+    handleOpenPicker,
     handleRunNode,
     handleContinueNode,
     handleStopNode,
@@ -942,6 +988,7 @@ const WorkspaceCanvas: React.FC = () => {
 
   const handleNodeClick: NodeMouseHandler = (e, node) => {
     setContextMenu(null);
+    setNodePicker(null);
     const isAdditive = e.metaKey || e.ctrlKey || e.shiftKey;
     if (!isAdditive) {
       selectSingleNode(node.id);
@@ -964,11 +1011,13 @@ const WorkspaceCanvas: React.FC = () => {
 
   const handlePaneClick = () => {
     setContextMenu(null);
+    setNodePicker(null);
     clearSelection();
   };
 
   const handleSelectionStart = useCallback(() => {
     setContextMenu(null);
+    setNodePicker(null);
   }, []);
 
   const handleSelectionEnd = useCallback(() => {
@@ -977,9 +1026,9 @@ const WorkspaceCanvas: React.FC = () => {
     });
   }, [store]);
 
-  const handleSelectToolFromMenu = async (tool: InstalledTool) => {
-    if (!contextMenu || !activeWorkflow) return;
-    const parentNode = contextMenu.node;
+  const handleSelectToolFromPicker = async (tool: InstalledTool) => {
+    if (!nodePicker || !activeWorkflow) return;
+    const parentNode = nodePicker.node;
     const hasParams = (tool.manifest.params?.length || 0) > 0;
 
     if (hasParams) {
@@ -1054,6 +1103,7 @@ const WorkspaceCanvas: React.FC = () => {
     if (id === activeWorkflow?.id) return;
     clearSelection();
     setContextMenu(null);
+    setNodePicker(null);
     lastVisitedChildByParentRef.current.clear();
     activeWorkflowIdRef.current = id;
     await loadWorkflowById(id, { autoSelectActiveRun: true });
@@ -1255,6 +1305,7 @@ const WorkspaceCanvas: React.FC = () => {
       }
       const hasBlockingOverlay = Boolean(
         contextMenu ||
+          nodePicker ||
           pendingTool ||
           editingNode ||
           showToolsModal ||
@@ -1416,25 +1467,13 @@ const WorkspaceCanvas: React.FC = () => {
       e.preventDefault();
       e.stopPropagation();
 
-      const nodeEl = document.querySelector<HTMLElement>(
-        `.mind-node[data-node-id="${CSS.escape(targetNode.id)}"]`
-      );
-      let x = window.innerWidth / 2;
-      let y = window.innerHeight / 2;
-      if (nodeEl) {
-        const rect = nodeEl.getBoundingClientRect();
-        const menuWidth = 176;
-        const rightX = rect.right + 8;
-        const leftX = rect.left - menuWidth - 8;
-        x = rightX + menuWidth <= window.innerWidth - 16 || leftX < 16 ? rightX : leftX;
-        y = rect.top;
-      }
-      handleOpenMenu(targetNode, x, y, true);
+      handleOpenPicker(targetNode);
     };
 
     const handleWindowPaste = (e: ClipboardEvent) => {
       const hasBlockingOverlay = Boolean(
         contextMenu ||
+          nodePicker ||
           pendingTool ||
           editingNode ||
           showToolsModal ||
@@ -1477,6 +1516,7 @@ const WorkspaceCanvas: React.FC = () => {
     selectedNode,
     selectedToolNodeIds,
     contextMenu,
+    nodePicker,
     pendingTool,
     editingNode,
     showToolsModal,
@@ -1487,7 +1527,7 @@ const WorkspaceCanvas: React.FC = () => {
     deletingWorkflow,
     selectSingleNode,
     clearSelection,
-    handleOpenMenu,
+    handleOpenPicker,
     handleRunNode,
     handleContinueNode,
     handleTriggerNewRun,
@@ -1508,13 +1548,13 @@ const WorkspaceCanvas: React.FC = () => {
 
   const activeInputValues = activeRunId ? activeRun?.inputs : undefined;
 
-  const menuContextInfo = useMemo(() => {
-    if (!contextMenu || !activeWorkflow) {
+  const pickerContextInfo = useMemo(() => {
+    if (!nodePicker || !activeWorkflow) {
       return { context: {} as Record<string, string>, tools: [] as InstalledTool[] };
     }
     const { context: parentCtx, capabilities } = resolveClientNodeContext(
       activeWorkflow,
-      contextMenu.node.id,
+      nodePicker.node.id,
       toolsById,
       states,
       activeInputValues,
@@ -1523,10 +1563,10 @@ const WorkspaceCanvas: React.FC = () => {
     return {
       context: parentCtx,
       tools: tools.filter((t) =>
-        isToolApplicableClient(t.manifest, contextMenu.node, parentCtx, capabilities)
+        isToolApplicableClient(t.manifest, nodePicker.node, parentCtx, capabilities)
       ),
     };
-  }, [contextMenu, activeWorkflow, tools, toolsById, states, activeInputValues, activeRunId]);
+  }, [nodePicker, activeWorkflow, tools, toolsById, states, activeInputValues, activeRunId]);
 
   const selectedNodeFollowUp = useMemo(() => {
     if (!selectedNode || selectedNode.kind !== 'tool' || !selectedNode.toolId || !activeWorkflow) {
@@ -1821,16 +1861,37 @@ const WorkspaceCanvas: React.FC = () => {
         </div>
       )}
 
+      {nodePicker && (
+        <NodePicker
+          key={`${nodePicker.node.id}-${nodePicker.openedAt}`}
+          x={nodePicker.x}
+          y={nodePicker.y}
+          anchorRect={nodePicker.anchorRect}
+          tools={pickerContextInfo.tools}
+          parentContext={pickerContextInfo.context}
+          workflowInputs={activeWorkflow?.inputs}
+          inputValues={activeInputValues}
+          onSelectTool={(t) => void handleSelectToolFromPicker(t)}
+          onOpenToolsModal={() => setShowToolsModal(true)}
+          onClose={(options) => {
+            const targetId = nodePicker.node.id;
+            setNodePicker(null);
+            if (options?.restoreFocus) {
+              const flowNodeEl = document.querySelector<HTMLElement>(
+                `.react-flow__node[data-id="${CSS.escape(targetId)}"]`
+              );
+              flowNodeEl?.focus({ preventScroll: true });
+            }
+          }}
+        />
+      )}
+
       {contextMenu && (
         <ContextMenu
           key={`${contextMenu.node.id}-${contextMenu.isMultiSelect ? 'multi' : 'single'}-${contextMenu.openedAt}`}
           x={contextMenu.x}
           y={contextMenu.y}
           targetNode={contextMenu.node}
-          parentContext={menuContextInfo.context}
-          workflowInputs={activeWorkflow?.inputs}
-          inputValues={activeInputValues}
-          tools={menuContextInfo.tools}
           nodeStatus={states[contextMenu.node.id]?.status || 'idle'}
           hasChildren={hasChildrenById.has(contextMenu.node.id)}
           externalUrl={states[contextMenu.node.id]?.externalUrl}
@@ -1842,8 +1903,7 @@ const WorkspaceCanvas: React.FC = () => {
           canPaste={hasClipboardNodes}
           isMultiSelect={Boolean(contextMenu.isMultiSelect)}
           multiSelectToolCount={selectedToolNodeIds.length}
-          openedByKeyboard={contextMenu.openedByKeyboard}
-          onSelectTool={(t) => void handleSelectToolFromMenu(t)}
+          onAddChild={(node) => handleOpenPicker(node)}
           onEditNode={handleStartEditNode}
           onEditInputs={() => setShowInputsModal(true)}
           onStartRun={handleTriggerNewRun}
@@ -1869,7 +1929,6 @@ const WorkspaceCanvas: React.FC = () => {
           onPasteNodes={(parentId) => void handlePasteNodes(parentId)}
           onDeleteNode={(id) => void handleDeleteNode(id)}
           onDeleteSelectedNodes={() => void handleBatchDeleteNodes(selectedToolNodeIds)}
-          onOpenToolsModal={() => setShowToolsModal(true)}
           onClose={() => setContextMenu(null)}
         />
       )}

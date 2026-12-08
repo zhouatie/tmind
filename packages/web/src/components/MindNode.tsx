@@ -19,6 +19,7 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     isRunMode,
     isMultiSelected,
     onOpenMenu,
+    onOpenPicker,
     onRun,
     onContinue,
     onStop,
@@ -62,8 +63,14 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
 
   const handleAddClick = (e: React.MouseEvent) => {
     e.stopPropagation();
-    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-    onOpenMenu(node, rect.right + 8, rect.top);
+    const nodeEl = (e.currentTarget as HTMLElement).closest<HTMLElement>('.mind-node');
+    const rect = (nodeEl ?? (e.currentTarget as HTMLElement)).getBoundingClientRect();
+    onOpenPicker(node, {
+      left: rect.left,
+      right: rect.right,
+      top: rect.top,
+      bottom: rect.bottom,
+    });
   };
 
   const nodePill = (

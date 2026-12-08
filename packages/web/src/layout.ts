@@ -13,6 +13,10 @@ export interface MindNodeData extends Record<string, unknown> {
   isRunMode?: boolean;
   isMultiSelected?: boolean;
   onOpenMenu: (node: WorkflowNode, x: number, y: number) => void;
+  onOpenPicker: (
+    node: WorkflowNode,
+    anchorRect?: { left: number; right: number; top: number; bottom: number }
+  ) => void;
   onRun: (nodeId: string) => void;
   onContinue: (nodeId: string) => void;
   onStop: (nodeId: string) => void;
@@ -106,6 +110,10 @@ export function buildMindmapGraph(
   states: Record<string, NodeRuntimeState>,
   callbacks: {
     onOpenMenu: (node: WorkflowNode, x: number, y: number) => void;
+    onOpenPicker: (
+      node: WorkflowNode,
+      anchorRect?: { left: number; right: number; top: number; bottom: number }
+    ) => void;
     onRun: (nodeId: string) => void;
     onContinue: (nodeId: string) => void;
     onStop: (nodeId: string) => void;
