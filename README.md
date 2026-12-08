@@ -1,4 +1,9 @@
-# tmind
+<p>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./assets/logo-wordmark-dark.svg" />
+    <img src="./assets/logo-wordmark.svg" alt="tmind" height="44" />
+  </picture>
+</p>
 
 思维导图式本地 CLI 工作流编排工具。
 

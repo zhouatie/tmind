@@ -37,6 +37,7 @@ import { WorkflowInputsModal } from './components/WorkflowInputsModal';
 import { StartRunModal } from './components/StartRunModal';
 import { Dropdown, type DropdownOption } from './components/Dropdown';
 import { Icon } from './components/Icon';
+import { Logo } from './components/Logo';
 import {
   analyzeWorkflowRequiredInputs,
   buildRootDisplayParams,
@@ -1246,6 +1247,16 @@ const WorkspaceCanvas: React.FC = () => {
     <div className="app-shell">
       <header className="topbar">
         <div className="topbar-group">
+          <button
+            type="button"
+            className="brand-mark-btn"
+            title="tmind"
+            aria-label="tmind"
+            onClick={() => void fitView({ ...FIT_VIEW_OPTIONS, duration: 200 })}
+          >
+            <Logo size={36} />
+          </button>
+
           {activeWorkflow && (
             <Dropdown
               value={activeWorkflow.id}

@@ -93,6 +93,30 @@ button {
   pointer-events: auto;
 }
 
+.brand-mark-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  flex-shrink: 0;
+  transition: opacity 140ms ease, transform 140ms ease;
+}
+
+.brand-mark-btn:hover {
+  opacity: 0.86;
+}
+
+.brand-mark-btn:active {
+  transform: scale(0.96);
+}
+
+.brand-mark-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 /* Custom Dropdown (minimal Apple-style popover, 4px grid, no native select popup) */
 .dropdown-trigger {
   display: inline-flex;
