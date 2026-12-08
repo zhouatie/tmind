@@ -13,7 +13,7 @@
     "issueKey": "{{output.json.issueKey}}"
   },
   "externalUrl": "{{output.json.url}}",
-  "titleTemplate": "{{output.json.title || params.requirementName || params.issueKey || context.issueKey || 'Bugbash 文档'}}",
+  "titleTemplate": "{{output.json.title || params.requirementName || params.issueKey || context.issueKey}}",
   "params": [
     {
       "key": "issueKey",

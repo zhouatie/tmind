@@ -1,5 +1,6 @@
 import { summarizeTextWithImages } from './image-attachments';
 import { resolveClientNodeContext } from './layout';
+import { resolveNodeDisplay } from './node-display';
 import { buildInitialParamValues, isParamFieldVisible } from './param-visibility';
 import type {
   NodeRuntimeState,
@@ -285,7 +286,12 @@ export function analyzeWorkflowRequiredInputs(
 
   for (const node of orderedToolNodes) {
     const manifest = node.toolId ? toolsById.get(node.toolId) : undefined;
-    const nodeTitle = states?.[node.id]?.resolvedTitle || node.title || manifest?.name || node.id;
+    const nodeTitle = resolveNodeDisplay(
+      node,
+      manifest,
+      states?.[node.id],
+      doc.inputs
+    ).fullText;
     const manifestParamsByKey = new Map(
       (manifest?.params || []).map((f) => [f.key, f])
     );
@@ -456,11 +462,9 @@ export function buildRootDisplayParams(
         const node = nodeById.get(nodeId);
         const manifest = node?.toolId ? toolsById.get(node.toolId) : undefined;
         const paramByKey = new Map((manifest?.params || []).map((f) => [f.key, f]));
-        const nodeTitle =
-          activeRun.states?.[nodeId]?.resolvedTitle ||
-          node?.title ||
-          manifest?.name ||
-          nodeId;
+        const nodeTitle = node
+          ? resolveNodeDisplay(node, manifest, activeRun.states?.[nodeId], doc.inputs).fullText
+          : activeRun.states?.[nodeId]?.resolvedTitle || manifest?.name || nodeId;
         const consumers = node ? [{ nodeId, nodeTitle }] : [];
         for (const [paramKey, val] of Object.entries(overrides || {})) {
           const field = paramByKey.get(paramKey);

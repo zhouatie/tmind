@@ -1,5 +1,6 @@
 import { hierarchy, tree } from 'd3-hierarchy';
 import type { Edge, Node } from '@xyflow/react';
+import { resolveNodeDisplay } from './node-display';
 import type { InstalledTool, NodeRuntimeState, WorkflowDocument, WorkflowNode } from './types';
 import type { RootDisplayParamItem } from './workflow-inputs';
 
@@ -8,6 +9,7 @@ export type NodeParamHighlightRole = 'target' | 'path' | 'dimmed';
 export interface MindNodeData extends Record<string, unknown> {
   node: WorkflowNode;
   displayTitle: string;
+  displayDetail?: string;
   hasChildren: boolean;
   tool?: InstalledTool['manifest'];
   runtime?: NodeRuntimeState;
@@ -43,6 +45,7 @@ interface TreeItem {
 
 const HORIZONTAL_GAP = 64;
 const MIN_NODE_WIDTH = 128;
+export const NODE_DETAIL_MAX_WIDTH = 200;
 
 let measureCtx: CanvasRenderingContext2D | null | undefined;
 
@@ -69,6 +72,12 @@ function measureTitleWidth(title: string, isRoot: boolean): number {
     ? "600 15px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif"
     : "500 14px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif";
   return measureTextWidth(title, font, 15, 8.5);
+}
+
+function measureDetailWidth(detail: string): number {
+  const font =
+    "400 14px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif";
+  return measureTextWidth(detail, font, 14, 8);
 }
 
 const ROOT_INPUT_MAX_WIDTH = 220;
@@ -104,11 +113,18 @@ function estimateRootInputsWidth(
   return maxPillWidth + ROOT_INPUT_CONNECTOR_WIDTH;
 }
 
-function estimateNodeWidth(node: WorkflowNode, displayTitle: string): number {
+export function estimateNodeWidth(
+  node: WorkflowNode,
+  displayTitle: string,
+  displayDetail?: string
+): number {
   const isRoot = node.kind === 'root';
-  const textWidth = measureTitleWidth(displayTitle, isRoot);
-  // padding (24) + border (2) + icon (24) + gap (8) + reserved status-dot space (16 for non-root) + optional pause icon (24)
-  const chromeWidth = isRoot ? 58 : 74 + (node.pauseAfter ? 28 : 0);
+  let textWidth = measureTitleWidth(displayTitle, isRoot);
+  if (!isRoot && displayDetail) {
+    textWidth += 8 + Math.min(NODE_DETAIL_MAX_WIDTH, measureDetailWidth(displayDetail));
+  }
+  // padding (24) + border (2) + icon (24) + gap (8) + reserved status-dot space (16 for non-root) + optional pause icon (32)
+  const chromeWidth = isRoot ? 58 : 74 + (node.pauseAfter ? 32 : 0);
   return Math.max(MIN_NODE_WIDTH, chromeWidth + textWidth);
 }
 
@@ -151,10 +167,17 @@ export function buildMindmapGraph(
     return { nodes: [], edges: [] };
   }
 
-  const getDisplayTitle = (node: WorkflowNode): string => {
-    if (node.kind === 'root') return node.title;
-    return states[node.id]?.resolvedTitle || node.title;
-  };
+  const displayById = new Map(
+    doc.nodes.map((node) => [
+      node.id,
+      resolveNodeDisplay(
+        node,
+        node.toolId ? toolsById.get(node.toolId) : undefined,
+        states[node.id],
+        doc.inputs
+      ),
+    ])
+  );
 
   const buildItem = (node: WorkflowNode): TreeItem => ({
     node,
@@ -180,9 +203,13 @@ export function buildMindmapGraph(
     }
     const parentNode = hNode.parent.data.node;
     const parentX = nodeX.get(parentNode.id) ?? 0;
+    const parentDisplay = displayById.get(parentNode.id);
     const parentWidth =
-      estimateNodeWidth(parentNode, getDisplayTitle(parentNode)) +
-      (parentNode.kind === 'root' ? Math.ceil(rootInputsWidth / 4) * 4 : 0);
+      estimateNodeWidth(
+        parentNode,
+        parentDisplay?.primary ?? parentNode.title,
+        parentDisplay?.detail
+      ) + (parentNode.kind === 'root' ? Math.ceil(rootInputsWidth / 4) * 4 : 0);
     const rawX = parentX + parentWidth + HORIZONTAL_GAP;
     nodeX.set(wfNode.id, Math.ceil(rawX / 4) * 4);
   });
@@ -204,6 +231,7 @@ export function buildMindmapGraph(
     const wfNode = hNode.data.node;
     const hasChildren = (byParent.get(wfNode.id)?.length || 0) > 0;
     const baseY = Math.round(hNode.x / 4) * 4;
+    const display = displayById.get(wfNode.id);
     flowNodes.push({
       id: wfNode.id,
       type: 'mindNode',
@@ -213,7 +241,8 @@ export function buildMindmapGraph(
       },
       data: {
         node: wfNode,
-        displayTitle: getDisplayTitle(wfNode),
+        displayTitle: display?.primary ?? wfNode.title,
+        ...(display?.detail ? { displayDetail: display.detail } : {}),
         hasChildren,
         tool: wfNode.toolId ? toolsById.get(wfNode.toolId) : undefined,
         runtime: states[wfNode.id],

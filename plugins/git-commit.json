@@ -13,7 +13,7 @@
     "commit": "{{output.json.commit}}"
   },
   "externalUrl": "{{output.json.aiThreadLink}}",
-  "titleTemplate": "{{output.json.summary || params.message || 'Git 自动提交'}}",
+  "titleTemplate": "{{output.json.summary || params.message}}",
   "params": [
     {
       "key": "aiProvider",

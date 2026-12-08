@@ -6,6 +6,7 @@ import type {
   WorkflowNode,
   WorkflowRun,
 } from '../types';
+import { resolveNodeDisplay } from '../node-display';
 import {
   formatParamValue,
   getUniqueConsumerNodes,
@@ -134,11 +135,9 @@ export const WorkflowInputsDrawer: React.FC<WorkflowInputsDrawerProps> = ({
         const node = nodeById.get(nodeId);
         const manifest = node?.toolId ? toolsById.get(node.toolId) : undefined;
         const paramByKey = new Map((manifest?.params || []).map((f) => [f.key, f]));
-        const nodeTitle =
-          activeRun.states?.[nodeId]?.resolvedTitle ||
-          node?.title ||
-          manifest?.name ||
-          nodeId;
+        const nodeTitle = node
+          ? resolveNodeDisplay(node, manifest, activeRun.states?.[nodeId], workflow.inputs).fullText
+          : activeRun.states?.[nodeId]?.resolvedTitle || manifest?.name || nodeId;
         const consumers = node ? [{ nodeId, nodeTitle }] : [];
         for (const [paramKey, val] of Object.entries(overrides || {})) {
           const field = paramByKey.get(paramKey);
