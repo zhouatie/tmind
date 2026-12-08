@@ -12,14 +12,26 @@ export interface ToolParamOption {
   value: string;
 }
 
+export type ToolParamScalar = string | number | boolean;
+
+export interface ToolParamVisibilityCondition {
+  field: string;
+  equals?: ToolParamScalar;
+  notEquals?: ToolParamScalar;
+  in?: ToolParamScalar[];
+  notIn?: ToolParamScalar[];
+}
+
 export interface ToolParamField {
   key: string;
   label: string;
   type: ToolParamType;
   required?: boolean;
-  default?: string | number | boolean;
+  default?: ToolParamScalar;
   placeholder?: string;
   options?: ToolParamOption[];
+  advanced?: boolean;
+  visibleWhen?: ToolParamVisibilityCondition | ToolParamVisibilityCondition[];
 }
 
 export type ToolExecutionMode = 'oneshot' | 'daemon';

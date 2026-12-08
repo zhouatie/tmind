@@ -9,6 +9,7 @@ import {
   buildConflictPrompt,
   hasConflictMarkersInContent,
   parseArgs,
+  parseT3JsonOutput,
   resolveAiProvider,
   runMerge,
 } from '../src/core.mjs';
@@ -143,6 +144,9 @@ test('parseArgs parses options, defaults, inline values, and rejects invalid inp
   assert.equal(o.maxAiRetries, 3);
   assert.equal(o.abortOnFail, false);
 
+  const t3Opt = parseArgs(['--ai', 't3']);
+  assert.equal(t3Opt.ai, 't3');
+
   const keep = parseArgs(['--keep-branch']);
   assert.equal(keep.deleteSource, 'keep');
 
@@ -174,14 +178,33 @@ test('resolveAiProvider respects priority and validates custom/missing binaries'
   assert.equal(await resolveAiProvider('custom', 'my-cmd', {}), 'custom');
   await assert.rejects(() => resolveAiProvider('custom', '', {}), /--ai-cmd/);
 
-  const bothDeps = { checkBinary: async (bin) => bin === 'claude' || bin === 'codex' };
-  assert.equal(await resolveAiProvider('auto', '', bothDeps), 'claude');
+  const allDeps = {
+    checkBinary: async (bin) => bin === 't3' || bin === 'claude' || bin === 'codex',
+  };
+  assert.equal(await resolveAiProvider('auto', '', allDeps), 't3');
+  assert.equal(await resolveAiProvider('t3', '', allDeps), 't3');
+
+  const claudeAndCodex = { checkBinary: async (bin) => bin === 'claude' || bin === 'codex' };
+  assert.equal(await resolveAiProvider('auto', '', claudeAndCodex), 'claude');
+  await assert.rejects(() => resolveAiProvider('t3', '', claudeAndCodex), /"t3"/);
 
   const onlyCodex = { checkBinary: async (bin) => bin === 'codex' };
   assert.equal(await resolveAiProvider('auto', '', onlyCodex), 'codex');
 
   const neither = { checkBinary: async () => false };
   await assert.rejects(() => resolveAiProvider('auto', '', neither), /未检测到可用的 AI CLI/);
+});
+
+test('parseT3JsonOutput parses direct and trailing JSON output', () => {
+  assert.deepEqual(parseT3JsonOutput('{"threadId":"th_1","link":"t3://th_1"}'), {
+    threadId: 'th_1',
+    link: 't3://th_1',
+  });
+  assert.deepEqual(
+    parseT3JsonOutput('some log line\n{"threadId":"th_2","reply":"done"}\n'),
+    { threadId: 'th_2', reply: 'done' }
+  );
+  assert.equal(parseT3JsonOutput('plain text'), null);
 });
 
 test('buildConflictPrompt includes files, commits, custom prompt, and retry reason', () => {
@@ -671,6 +694,74 @@ test('handles already-merged branch and supports --delete-source keep', async ()
     assert.equal(res2.sourceWorktreeRemoved, true);
     assert.equal(fs.existsSync(wt), false);
     assert.equal(gitSync(repo, ['branch', '--list', 'feat/keep']), '');
+  } finally {
+    removeTempDir(tmp);
+  }
+});
+
+test('resolves merge conflict via t3 provider and exposes thread link', async () => {
+  const tmp = makeTempDir();
+  try {
+    const repo = initGitRepo(tmp);
+    const wt = path.join(tmp, 'wt-t3');
+    gitSync(repo, ['worktree', 'add', '-b', 'feat/t3', wt, 'main']);
+
+    fs.writeFileSync(path.join(repo, 'app.txt'), 'main-version\n', 'utf-8');
+    gitSync(repo, ['add', 'app.txt']);
+    gitSync(repo, ['commit', '-m', 'main edit']);
+
+    fs.writeFileSync(path.join(wt, 'app.txt'), 'feat-version\n', 'utf-8');
+    gitSync(wt, ['add', 'app.txt']);
+    gitSync(wt, ['commit', '-m', 'feat edit']);
+
+    const t3Calls = [];
+    const logs = [];
+    const res = await runMerge(
+      { repo: wt, ai: 't3', deleteSource: 'local' },
+      {
+        execGit: execGitAsync,
+        checkBinary: async (bin) => bin === 't3',
+        execCmd: async (bin, args, options) => {
+          t3Calls.push({ bin, args, cwd: options.cwd, input: options.input });
+          if (args[0] === 'project' && args[1] === 'add') {
+            return { stdout: '', stderr: '', exitCode: 0 };
+          }
+          if (args[0] === 'thread' && args[1] === 'start') {
+            fs.writeFileSync(path.join(options.cwd, 'app.txt'), 'merged-by-t3\n', 'utf-8');
+            gitSync(options.cwd, ['add', 'app.txt']);
+            return {
+              stdout: JSON.stringify({
+                threadId: 'th_merge_1',
+                link: 't3://thread/th_merge_1',
+                reply: 'Resolved app.txt conflict',
+              }),
+              stderr: '',
+              exitCode: 0,
+            };
+          }
+          throw new Error(`Unexpected command: ${bin} ${args.join(' ')}`);
+        },
+        log: (line) => logs.push(line),
+        lockRoot: path.join(tmp, 'locks'),
+      }
+    );
+
+    assert.equal(res.ok, true);
+    assert.equal(res.hadConflicts, true);
+    assert.equal(res.aiResolver, 't3');
+    assert.equal(res.aiThreadLink, 't3://thread/th_merge_1');
+    assert.equal(res.sourceBranchDeleted, true);
+    assert.equal(res.sourceWorktreeRemoved, true);
+    assert.equal(fs.readFileSync(path.join(repo, 'app.txt'), 'utf-8'), 'merged-by-t3\n');
+
+    assert.equal(t3Calls.length, 2);
+    assert.deepEqual(t3Calls[0].args, ['project', 'add', repo]);
+    assert.equal(t3Calls[1].bin, 't3');
+    assert.ok(t3Calls[1].args.includes('--wait'));
+    assert.ok(t3Calls[1].args.includes('--json'));
+    assert.match(t3Calls[1].input, /feat\/t3/);
+    assert.match(t3Calls[1].input, /不要向用户提问或等待确认/);
+    assert.ok(logs.some((l) => l.includes('t3://thread/th_merge_1')));
   } finally {
     removeTempDir(tmp);
   }

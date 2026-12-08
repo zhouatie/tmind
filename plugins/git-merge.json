@@ -1,7 +1,7 @@
 {
   "id": "git-merge",
   "name": "Git 合并主干",
-  "description": "将开发分支合并到主干分支，遇冲突自动调用 AI 解决并合并，完成后可自动清理开发分支及关联 Worktree",
+  "description": "将开发分支合并到主干，遇冲突调用 T3 Code 自动解决，完成后可清理开发分支与 Worktree",
   "category": "工作区",
   "icon": "hierarchy",
   "mode": "oneshot",
@@ -18,78 +18,60 @@
       "label": "开发分支",
       "type": "text",
       "required": false,
-      "placeholder": "留空自动取上游分支上下文或当前 Git 分支"
+      "placeholder": "留空自动取上游或当前分支"
     },
     {
       "key": "targetBranch",
-      "label": "目标主干分支",
+      "label": "目标主干",
       "type": "text",
       "required": false,
-      "placeholder": "留空自动识别 origin/HEAD、main 或 master"
-    },
-    {
-      "key": "strategy",
-      "label": "合并策略",
-      "type": "select",
-      "required": false,
-      "default": "merge",
-      "options": [
-        {
-          "label": "常规合并（可快进，merge）",
-          "value": "merge"
-        },
-        {
-          "label": "保留合并提交（--no-ff）",
-          "value": "no-ff"
-        },
-        {
-          "label": "压缩为单个提交（--squash）",
-          "value": "squash"
-        }
-      ]
+      "placeholder": "留空自动识别 main / master"
     },
     {
       "key": "aiProvider",
-      "label": "冲突解决 AI",
+      "label": "冲突处理",
       "type": "select",
       "required": false,
-      "default": "auto",
+      "default": "t3",
       "options": [
         {
-          "label": "自动选择（优先 Claude Code，其次 Codex）",
-          "value": "auto"
+          "label": "T3 Code 自动解决",
+          "value": "t3"
         },
         {
-          "label": "Claude Code (claude)",
-          "value": "claude"
-        },
-        {
-          "label": "Codex (codex)",
-          "value": "codex"
-        },
-        {
-          "label": "自定义命令（填写下方自定义 AI 命令）",
-          "value": "custom"
-        },
-        {
-          "label": "禁用 AI（遇冲突直接失败并回滚）",
+          "label": "直接失败并回滚",
           "value": "none"
+        },
+        {
+          "label": "自定义命令",
+          "value": "custom"
         }
       ]
     },
     {
+      "key": "aiCmd",
+      "label": "自定义命令",
+      "type": "text",
+      "required": true,
+      "placeholder": "输入命令，支持 GIT_MERGE_* 环境变量",
+      "visibleWhen": {
+        "field": "aiProvider",
+        "equals": "custom"
+      }
+    },
+    {
       "key": "deleteSource",
-      "label": "合并后清理开发分支",
+      "label": "合并后清理",
       "type": "select",
       "required": false,
       "default": "local",
       "options": [
         {
-          "label": "删除本地开发分支及关联 Worktree",
+          "label": "删除本地分支与 Worktree",
           "value": "local"
         },
         {
-          "label": "删除本地与远程 origin 开发分支及 Worktree",
+          "label": "同时删除远程分支",
           "value": "local-and-remote"
         },
         {
@@ -99,49 +81,73 @@
       ]
     },
     {
+      "key": "strategy",
+      "label": "合并策略",
+      "type": "select",
+      "required": false,
+      "default": "merge",
+      "advanced": true,
+      "options": [
+        {
+          "label": "常规合并",
+          "value": "merge"
+        },
+        {
+          "label": "保留合并提交",
+          "value": "no-ff"
+        },
+        {
+          "label": "压缩为单次提交",
+          "value": "squash"
+        }
+      ]
+    },
+    {
       "key": "pullTarget",
-      "label": "合并前拉取远程主干（pull --ff-only）",
+      "label": "合并前拉取远程主干",
       "type": "boolean",
       "required": false,
-      "default": false
+      "default": false,
+      "advanced": true
     },
     {
       "key": "push",
       "label": "合并后推送主干到 origin",
       "type": "boolean",
       "required": false,
-      "default": false
+      "default": false,
+      "advanced": true
     },
     {
       "key": "aiPrompt",
-      "label": "AI 冲突解决补充说明",
+      "label": "冲突解决补充说明",
       "type": "textarea",
       "required": false,
-      "placeholder": "可选：补充冲突解决时的业务取舍偏好或注意事项"
-    },
-    {
-      "key": "aiCmd",
-      "label": "自定义 AI 命令",
-      "type": "text",
-      "required": false,
-      "placeholder": "仅当「冲突解决 AI」选 custom 时填写（支持 GIT_MERGE_* 环境变量）"
+      "placeholder": "可选，补充冲突取舍偏好或注意事项",
+      "advanced": true,
+      "visibleWhen": {
+        "field": "aiProvider",
+        "notEquals": "none"
+      }
     },
     {
       "key": "message",
       "label": "合并提交信息",
       "type": "text",
       "required": false,
-      "placeholder": "留空使用默认合并提交信息"
+      "placeholder": "留空使用默认提交信息",
+      "advanced": true
     },
     {
       "key": "repoPath",
       "label": "仓库目录",
       "type": "directory",
       "required": false,
-      "placeholder": "留空继承父节点目录"
+      "placeholder": "留空继承上游目录",
+      "advanced": true
     }
   ],
-  "command": "REPO_DIR={{shell:params.repoPath || shell:context.cwd}}; [ -n \"$REPO_DIR\" ] || REPO_DIR=\"$PWD\"; set -- merge --repo \"$REPO_DIR\"; if [ -z {{shell:params.repoPath}} ] && [ -n {{shell:context.repoRoot}} ]; then set -- \"$@\" --repo-root {{shell:context.repoRoot}}; fi; if [ -n {{shell:params.sourceBranch}} ]; then set -- \"$@\" --source {{shell:params.sourceBranch}}; elif [ -z {{shell:params.repoPath}} ] && [ -n {{shell:context.branch}} ]; then set -- \"$@\" --source {{shell:context.branch}}; fi; if [ -n {{shell:params.targetBranch}} ]; then set -- \"$@\" --target {{shell:params.targetBranch}}; fi; if [ -n {{shell:params.strategy}} ]; then set -- \"$@\" --strategy {{shell:params.strategy}}; fi; if [ -n {{shell:params.aiProvider}} ]; then set -- \"$@\" --ai {{shell:params.aiProvider}}; fi; if [ -n {{shell:params.aiCmd}} ]; then set -- \"$@\" --ai-cmd {{shell:params.aiCmd}}; fi; if [ -n {{shell:params.aiPrompt}} ]; then set -- \"$@\" --ai-prompt {{shell:params.aiPrompt}}; fi; if [ -n {{shell:params.deleteSource}} ]; then set -- \"$@\" --delete-source {{shell:params.deleteSource}}; fi; if [ {{shell:params.pullTarget}} = \"true\" ]; then set -- \"$@\" --pull-target; fi; if [ {{shell:params.push}} = \"true\" ]; then set -- \"$@\" --push; fi; if [ -n {{shell:params.message}} ]; then set -- \"$@\" --message {{shell:params.message}}; fi; git-merge-cli \"$@\"",
+  "command": "REPO_DIR={{shell:params.repoPath || shell:context.cwd}}; [ -n \"$REPO_DIR\" ] || REPO_DIR=\"$PWD\"; set -- merge --repo \"$REPO_DIR\"; if [ -z {{shell:params.repoPath}} ] && [ -n {{shell:context.repoRoot}} ]; then set -- \"$@\" --repo-root {{shell:context.repoRoot}}; fi; if [ -n {{shell:params.sourceBranch}} ]; then set -- \"$@\" --source {{shell:params.sourceBranch}}; elif [ -z {{shell:params.repoPath}} ] && [ -n {{shell:context.branch}} ]; then set -- \"$@\" --source {{shell:context.branch}}; fi; if [ -n {{shell:params.targetBranch}} ]; then set -- \"$@\" --target {{shell:params.targetBranch}}; fi; if [ -n {{shell:params.strategy}} ]; then set -- \"$@\" --strategy {{shell:params.strategy}}; fi; if [ -n {{shell:params.aiProvider}} ]; then set -- \"$@\" --ai {{shell:params.aiProvider}}; fi; if [ {{shell:params.aiProvider}} = \"custom\" ] && [ -n {{shell:params.aiCmd}} ]; then set -- \"$@\" --ai-cmd {{shell:params.aiCmd}}; fi; if [ {{shell:params.aiProvider}} != \"none\" ] && [ -n {{shell:params.aiPrompt}} ]; then set -- \"$@\" --ai-prompt {{shell:params.aiPrompt}}; fi; if [ -n {{shell:params.deleteSource}} ]; then set -- \"$@\" --delete-source {{shell:params.deleteSource}}; fi; if [ {{shell:params.pullTarget}} = \"true\" ]; then set -- \"$@\" --pull-target; fi; if [ {{shell:params.push}} = \"true\" ]; then set -- \"$@\" --push; fi; if [ -n {{shell:params.message}} ]; then set -- \"$@\" --message {{shell:params.message}}; fi; git-merge-cli \"$@\"",
   "checkCommand": "which git-merge-cli && which git",
   "installCommand": "if [ -d ./plugins/tools/git-merge ]; then npm install -g ./plugins/tools/git-merge; else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/git-merge' >&2; exit 1; fi"
 }

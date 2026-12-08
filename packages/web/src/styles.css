@@ -914,10 +914,10 @@ button {
 
 .modal-panel {
   width: 100%;
-  max-width: 420px;
-  max-height: 82vh;
+  max-width: 440px;
+  max-height: 84vh;
   overflow-y: auto;
-  padding: 24px;
+  padding: 28px;
   border-radius: 20px;
   background: var(--bg-canvas);
   box-shadow: 0 16px 40px rgba(0, 0, 0, 0.12);
@@ -942,7 +942,7 @@ button {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  margin-bottom: 20px;
+  margin-bottom: 24px;
 }
 
 .modal-title {
@@ -954,7 +954,7 @@ button {
 .form-stack {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 20px;
 }
 
 .field-group {
@@ -975,6 +975,7 @@ button {
   font-size: 14px;
   font-weight: 500;
   color: var(--text-secondary);
+  flex-shrink: 0;
 }
 
 .input-chip-list {
@@ -983,6 +984,15 @@ button {
   flex-wrap: wrap;
   justify-content: flex-end;
   gap: 4px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 140ms ease;
+}
+
+.field-group:hover .input-chip-list,
+.field-group:focus-within .input-chip-list {
+  opacity: 1;
+  pointer-events: auto;
 }
 
 .input-chip {
@@ -1110,7 +1120,130 @@ button {
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  margin-top: 24px;
+  margin-top: 28px;
+}
+
+/* Inline Apple-style Toggle Row (flat, 4px grid, no borders/boxes) */
+.toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 28px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.toggle-label {
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.toggle-control {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.toggle-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.toggle-track {
+  position: relative;
+  width: 36px;
+  height: 20px;
+  border-radius: 999px;
+  background: #d2d2d7;
+  transition: background-color 160ms ease;
+}
+
+.toggle-track::after {
+  content: '';
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.16);
+  transition: transform 160ms ease;
+}
+
+.toggle-input:checked + .toggle-track {
+  background: var(--accent);
+}
+
+.toggle-input:checked + .toggle-track::after {
+  transform: translateX(16px);
+}
+
+.toggle-input:focus-visible + .toggle-track {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Flat Disclosure Bar for Advanced Fields & Command Preview */
+.modal-disclosure-bar {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin-top: 20px;
+}
+
+.disclosure-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 4px 0 0;
+  border-radius: 8px;
+  font-size: 14px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  transition: color 140ms ease;
+}
+
+.disclosure-btn:hover,
+.disclosure-btn.is-open {
+  color: var(--text-primary);
+}
+
+.disclosure-btn:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.disclosure-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform 150ms ease;
+}
+
+.disclosure-chevron.is-open {
+  transform: rotate(90deg);
+}
+
+.disclosure-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--accent);
+  margin-left: 4px;
+}
+
+.modal-advanced-stack {
+  margin-top: 20px;
 }
 
 /* Live Command Preview inside ParamModal (flat typography, no nested box) */
