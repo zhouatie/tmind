@@ -1,0 +1,29 @@
+<svg width="224" height="64" viewBox="0 0 224 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <rect x="0" y="4" width="56" height="56" rx="13" fill="#181818" />
+  <g transform="translate(0 4) scale(0.109375)">
+    <path
+      d="M 204 132 V 300 C 204 344.183 239.817 380 284 380 H 376"
+      fill="none"
+      stroke="#FFFFFF"
+      stroke-width="48"
+      stroke-linecap="round"
+    />
+    <path
+      d="M 132 220 H 276"
+      fill="none"
+      stroke="#FFFFFF"
+      stroke-width="48"
+      stroke-linecap="round"
+    />
+    <circle cx="364" cy="220" r="40" fill="#0071E3" />
+  </g>
+  <text
+    x="72"
+    y="45"
+    fill="#181818"
+    font-family="'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Helvetica Neue', sans-serif"
+    font-size="38"
+    font-weight="600"
+    letter-spacing="-1.2"
+  >tmind</text>
+</svg>
