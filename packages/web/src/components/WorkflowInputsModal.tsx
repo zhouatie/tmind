@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import type { ToolParamField, ToolParamType } from '../types';
+import { useModalEscape } from '../use-modal-escape';
 import { Dropdown } from './Dropdown';
 import { Icon } from './Icon';
 
@@ -51,6 +52,8 @@ export const WorkflowInputsModal: React.FC<WorkflowInputsModalProps> = ({
   );
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  useModalEscape(onCancel, { disabled: submitting });
 
   const addRow = () => {
     setRows((prev) => [

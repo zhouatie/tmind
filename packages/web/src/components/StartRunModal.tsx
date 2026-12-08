@@ -11,6 +11,7 @@ import {
   getExecuteShortcutLabel,
   isModalSubmitShortcut,
 } from '../shortcuts';
+import { useModalEscape } from '../use-modal-escape';
 import { Dropdown } from './Dropdown';
 import { Icon } from './Icon';
 import { ImageTextarea } from './ImageTextarea';
@@ -158,16 +159,11 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
     void submitForm();
   };
 
+  useModalEscape(onCancel, { disabled: submitting });
+
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || document.querySelector('.dropdown-menu')) {
-        return;
-      }
-      if (e.key === 'Escape') {
-        if (submitting) return;
-        e.preventDefault();
-        e.stopPropagation();
-        onCancel();
         return;
       }
       if (isModalSubmitShortcut(e)) {
@@ -179,7 +175,7 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
     };
     window.addEventListener('keydown', handleKeyDown, true);
     return () => window.removeEventListener('keydown', handleKeyDown, true);
-  }, [onCancel, submitting, isUploading]);
+  }, [submitting, isUploading]);
 
   const renderControl = (
     id: string,
