@@ -546,6 +546,29 @@ export class WorkflowStore {
     return this.save(doc);
   }
 
+  rename(id: string, newName: string): WorkflowDocument | undefined {
+    if (!isSafeStoreId(id)) {
+      return undefined;
+    }
+    const trimmed = newName.trim();
+    if (!trimmed) {
+      throw new Error('Workflow name is required');
+    }
+    const target = this.getFilePath(id);
+    if (!fs.existsSync(target)) {
+      return undefined;
+    }
+    const existing = JSON.parse(fs.readFileSync(target, 'utf-8')) as WorkflowDocument;
+    const syncedNodes = existing.nodes.map((n) =>
+      n.kind === 'root' ? { ...n, title: trimmed } : n
+    );
+    return this.save({
+      ...existing,
+      name: trimmed,
+      nodes: syncedNodes,
+    });
+  }
+
   clone(source: WorkflowDocument, newName: string): WorkflowDocument {
     const name = newName.trim() || source.name;
     const now = new Date().toISOString();

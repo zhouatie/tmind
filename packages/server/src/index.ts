@@ -446,6 +446,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       nodes?: WorkflowNode[];
       inputs?: ToolParamField[];
     };
+    if (body.name !== undefined && !body.name.trim()) {
+      return c.json({ error: 'Workflow name is required' }, 400);
+    }
     const nextNodes = Array.isArray(body.nodes) ? body.nodes : existing.nodes;
     const nextName = body.name?.trim() || existing.name;
     const syncedNodes = nextNodes.map((n) =>
@@ -459,7 +462,22 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       inputs: nextInputs && nextInputs.length > 0 ? nextInputs : undefined,
       nodes: syncedNodes,
     });
-    broadcast({ type: 'workflow:updated', payload: { workflowId: saved.id } });
+    broadcast({ type: 'workflow:updated', payload: { workflowId: saved.id, name: saved.name } });
+    return c.json({ workflow: saved });
+  });
+
+  app.patch('/api/workflows/:id', async (c) => {
+    const id = c.req.param('id');
+    const body = (await c.req.json().catch(() => ({}))) as { name?: unknown };
+    const nextName = typeof body.name === 'string' ? body.name.trim() : '';
+    if (!nextName) {
+      return c.json({ error: 'Workflow name is required' }, 400);
+    }
+    const saved = store.rename(id, nextName);
+    if (!saved) {
+      return c.json({ error: `Workflow not found: ${id}` }, 404);
+    }
+    broadcast({ type: 'workflow:updated', payload: { workflowId: saved.id, name: saved.name } });
     return c.json({ workflow: saved });
   });
 
@@ -661,7 +679,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       nodes: updatedNodes,
     });
 
-    broadcast({ type: 'workflow:updated', payload: { workflowId: saved.id } });
+    broadcast({ type: 'workflow:updated', payload: { workflowId: saved.id, name: saved.name } });
 
     if (body.autoRun && target.kind === 'tool') {
       void engine.runNode(saved, nodeId).catch(() => {});

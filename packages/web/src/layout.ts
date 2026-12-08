@@ -36,6 +36,7 @@ export interface MindNodeData extends Record<string, unknown> {
   onCopy: (nodeId: string) => void;
   onDelete: (nodeId: string) => void;
   onOpenExternal: (url: string) => void;
+  onRenameWorkflow?: () => void;
   onEditInputs: () => void;
   onStartRun: () => void;
   onSelectRoot?: () => void;
@@ -311,6 +312,7 @@ export function buildMindmapGraph(
     onCopy: (nodeId: string) => void;
     onDelete: (nodeId: string) => void;
     onOpenExternal: (url: string) => void;
+    onRenameWorkflow?: () => void;
     onEditInputs: () => void;
     onStartRun: () => void;
     onSelectRoot?: () => void;

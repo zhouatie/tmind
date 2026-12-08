@@ -26,6 +26,7 @@ export interface WorkflowInputsDrawerProps {
   pinnedParamId?: string | null;
   onHoverParam?: (paramId: string | null, expectedPrevId?: string) => void;
   onFocusNode?: (nodeId: string) => void;
+  onRenameWorkflow?: () => void;
   onEditInputs: () => void;
   onStartRun: () => void;
   onEditNode: (node: WorkflowNode) => void;
@@ -43,6 +44,7 @@ export const WorkflowInputsDrawer: React.FC<WorkflowInputsDrawerProps> = ({
   pinnedParamId,
   onHoverParam,
   onFocusNode,
+  onRenameWorkflow,
   onEditInputs,
   onStartRun,
   onEditNode,
@@ -186,6 +188,16 @@ export const WorkflowInputsDrawer: React.FC<WorkflowInputsDrawerProps> = ({
       <div className="drawer-header">
         <h2 className="drawer-title">{activeRun ? activeRun.name : workflow.name}</h2>
         <div className="drawer-actions">
+          {!activeRun && onRenameWorkflow && (
+            <button
+              type="button"
+              className="node-action-btn"
+              title="重命名工作流"
+              onClick={onRenameWorkflow}
+            >
+              <Icon name="edit" />
+            </button>
+          )}
           <button
             type="button"
             className="node-action-btn"

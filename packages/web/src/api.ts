@@ -68,6 +68,12 @@ export const api = {
       body: JSON.stringify(payload),
     });
   },
+  renameWorkflow(id: string, name: string): Promise<{ workflow: WorkflowDocument }> {
+    return request(`/api/workflows/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ name }),
+    });
+  },
   deleteWorkflow(id: string): Promise<{ ok: boolean }> {
     return request(`/api/workflows/${encodeURIComponent(id)}`, {
       method: 'DELETE',

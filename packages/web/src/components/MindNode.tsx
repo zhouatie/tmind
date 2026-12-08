@@ -32,6 +32,7 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     onCopy,
     onDelete,
     onOpenExternal,
+    onRenameWorkflow,
     onEditInputs,
     onStartRun,
     onSelectRoot,
@@ -106,6 +107,14 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
       className={`mind-node ${isRoot ? 'is-root' : ''} ${isVertical ? 'is-vertical' : ''} ${hasDetail ? 'has-detail' : ''} ${selected ? 'is-selected' : ''} ${isMultiSelected ? 'is-multi-selected' : ''} ${isWaiting ? 'is-waiting' : ''} ${paramRoleClass}`}
       data-node-id={node.id}
       onContextMenu={handleContextMenu}
+      onDoubleClick={
+        isRoot && onRenameWorkflow
+          ? (e) => {
+              e.stopPropagation();
+              onRenameWorkflow();
+            }
+          : undefined
+      }
     >
       {!isRoot && <Handle type="target" position={isVertical ? Position.Top : Position.Left} />}
 
@@ -133,7 +142,7 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
 
       {!isRoot && status !== 'idle' && <span className={`status-dot ${status}`} />}
 
-      <div className="mind-node-actions">
+      <div className="mind-node-actions" onDoubleClick={(e) => e.stopPropagation()}>
         <button
           type="button"
           className="node-action-btn"
@@ -145,6 +154,19 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
 
         {isRoot && (
           <>
+            {onRenameWorkflow && (
+              <button
+                type="button"
+                className="node-action-btn"
+                title="重命名工作流"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onRenameWorkflow();
+                }}
+              >
+                <Icon name="edit" />
+              </button>
+            )}
             <button
               type="button"
               className="node-action-btn"

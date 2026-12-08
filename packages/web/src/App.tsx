@@ -185,6 +185,12 @@ const WorkspaceCanvas: React.FC = () => {
   );
   const [deletingWorkflowBusy, setDeletingWorkflowBusy] = useState(false);
   const [deleteWorkflowError, setDeleteWorkflowError] = useState<string | null>(null);
+  const [renamingWorkflow, setRenamingWorkflow] = useState<{ id: string; name: string } | null>(
+    null
+  );
+  const [renameWorkflowValue, setRenameWorkflowValue] = useState('');
+  const [renamingWorkflowBusy, setRenamingWorkflowBusy] = useState(false);
+  const [renameWorkflowError, setRenameWorkflowError] = useState<string | null>(null);
   const [fontsReady, setFontsReady] = useState(false);
   const [layoutDirection, setLayoutDirection] = useState<LayoutDirection>('horizontal');
   const [currentZoom, setCurrentZoom] = useState<number>(1);
@@ -192,6 +198,7 @@ const WorkspaceCanvas: React.FC = () => {
   const [isViewportInteracting, setIsViewportInteracting] = useState<boolean>(false);
 
   const canvasStageRef = useRef<HTMLDivElement>(null);
+  const renameWorkflowInputRef = useRef<HTMLInputElement>(null);
   const layoutDirectionRef = useRef<LayoutDirection>(layoutDirection);
   layoutDirectionRef.current = layoutDirection;
   const isOverviewModeRef = useRef<boolean>(isOverviewMode);
@@ -465,6 +472,9 @@ const WorkspaceCanvas: React.FC = () => {
       const res = await api.getWorkflow(id);
       applyWorkflowLayoutDirection(res.workflow);
       setActiveWorkflow(res.workflow);
+      setWorkflows((prev) =>
+        prev.map((w) => (w.id === res.workflow.id ? res.workflow : w))
+      );
       setBlueprintStates(res.states);
       setRuns(res.runs);
 
@@ -493,6 +503,9 @@ const WorkspaceCanvas: React.FC = () => {
   const syncWorkflowsAfterChange = useCallback(async () => {
     const [listRes] = await Promise.all([api.listWorkflows(), loadGlobalRuns()]);
     setWorkflows(listRes.workflows);
+    setRenamingWorkflow((prev) =>
+      prev && listRes.workflows.some((w) => w.id === prev.id) ? prev : null
+    );
 
     const currentId = activeWorkflowIdRef.current;
     if (!currentId || !listRes.workflows.some((w) => w.id === currentId)) {
@@ -656,7 +669,17 @@ const WorkspaceCanvas: React.FC = () => {
           } else if (msg.type === 'tools:updated') {
             void loadTools();
           } else if (msg.type === 'workflow:updated') {
-            const payload = msg.payload as { workflowId: string };
+            const payload = msg.payload as { workflowId: string; name?: string };
+            if (payload.name) {
+              setWorkflows((prev) =>
+                prev.map((w) =>
+                  w.id === payload.workflowId ? { ...w, name: payload.name! } : w
+                )
+              );
+              setGlobalRuns((prev) =>
+                renameWorkflowInGlobalRuns(prev, payload.workflowId, payload.name!)
+              );
+            }
             if (payload.workflowId === activeWorkflowIdRef.current) {
               void loadWorkflowById(payload.workflowId);
             }
@@ -1248,6 +1271,19 @@ const WorkspaceCanvas: React.FC = () => {
     [getViewport, setViewport]
   );
 
+  const handleOpenRenameWorkflow = useCallback((target: { id: string; name: string }) => {
+    setContextMenu(null);
+    setNodePicker(null);
+    setRenameWorkflowError(null);
+    setRenameWorkflowValue(target.name);
+    setRenamingWorkflow(target);
+  }, []);
+
+  const handleOpenRenameActiveWorkflow = useCallback(() => {
+    if (!activeWorkflow) return;
+    handleOpenRenameWorkflow({ id: activeWorkflow.id, name: activeWorkflow.name });
+  }, [activeWorkflow, handleOpenRenameWorkflow]);
+
   const handleSelectRoot = useCallback(() => {
     setContextMenu(null);
     setNodePicker(null);
@@ -1317,6 +1353,7 @@ const WorkspaceCanvas: React.FC = () => {
         },
         onDelete: (id) => void handleDeleteNode(id),
         onOpenExternal: handleOpenExternal,
+        onRenameWorkflow: handleOpenRenameActiveWorkflow,
         onEditInputs: () => setShowInputsModal(true),
         onStartRun: handleTriggerNewRun,
         onSelectRoot: handleSelectRoot,
@@ -1345,6 +1382,7 @@ const WorkspaceCanvas: React.FC = () => {
     handleCopyNodes,
     handleDeleteNode,
     handleOpenExternal,
+    handleOpenRenameActiveWorkflow,
     handleTriggerNewRun,
     handleSelectRoot,
     handleHoverRootParam,
@@ -1761,6 +1799,10 @@ const WorkspaceCanvas: React.FC = () => {
       name,
       nodes: activeWorkflow.nodes,
     });
+    const rootNode = res.workflow.nodes.find((n) => n.kind === 'root');
+    if (rootNode) {
+      measuredByIdRef.current.delete(rootNode.id);
+    }
     setActiveWorkflow(res.workflow);
     setWorkflows((prev) =>
       prev.map((w) => (w.id === res.workflow.id ? res.workflow : w))
@@ -1803,6 +1845,67 @@ const WorkspaceCanvas: React.FC = () => {
       setSelectedTemplateId('');
     }
   };
+
+  const handleConfirmRenameWorkflow = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!renamingWorkflow || renamingWorkflowBusy) return;
+    const trimmed = renameWorkflowValue.trim();
+    if (!trimmed) {
+      setRenameWorkflowError('请填写名称');
+      return;
+    }
+    if (trimmed === renamingWorkflow.name) {
+      setRenamingWorkflow(null);
+      return;
+    }
+
+    setRenamingWorkflowBusy(true);
+    setRenameWorkflowError(null);
+    try {
+      const res = await api.renameWorkflow(renamingWorkflow.id, trimmed);
+      setWorkflows((prev) =>
+        prev.map((w) => (w.id === res.workflow.id ? res.workflow : w))
+      );
+      if (activeWorkflowIdRef.current === res.workflow.id) {
+        const rootNode = res.workflow.nodes.find((n) => n.kind === 'root');
+        if (rootNode) {
+          measuredByIdRef.current.delete(rootNode.id);
+        }
+        setActiveWorkflow(res.workflow);
+      }
+      setGlobalRuns((prev) =>
+        renameWorkflowInGlobalRuns(prev, res.workflow.id, res.workflow.name)
+      );
+      setRenamingWorkflow(null);
+      showToast('已重命名');
+    } catch (err) {
+      setRenameWorkflowError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRenamingWorkflowBusy(false);
+    }
+  };
+
+  useEffect(() => {
+    if (!renamingWorkflow) return;
+    const input = renameWorkflowInputRef.current;
+    if (input) {
+      input.focus();
+      input.select();
+    }
+  }, [renamingWorkflow]);
+
+  useEffect(() => {
+    if (!renamingWorkflow) return;
+    const handleEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !renamingWorkflowBusy) {
+        e.preventDefault();
+        e.stopPropagation();
+        setRenamingWorkflow(null);
+      }
+    };
+    window.addEventListener('keydown', handleEscape, true);
+    return () => window.removeEventListener('keydown', handleEscape, true);
+  }, [renamingWorkflow, renamingWorkflowBusy]);
 
   const handleConfirmDeleteWorkflow = async () => {
     if (!deletingWorkflow || deletingWorkflowBusy) return;
@@ -1908,7 +2011,8 @@ const WorkspaceCanvas: React.FC = () => {
           showInputsModal ||
           showStartRunModal ||
           showNewWorkflowModal ||
-          deletingWorkflow
+          deletingWorkflow ||
+          renamingWorkflow
       );
       if (!activeWorkflow || hasBlockingOverlay) {
         return;
@@ -2104,7 +2208,8 @@ const WorkspaceCanvas: React.FC = () => {
           showInputsModal ||
           showStartRunModal ||
           showNewWorkflowModal ||
-          deletingWorkflow
+          deletingWorkflow ||
+          renamingWorkflow
       );
       if (!activeWorkflow || hasBlockingOverlay) return;
       const targetEl = e.target as HTMLElement | null;
@@ -2149,6 +2254,7 @@ const WorkspaceCanvas: React.FC = () => {
     showStartRunModal,
     showNewWorkflowModal,
     deletingWorkflow,
+    renamingWorkflow,
     selectSingleNode,
     clearSelection,
     handleOpenPicker,
@@ -2335,6 +2441,10 @@ const WorkspaceCanvas: React.FC = () => {
               options={workflowOptions}
               placeholder={activeWorkflow.name}
               onChange={(id) => void handleSwitchWorkflow(id)}
+              onRenameOption={(opt) =>
+                handleOpenRenameWorkflow({ id: opt.value, name: opt.label })
+              }
+              renameOptionTitle="重命名工作流"
               onDeleteOption={(opt) => {
                 setDeleteWorkflowError(null);
                 setDeletingWorkflow({ id: opt.value, name: opt.label });
@@ -2640,6 +2750,7 @@ const WorkspaceCanvas: React.FC = () => {
           isMultiSelect={Boolean(contextMenu.isMultiSelect)}
           multiSelectToolCount={selectedToolNodeIds.length}
           onAddChild={(node) => handleOpenPicker(node)}
+          onRenameWorkflow={handleOpenRenameActiveWorkflow}
           onEditNode={handleStartEditNode}
           onEditInputs={() => setShowInputsModal(true)}
           onStartRun={handleTriggerNewRun}
@@ -2705,6 +2816,7 @@ const WorkspaceCanvas: React.FC = () => {
           pinnedParamId={pinnedParamId}
           onHoverParam={handleHoverRootParam}
           onFocusNode={handleFocusNode}
+          onRenameWorkflow={handleOpenRenameActiveWorkflow}
           onEditInputs={() => setShowInputsModal(true)}
           onStartRun={handleTriggerNewRun}
           onEditNode={handleStartEditNode}
@@ -2883,6 +2995,77 @@ const WorkspaceCanvas: React.FC = () => {
                   disabled={!newWorkflowName.trim()}
                 >
                   创建
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {renamingWorkflow && (
+        <div
+          className="modal-backdrop"
+          onMouseDown={() => {
+            if (!renamingWorkflowBusy) setRenamingWorkflow(null);
+          }}
+        >
+          <div
+            className="modal-panel modal-panel--compact"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="rename-workflow-title"
+            onMouseDown={(e) => e.stopPropagation()}
+          >
+            <div className="modal-header">
+              <h2 id="rename-workflow-title" className="modal-title">
+                重命名工作流
+              </h2>
+              <button
+                type="button"
+                className="node-action-btn"
+                disabled={renamingWorkflowBusy}
+                onClick={() => setRenamingWorkflow(null)}
+              >
+                <Icon name="close" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleConfirmRenameWorkflow(e)} className="form-stack">
+              <div className="field-group">
+                <label className="field-label" htmlFor="rename-workflow-name">
+                  名称
+                </label>
+                <input
+                  ref={renameWorkflowInputRef}
+                  id="rename-workflow-name"
+                  type="text"
+                  className="text-input"
+                  value={renameWorkflowValue}
+                  disabled={renamingWorkflowBusy}
+                  onChange={(e) => {
+                    setRenameWorkflowValue(e.target.value);
+                    if (renameWorkflowError) setRenameWorkflowError(null);
+                  }}
+                />
+              </div>
+
+              {renameWorkflowError && <p className="error-text">{renameWorkflowError}</p>}
+
+              <div className="modal-footer">
+                <button
+                  type="button"
+                  className="icon-btn"
+                  disabled={renamingWorkflowBusy}
+                  onClick={() => setRenamingWorkflow(null)}
+                >
+                  取消
+                </button>
+                <button
+                  type="submit"
+                  className="primary-btn"
+                  disabled={renamingWorkflowBusy || !renameWorkflowValue.trim()}
+                >
+                  保存
                 </button>
               </div>
             </form>

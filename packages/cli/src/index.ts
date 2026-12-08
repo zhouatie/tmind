@@ -284,6 +284,43 @@ workflowCmd
   });
 
 workflowCmd
+  .command('rename <workflow> <newName>')
+  .alias('mv')
+  .description('Rename a saved workflow by ID or name')
+  .action((workflowRef: string, newName: string) => {
+    const trimmed = newName.trim();
+    if (!trimmed) {
+      console.error('Workflow name is required');
+      process.exit(1);
+    }
+    const store = new WorkflowStore();
+    const all = store.list();
+    let target = all.find((wf) => wf.id === workflowRef);
+    if (!target) {
+      const byName = all.filter((wf) => wf.name === workflowRef);
+      if (byName.length > 1) {
+        console.error(
+          `Multiple workflows named "${workflowRef}". Specify an ID instead:\n${byName
+            .map((wf) => `  ${wf.id}\t${wf.name}`)
+            .join('\n')}`
+        );
+        process.exit(1);
+      }
+      target = byName[0];
+    }
+    if (!target) {
+      console.error(`Workflow not found: ${workflowRef}`);
+      process.exit(1);
+    }
+    const updated = store.rename(target.id, trimmed);
+    if (!updated) {
+      console.error(`Workflow not found: ${workflowRef}`);
+      process.exit(1);
+    }
+    console.log(`renamed ${updated.id} (${target.name} -> ${updated.name})`);
+  });
+
+workflowCmd
   .command('remove <workflow>')
   .alias('rm')
   .description('Delete a saved workflow by ID or name')

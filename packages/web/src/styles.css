@@ -304,11 +304,10 @@ button {
 }
 
 .dropdown-option-trailing {
-  position: relative;
   display: inline-flex;
   align-items: center;
-  justify-content: center;
-  width: 24px;
+  justify-content: flex-end;
+  min-width: 24px;
   height: 24px;
   flex-shrink: 0;
 }
@@ -319,26 +318,30 @@ button {
   justify-content: center;
   width: 24px;
   height: 24px;
-  transition: opacity 120ms ease;
 }
 
-.dropdown-option-delete {
-  position: absolute;
-  inset: 0;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 120ms ease, background-color 120ms ease, color 120ms ease;
+.dropdown-option-actions {
+  display: none;
+  align-items: center;
+  gap: 4px;
 }
 
-.dropdown-option.has-delete:hover .dropdown-option-check,
-.dropdown-option.has-delete:focus-within .dropdown-option-check {
-  opacity: 0;
+.dropdown-option.has-actions:hover .dropdown-option-check,
+.dropdown-option.has-actions:focus-within .dropdown-option-check {
+  display: none;
 }
 
-.dropdown-option.has-delete:hover .dropdown-option-delete,
-.dropdown-option.has-delete:focus-within .dropdown-option-delete {
-  opacity: 1;
-  pointer-events: auto;
+.dropdown-option.has-actions:hover .dropdown-option-actions,
+.dropdown-option.has-actions:focus-within .dropdown-option-actions {
+  display: inline-flex;
+}
+
+.dropdown-option-action {
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.dropdown-option-action:hover {
+  background: var(--bg-hover);
 }
 
 .dropdown-option-delete.danger:hover {

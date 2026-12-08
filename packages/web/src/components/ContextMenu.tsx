@@ -12,6 +12,7 @@ import { Icon } from './Icon';
 
 type MenuItem =
   | { kind: 'add-child'; id: string }
+  | { kind: 'rename-workflow'; id: string }
   | { kind: 'edit-inputs'; id: string }
   | { kind: 'start-run'; id: string }
   | { kind: 'continue'; id: string }
@@ -38,6 +39,7 @@ export interface ContextMenuProps {
   isMultiSelect?: boolean;
   multiSelectToolCount?: number;
   onAddChild?: (node: WorkflowNode) => void;
+  onRenameWorkflow?: () => void;
   onEditNode?: (node: WorkflowNode) => void;
   onEditInputs?: () => void;
   onStartRun?: () => void;
@@ -67,6 +69,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   isMultiSelect = false,
   multiSelectToolCount = 0,
   onAddChild,
+  onRenameWorkflow,
   onEditNode,
   onEditInputs,
   onStartRun,
@@ -101,6 +104,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     }
 
     if (targetNode.kind === 'root') {
+      if (onRenameWorkflow) list.push({ kind: 'rename-workflow', id: 'rename-workflow' });
       if (onEditInputs) list.push({ kind: 'edit-inputs', id: 'edit-inputs' });
       if (onStartRun) list.push({ kind: 'start-run', id: 'start-run' });
       if (canPaste && onPasteNodes) list.push({ kind: 'paste', id: 'paste' });
@@ -140,6 +144,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     canPaste,
     isRunning,
     onAddChild,
+    onRenameWorkflow,
     onEditInputs,
     onStartRun,
     onContinueNode,
@@ -185,6 +190,10 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         case 'add-child':
           onClose();
           onAddChild?.(targetNode);
+          break;
+        case 'rename-workflow':
+          onRenameWorkflow?.();
+          onClose();
           break;
         case 'edit-inputs':
           onEditInputs?.();
@@ -247,6 +256,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       isMultiSelect,
       onClose,
       onAddChild,
+      onRenameWorkflow,
       onEditInputs,
       onStartRun,
       onContinueNode,
@@ -322,8 +332,10 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         const iconName =
           item.kind === 'add-child'
             ? 'add'
-            : item.kind === 'edit-inputs'
-              ? 'settings'
+            : item.kind === 'rename-workflow'
+              ? 'edit'
+              : item.kind === 'edit-inputs'
+                ? 'settings'
               : item.kind === 'start-run'
                 ? 'play'
                 : item.kind === 'continue'
@@ -349,8 +361,10 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         const label =
           item.kind === 'add-child'
             ? '添加子节点'
-            : item.kind === 'edit-inputs'
-              ? '配置输入'
+            : item.kind === 'rename-workflow'
+              ? '重命名'
+              : item.kind === 'edit-inputs'
+                ? '配置输入'
               : item.kind === 'start-run'
                 ? '新一轮'
                 : item.kind === 'continue'
