@@ -128,6 +128,7 @@ node packages/cli/dist/index.js
 | `t3-app` | AI | oneshot | 将 `cwd` 交接给 t3 桌面端 |
 | `t3-thread` | AI | oneshot | 在 `cwd` 中启动 t3 开发任务 |
 | `popo-doc` | 文档 | oneshot | 通过 `popo-cli` 读取 POPO 文档 |
+| `bugbash-doc` | 文档 | oneshot | 通过独立 CLI + `mws` + `popo-cli` 自动补全 Febase 发布单与客户端测试包二维码，在 POPO 个人空间「开发记录」目录创建或更新标准 Bugbash 文档 |
 | `febase-pretest-deploy` | 部署 | oneshot | 通过独立 CLI + `mws` 一键部署 Febase 预发测试环境（仅限 `PRETEST`） |
 
 示例插件都是普通 JSON，可按同一协议自建工具。
