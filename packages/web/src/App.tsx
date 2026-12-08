@@ -3,14 +3,18 @@ import {
   ReactFlow,
   ReactFlowProvider,
   useReactFlow,
+  useStoreApi,
   type NodeMouseHandler,
+  type OnNodesChange,
 } from '@xyflow/react';
 import '@xyflow/react/dist/style.css';
 import { api } from './api';
 import {
   buildMindmapGraph,
+  findNextMindmapNode,
   isToolApplicableClient,
   resolveClientNodeContext,
+  type NavDirection,
 } from './layout';
 import type {
   InstalledTool,
@@ -31,10 +35,14 @@ const nodeTypes = {
   mindNode: MindNode,
 };
 
+const FIT_VIEW_OPTIONS = { padding: 0.35, maxZoom: 1 };
+
 interface ContextMenuState {
   x: number;
   y: number;
   node: WorkflowNode;
+  openedByKeyboard?: boolean;
+  openedAt: number;
 }
 
 interface PendingToolState {
@@ -48,7 +56,8 @@ interface EditingNodeState {
 }
 
 const WorkspaceCanvas: React.FC = () => {
-  const { fitView } = useReactFlow();
+  const { fitView, getViewport, setViewport } = useReactFlow();
+  const store = useStoreApi();
 
   const [workflows, setWorkflows] = useState<WorkflowDocument[]>([]);
   const [templates, setTemplates] = useState<TemplateDocument[]>([]);
@@ -69,6 +78,9 @@ const WorkspaceCanvas: React.FC = () => {
 
   const activeWorkflowIdRef = useRef<string | null>(null);
   activeWorkflowIdRef.current = activeWorkflow?.id ?? null;
+  const hoveredNodeIdRef = useRef<string | null>(null);
+  const lastVisitedChildByParentRef = useRef<Map<string, string>>(new Map());
+  const measuredByIdRef = useRef<Map<string, { width: number; height: number }>>(new Map());
 
   const toolsById = useMemo(
     () => new Map(tools.map((t) => [t.manifest.id, t.manifest])),
@@ -180,9 +192,12 @@ const WorkspaceCanvas: React.FC = () => {
     };
   }, [loadTools, loadWorkflowById]);
 
-  const handleOpenMenu = useCallback((node: WorkflowNode, x: number, y: number) => {
-    setContextMenu({ node, x, y });
-  }, []);
+  const handleOpenMenu = useCallback(
+    (node: WorkflowNode, x: number, y: number, openedByKeyboard = false) => {
+      setContextMenu({ node, x, y, openedByKeyboard, openedAt: Date.now() });
+    },
+    []
+  );
 
   const handleRunNode = useCallback(async (nodeId: string) => {
     if (!activeWorkflowIdRef.current) return;
@@ -223,18 +238,71 @@ const WorkspaceCanvas: React.FC = () => {
     });
   }, [activeWorkflow, toolsById, states, fontsReady, handleOpenMenu, handleRunNode, handleStopNode, handleDeleteNode]);
 
-  const flowNodes = useMemo(
-    () =>
-      graph.nodes.map((n) => ({
+  const handleNodesChange: OnNodesChange = useCallback((changes) => {
+    for (const change of changes) {
+      if (
+        change.type === 'dimensions' &&
+        change.dimensions &&
+        change.dimensions.width > 0 &&
+        change.dimensions.height > 0
+      ) {
+        measuredByIdRef.current.set(change.id, {
+          width: change.dimensions.width,
+          height: change.dimensions.height,
+        });
+      }
+    }
+  }, []);
+
+  const flowNodes = useMemo(() => {
+    const activeIds = new Set(graph.nodes.map((n) => n.id));
+    for (const id of measuredByIdRef.current.keys()) {
+      if (!activeIds.has(id)) {
+        measuredByIdRef.current.delete(id);
+      }
+    }
+    const nodeLookup = store.getState().nodeLookup;
+
+    return graph.nodes.map((n) => {
+      let measured = measuredByIdRef.current.get(n.id);
+      if (!measured) {
+        const existing = nodeLookup.get(n.id)?.measured;
+        if (
+          existing &&
+          typeof existing.width === 'number' &&
+          existing.width > 0 &&
+          typeof existing.height === 'number' &&
+          existing.height > 0
+        ) {
+          measured = { width: existing.width, height: existing.height };
+          measuredByIdRef.current.set(n.id, measured);
+        }
+      }
+      return {
         ...n,
         selected: n.id === selectedNodeId,
-      })),
-    [graph.nodes, selectedNodeId]
-  );
+        ...(measured ? { measured } : {}),
+      };
+    });
+  }, [graph.nodes, selectedNodeId, store]);
 
   const handleNodeClick: NodeMouseHandler = (_e, node) => {
     setContextMenu(null);
     setSelectedNodeId(node.id);
+    const wfNode = activeWorkflow?.nodes.find((n) => n.id === node.id);
+    if (wfNode?.parentId) {
+      lastVisitedChildByParentRef.current.set(wfNode.parentId, wfNode.id);
+    }
+  };
+
+  const handleNodeMouseEnter: NodeMouseHandler = (_e, node) => {
+    hoveredNodeIdRef.current = node.id;
+  };
+
+  const handleNodeMouseLeave: NodeMouseHandler = (_e, node) => {
+    if (hoveredNodeIdRef.current === node.id) {
+      hoveredNodeIdRef.current = null;
+    }
   };
 
   const handlePaneClick = () => {
@@ -289,6 +357,7 @@ const WorkspaceCanvas: React.FC = () => {
   const handleSwitchWorkflow = async (id: string) => {
     setSelectedNodeId(null);
     setContextMenu(null);
+    lastVisitedChildByParentRef.current.clear();
     await loadWorkflowById(id);
     window.setTimeout(() => void fitView({ padding: 0.35, maxZoom: 1, duration: 200 }), 40);
   };
@@ -306,6 +375,7 @@ const WorkspaceCanvas: React.FC = () => {
     setActiveWorkflow(res.workflow);
     setStates({});
     setSelectedNodeId(null);
+    lastVisitedChildByParentRef.current.clear();
     setNewWorkflowName('');
     setSelectedTemplateId('');
     setShowNewWorkflowModal(false);
@@ -364,6 +434,185 @@ const WorkspaceCanvas: React.FC = () => {
     () => activeWorkflow?.nodes.find((n) => n.id === selectedNodeId) || null,
     [activeWorkflow, selectedNodeId]
   );
+
+  const ensureNodeVisible = useCallback(
+    (nodeId: string, willShowDrawer: boolean) => {
+      const nodeEl = document.querySelector<HTMLElement>(
+        `.mind-node[data-node-id="${CSS.escape(nodeId)}"]`
+      );
+      if (!nodeEl) return;
+      const rect = nodeEl.getBoundingClientRect();
+      const padLeft = 24;
+      const padTop = 72;
+      const padRight = willShowDrawer ? 372 : 24;
+      const padBottom = 24;
+
+      let dx = 0;
+      let dy = 0;
+      if (rect.left < padLeft) {
+        dx = padLeft - rect.left;
+      } else if (rect.right > window.innerWidth - padRight) {
+        dx = window.innerWidth - padRight - rect.right;
+      }
+      if (rect.top < padTop) {
+        dy = padTop - rect.top;
+      } else if (rect.bottom > window.innerHeight - padBottom) {
+        dy = window.innerHeight - padBottom - rect.bottom;
+      }
+
+      if (dx !== 0 || dy !== 0) {
+        const vp = getViewport();
+        void setViewport({ x: vp.x + dx, y: vp.y + dy, zoom: vp.zoom }, { duration: 150 });
+      }
+    },
+    [getViewport, setViewport]
+  );
+
+  // Canvas keyboard controls:
+  // - Cmd/Ctrl + Enter: run selected node (or whole workflow when root is selected)
+  // - Arrow keys: navigate/select nodes
+  // - Tab: open node action panel
+  // - Escape: clear selection
+  useEffect(() => {
+    const handleCanvasKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing) {
+        return;
+      }
+      if (
+        !activeWorkflow ||
+        contextMenu ||
+        pendingTool ||
+        editingNode ||
+        showToolsModal ||
+        showSaveModal ||
+        showNewWorkflowModal
+      ) {
+        return;
+      }
+
+      const targetEl = e.target as HTMLElement | null;
+      if (
+        targetEl &&
+        (targetEl.closest('input, textarea, select, [contenteditable="true"]') ||
+          targetEl.closest('.topbar'))
+      ) {
+        return;
+      }
+
+      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey) {
+        if (!selectedNode) return;
+        e.preventDefault();
+        e.stopPropagation();
+
+        if (selectedNode.kind === 'root') {
+          void api.runWorkflow(activeWorkflow.id);
+        } else {
+          const st = states[selectedNode.id]?.status;
+          if (st !== 'running' && st !== 'ready') {
+            void handleRunNode(selectedNode.id);
+          }
+        }
+        return;
+      }
+
+      if (e.shiftKey || e.ctrlKey || e.altKey || e.metaKey) {
+        return;
+      }
+
+      if (
+        e.key === 'ArrowUp' ||
+        e.key === 'ArrowDown' ||
+        e.key === 'ArrowLeft' ||
+        e.key === 'ArrowRight'
+      ) {
+        const nextId = findNextMindmapNode(
+          activeWorkflow,
+          graph.nodes,
+          selectedNodeId,
+          e.key as NavDirection,
+          lastVisitedChildByParentRef.current
+        );
+        if (!nextId) return;
+
+        e.preventDefault();
+        e.stopPropagation();
+
+        setSelectedNodeId(nextId);
+        const nextWfNode = activeWorkflow.nodes.find((n) => n.id === nextId);
+        ensureNodeVisible(nextId, nextWfNode?.kind === 'tool');
+        const flowNodeEl = document.querySelector<HTMLElement>(
+          `.react-flow__node[data-id="${CSS.escape(nextId)}"]`
+        );
+        flowNodeEl?.focus({ preventScroll: true });
+        return;
+      }
+
+      if (e.key === 'Escape' && selectedNodeId) {
+        e.preventDefault();
+        e.stopPropagation();
+        setSelectedNodeId(null);
+        return;
+      }
+
+      if (e.key !== 'Tab') {
+        return;
+      }
+
+      let targetNode: WorkflowNode | null = selectedNode;
+      if (!targetNode) {
+        const activeFlowNode = (document.activeElement as HTMLElement | null)?.closest<HTMLElement>(
+          '.react-flow__node[data-id]'
+        );
+        const focusedId = activeFlowNode?.getAttribute('data-id');
+        if (focusedId) {
+          targetNode = activeWorkflow.nodes.find((n) => n.id === focusedId) || null;
+        }
+      }
+      if (!targetNode && hoveredNodeIdRef.current) {
+        targetNode =
+          activeWorkflow.nodes.find((n) => n.id === hoveredNodeIdRef.current) || null;
+      }
+      if (!targetNode) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+
+      const nodeEl = document.querySelector<HTMLElement>(
+        `.mind-node[data-node-id="${CSS.escape(targetNode.id)}"]`
+      );
+      let x = window.innerWidth / 2;
+      let y = window.innerHeight / 2;
+      if (nodeEl) {
+        const rect = nodeEl.getBoundingClientRect();
+        const menuWidth = 176;
+        const rightX = rect.right + 8;
+        const leftX = rect.left - menuWidth - 8;
+        x = rightX + menuWidth <= window.innerWidth - 16 || leftX < 16 ? rightX : leftX;
+        y = rect.top;
+      }
+      handleOpenMenu(targetNode, x, y, true);
+    };
+
+    window.addEventListener('keydown', handleCanvasKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', handleCanvasKeyDown, true);
+    };
+  }, [
+    activeWorkflow,
+    graph.nodes,
+    states,
+    selectedNodeId,
+    selectedNode,
+    contextMenu,
+    pendingTool,
+    editingNode,
+    showToolsModal,
+    showSaveModal,
+    showNewWorkflowModal,
+    handleOpenMenu,
+    handleRunNode,
+    ensureNodeVisible,
+  ]);
 
   const canEditNode = useCallback(
     (node: WorkflowNode | null): boolean => {
@@ -472,19 +721,24 @@ const WorkspaceCanvas: React.FC = () => {
         nodes={flowNodes}
         edges={graph.edges}
         nodeTypes={nodeTypes}
+        onNodesChange={handleNodesChange}
         onNodeClick={handleNodeClick}
+        onNodeMouseEnter={handleNodeMouseEnter}
+        onNodeMouseLeave={handleNodeMouseLeave}
         onPaneClick={handlePaneClick}
         fitView
-        fitViewOptions={{ padding: 0.35, maxZoom: 1 }}
+        fitViewOptions={FIT_VIEW_OPTIONS}
         minZoom={0.3}
         maxZoom={1.4}
         nodesDraggable={false}
         nodesConnectable={false}
+        deleteKeyCode={null}
         proOptions={{ hideAttribution: true }}
       />
 
       {contextMenu && (
         <ContextMenu
+          key={`${contextMenu.node.id}-${contextMenu.openedAt}`}
           x={contextMenu.x}
           y={contextMenu.y}
           targetNode={contextMenu.node}
@@ -494,6 +748,7 @@ const WorkspaceCanvas: React.FC = () => {
             states[contextMenu.node.id]?.status === 'ready'
           }
           canEditNode={canEditNode(contextMenu.node)}
+          openedByKeyboard={contextMenu.openedByKeyboard}
           onSelectTool={(t) => void handleSelectToolFromMenu(t)}
           onEditNode={handleStartEditNode}
           onRunNode={(id) => void handleRunNode(id)}

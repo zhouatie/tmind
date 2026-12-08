@@ -24,6 +24,7 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
   return (
     <div
       className={`mind-node ${isRoot ? 'is-root' : ''} ${selected ? 'is-selected' : ''}`}
+      data-node-id={node.id}
       onContextMenu={handleContextMenu}
     >
       {!isRoot && <Handle type="target" position={Position.Left} />}

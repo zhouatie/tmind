@@ -313,6 +313,11 @@ button {
   display: none;
 }
 
+.react-flow__node:focus,
+.react-flow__node:focus-visible {
+  outline: none;
+}
+
 /* Desktop Multi-level Context Menu */
 .context-menu {
   position: fixed;
@@ -341,12 +346,21 @@ button {
   transition: background-color 100ms ease;
 }
 
-.context-menu-item:hover,
 .context-menu-item.is-active {
   background: var(--bg-surface);
 }
 
+.context-menu-item.is-focused {
+  background: var(--bg-hover);
+  color: var(--accent);
+}
+
 .context-menu-item.is-danger {
+  color: var(--danger);
+}
+
+.context-menu-item.is-danger.is-focused {
+  background: rgba(215, 0, 21, 0.08);
   color: var(--danger);
 }
 

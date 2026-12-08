@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { InstalledTool, WorkflowNode } from '../types';
 import { Icon } from './Icon';
 
@@ -6,6 +6,14 @@ interface Point {
   x: number;
   y: number;
 }
+
+type PrimaryMenuItem =
+  | { kind: 'install-tools'; id: string }
+  | { kind: 'category'; id: string; category: string; items: InstalledTool[] }
+  | { kind: 'edit'; id: string }
+  | { kind: 'stop'; id: string }
+  | { kind: 'run'; id: string }
+  | { kind: 'delete'; id: string };
 
 function cross(o: Point, a: Point, b: Point): number {
   return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
@@ -33,6 +41,7 @@ export interface ContextMenuProps {
   tools: InstalledTool[];
   isRunning: boolean;
   canEditNode?: boolean;
+  openedByKeyboard?: boolean;
   onSelectTool: (tool: InstalledTool) => void;
   onEditNode?: (node: WorkflowNode) => void;
   onRunNode: (nodeId: string) => void;
@@ -49,6 +58,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   tools,
   isRunning,
   canEditNode,
+  openedByKeyboard = false,
   onSelectTool,
   onEditNode,
   onRunNode,
@@ -59,19 +69,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
 }) => {
   const menuRef = useRef<HTMLDivElement>(null);
   const subMenuRef = useRef<HTMLDivElement>(null);
-
-  const [activeCategory, setActiveCategory] = useState<string | null>(null);
-  const [subMenuPos, setSubMenuPos] = useState<{ left: number; top: number; flipped: boolean }>({
-    left: 0,
-    top: 0,
-    flipped: false,
-  });
-
-  const openTimerRef = useRef<number | null>(null);
-  const closeTimerRef = useRef<number | null>(null);
-  const lastPointerRef = useRef<Point>({ x, y });
-  const triangleApexRef = useRef<Point>({ x, y });
-  const pendingCategoryRef = useRef<{ category: string; el: HTMLElement } | null>(null);
+  const primaryItemRefs = useRef<(HTMLButtonElement | null)[]>([]);
 
   const categories = useMemo(() => {
     const grouped = new Map<string, InstalledTool[]>();
@@ -84,12 +82,61 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     return Array.from(grouped.entries()).map(([name, items]) => ({ name, items }));
   }, [tools]);
 
+  const primaryItems = useMemo<PrimaryMenuItem[]>(() => {
+    const items: PrimaryMenuItem[] = [];
+    if (categories.length === 0) {
+      items.push({ kind: 'install-tools', id: 'install-tools' });
+    } else {
+      for (const cat of categories) {
+        items.push({
+          kind: 'category',
+          id: `cat:${cat.name}`,
+          category: cat.name,
+          items: cat.items,
+        });
+      }
+    }
+
+    if (targetNode.kind === 'tool') {
+      if (canEditNode && onEditNode) {
+        items.push({ kind: 'edit', id: 'edit' });
+      }
+      if (isRunning) {
+        items.push({ kind: 'stop', id: 'stop' });
+      } else {
+        items.push({ kind: 'run', id: 'run' });
+      }
+      items.push({ kind: 'delete', id: 'delete' });
+    }
+    return items;
+  }, [categories, targetNode.kind, canEditNode, onEditNode, isRunning]);
+
+  const [activeCategory, setActiveCategory] = useState<string | null>(null);
+  const [focusedColumn, setFocusedColumn] = useState<'primary' | 'sub'>('primary');
+  const [primaryIndex, setPrimaryIndex] = useState<number>(() =>
+    openedByKeyboard && primaryItems.length > 0 ? 0 : -1
+  );
+  const [subIndex, setSubIndex] = useState<number>(0);
+  const [subMenuPos, setSubMenuPos] = useState<{ left: number; top: number; flipped: boolean }>({
+    left: 0,
+    top: 0,
+    flipped: false,
+  });
+
+  const openTimerRef = useRef<number | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
+  const lastPointerRef = useRef<Point>({ x, y });
+  const triangleApexRef = useRef<Point>({ x, y });
+  const pendingCategoryRef = useRef<{ category: string; el: HTMLElement; index: number } | null>(
+    null
+  );
+
   const activeCategoryItems = useMemo(() => {
     if (!activeCategory) return [];
     return categories.find((c) => c.name === activeCategory)?.items || [];
   }, [activeCategory, categories]);
 
-  const clearTimers = () => {
+  const clearTimers = useCallback(() => {
     if (openTimerRef.current !== null) {
       window.clearTimeout(openTimerRef.current);
       openTimerRef.current = null;
@@ -98,7 +145,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       window.clearTimeout(closeTimerRef.current);
       closeTimerRef.current = null;
     }
-  };
+  }, []);
 
   useEffect(() => {
     const handleOutside = (e: MouseEvent) => {
@@ -111,42 +158,253 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       }
       onClose();
     };
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
     window.addEventListener('mousedown', handleOutside);
-    window.addEventListener('keydown', handleKeyDown);
     return () => {
       clearTimers();
       window.removeEventListener('mousedown', handleOutside);
-      window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [onClose]);
+  }, [clearTimers, onClose]);
 
   // Keep primary menu within viewport bounds
   const clampedPos = useMemo(() => {
     const menuWidth = 176;
-    const menuHeight = Math.max(128, (categories.length + 4) * 36);
+    const menuHeight = Math.max(48, primaryItems.length * 32 + 16);
     const left = Math.min(x, window.innerWidth - menuWidth - 16);
     const top = Math.min(y, window.innerHeight - menuHeight - 16);
     return {
       left: Math.max(16, left),
       top: Math.max(16, top),
     };
-  }, [x, y, categories.length]);
+  }, [x, y, primaryItems.length]);
 
-  const openCategoryNow = (category: string, anchorEl: HTMLElement) => {
-    const rect = anchorEl.getBoundingClientRect();
-    const subWidth = 176;
-    const fitsRight = rect.right + 8 + subWidth <= window.innerWidth - 16;
-    const left = fitsRight ? rect.right + 8 : Math.max(16, rect.left - subWidth - 8);
-    const top = Math.min(
-      Math.max(16, rect.top - 4),
-      window.innerHeight - 240
-    );
-    setSubMenuPos({ left, top, flipped: !fitsRight });
-    setActiveCategory(category);
-  };
+  const openCategoryNow = useCallback(
+    (category: string, anchorEl: HTMLElement) => {
+      const rect = anchorEl.getBoundingClientRect();
+      const subWidth = 176;
+      const itemCount = categories.find((c) => c.name === category)?.items.length ?? 1;
+      const subHeight = Math.max(40, itemCount * 32 + 8);
+      const fitsRight = rect.right + 8 + subWidth <= window.innerWidth - 16;
+      const left = fitsRight ? rect.right + 8 : Math.max(16, rect.left - subWidth - 8);
+      const top = Math.min(
+        Math.max(16, rect.top - 4),
+        Math.max(16, window.innerHeight - subHeight - 16)
+      );
+      setSubMenuPos({ left, top, flipped: !fitsRight });
+      setActiveCategory(category);
+    },
+    [categories]
+  );
+
+  const syncSubmenuForPrimaryIndex = useCallback(
+    (idx: number) => {
+      clearTimers();
+      pendingCategoryRef.current = null;
+      const item = primaryItems[idx];
+      if (item?.kind === 'category' && item.items.length > 0) {
+        const el = primaryItemRefs.current[idx];
+        if (el) {
+          openCategoryNow(item.category, el);
+        }
+      } else {
+        setActiveCategory(null);
+      }
+    },
+    [clearTimers, openCategoryNow, primaryItems]
+  );
+
+  // When opened via Tab, immediately open the first category's submenu if applicable
+  useLayoutEffect(() => {
+    if (!openedByKeyboard) return;
+    if (primaryItems[0]?.kind === 'category' && primaryItems[0].items.length > 0) {
+      const el = primaryItemRefs.current[0];
+      if (el) {
+        openCategoryNow(primaryItems[0].category, el);
+      }
+    }
+  }, [openedByKeyboard, primaryItems, openCategoryNow]);
+
+  const activatePrimaryItem = useCallback(
+    (idx: number) => {
+      const item = primaryItems[idx];
+      if (!item) return;
+      switch (item.kind) {
+        case 'install-tools':
+          onClose();
+          onOpenToolsModal();
+          break;
+        case 'category':
+          if (item.items.length > 0) {
+            clearTimers();
+            pendingCategoryRef.current = null;
+            if (activeCategory !== item.category) {
+              const el = primaryItemRefs.current[idx];
+              if (el) {
+                openCategoryNow(item.category, el);
+              }
+            }
+            setFocusedColumn('sub');
+            setSubIndex(0);
+          }
+          break;
+        case 'edit':
+          onEditNode?.(targetNode);
+          onClose();
+          break;
+        case 'stop':
+          onStopNode(targetNode.id);
+          onClose();
+          break;
+        case 'run':
+          onRunNode(targetNode.id);
+          onClose();
+          break;
+        case 'delete':
+          onDeleteNode(targetNode.id);
+          onClose();
+          break;
+      }
+    },
+    [
+      primaryItems,
+      activeCategory,
+      clearTimers,
+      openCategoryNow,
+      onClose,
+      onOpenToolsModal,
+      onEditNode,
+      onStopNode,
+      onRunNode,
+      onDeleteNode,
+      targetNode,
+    ]
+  );
+
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.isComposing) return;
+
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+        return;
+      }
+
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
+
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        e.stopPropagation();
+        clearTimers();
+        pendingCategoryRef.current = null;
+
+        if (focusedColumn === 'sub') {
+          if (activeCategoryItems.length > 0) {
+            setSubIndex((prev) => (prev + 1) % activeCategoryItems.length);
+          }
+        } else if (primaryItems.length > 0) {
+          const next = primaryIndex < 0 ? 0 : (primaryIndex + 1) % primaryItems.length;
+          setPrimaryIndex(next);
+          syncSubmenuForPrimaryIndex(next);
+        }
+        return;
+      }
+
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        e.stopPropagation();
+        clearTimers();
+        pendingCategoryRef.current = null;
+
+        if (focusedColumn === 'sub') {
+          if (activeCategoryItems.length > 0) {
+            setSubIndex(
+              (prev) => (prev - 1 + activeCategoryItems.length) % activeCategoryItems.length
+            );
+          }
+        } else if (primaryItems.length > 0) {
+          const next =
+            primaryIndex < 0
+              ? primaryItems.length - 1
+              : (primaryIndex - 1 + primaryItems.length) % primaryItems.length;
+          setPrimaryIndex(next);
+          syncSubmenuForPrimaryIndex(next);
+        }
+        return;
+      }
+
+      if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+        e.preventDefault();
+        e.stopPropagation();
+        clearTimers();
+        pendingCategoryRef.current = null;
+
+        const enterSubKey = subMenuPos.flipped ? 'ArrowLeft' : 'ArrowRight';
+        const exitSubKey = subMenuPos.flipped ? 'ArrowRight' : 'ArrowLeft';
+
+        if (e.key === enterSubKey) {
+          if (focusedColumn === 'primary' && primaryItems.length > 0) {
+            const idx = primaryIndex < 0 ? 0 : primaryIndex;
+            const item = primaryItems[idx];
+            if (item?.kind === 'category' && item.items.length > 0) {
+              setPrimaryIndex(idx);
+              if (activeCategory !== item.category) {
+                const el = primaryItemRefs.current[idx];
+                if (el) openCategoryNow(item.category, el);
+              }
+              setFocusedColumn('sub');
+              setSubIndex(0);
+            }
+          }
+        } else if (e.key === exitSubKey) {
+          if (focusedColumn === 'sub') {
+            setFocusedColumn('primary');
+          }
+        }
+        return;
+      }
+
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        clearTimers();
+        pendingCategoryRef.current = null;
+
+        if (focusedColumn === 'sub') {
+          const tool = activeCategoryItems[subIndex];
+          if (tool) {
+            onSelectTool(tool);
+            onClose();
+          }
+        } else if (primaryIndex >= 0) {
+          activatePrimaryItem(primaryIndex);
+        }
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [
+    focusedColumn,
+    primaryIndex,
+    subIndex,
+    primaryItems,
+    activeCategory,
+    activeCategoryItems,
+    subMenuPos.flipped,
+    clearTimers,
+    openCategoryNow,
+    syncSubmenuForPrimaryIndex,
+    activatePrimaryItem,
+    onSelectTool,
+    onClose,
+  ]);
 
   const isCursorInSafeTriangle = (current: Point): boolean => {
     if (!activeCategory || !subMenuRef.current) return false;
@@ -169,6 +427,8 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           const pending = pendingCategoryRef.current;
           pendingCategoryRef.current = null;
           clearTimers();
+          setFocusedColumn('primary');
+          setPrimaryIndex(pending.index);
           openTimerRef.current = window.setTimeout(() => {
             openCategoryNow(pending.category, pending.el);
           }, OPEN_DELAY_MS);
@@ -181,7 +441,11 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     lastPointerRef.current = current;
   };
 
-  const handleCategoryEnter = (category: string, e: React.MouseEvent<HTMLButtonElement>) => {
+  const handleCategoryEnter = (
+    category: string,
+    index: number,
+    e: React.MouseEvent<HTMLButtonElement>
+  ) => {
     const el = e.currentTarget;
     const current: Point = { x: e.clientX, y: e.clientY };
 
@@ -192,16 +456,20 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
 
     if (activeCategory === category) {
       pendingCategoryRef.current = null;
+      setFocusedColumn('primary');
+      setPrimaryIndex(index);
       return;
     }
 
     // If moving toward the open submenu inside the safe triangle, defer switching
     if (activeCategory && isCursorInSafeTriangle(current)) {
-      pendingCategoryRef.current = { category, el };
+      pendingCategoryRef.current = { category, el, index };
       return;
     }
 
     pendingCategoryRef.current = null;
+    setFocusedColumn('primary');
+    setPrimaryIndex(index);
     if (openTimerRef.current !== null) {
       window.clearTimeout(openTimerRef.current);
     }
@@ -211,11 +479,13 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     }, OPEN_DELAY_MS);
   };
 
-  const handleNonCategoryEnter = (e: React.MouseEvent) => {
+  const handleNonCategoryEnter = (index: number, e: React.MouseEvent) => {
     const current: Point = { x: e.clientX, y: e.clientY };
     if (activeCategory && isCursorInSafeTriangle(current)) {
       return;
     }
+    setFocusedColumn('primary');
+    setPrimaryIndex(index);
     if (openTimerRef.current !== null) {
       window.clearTimeout(openTimerRef.current);
       openTimerRef.current = null;
@@ -253,6 +523,18 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     }, CLOSE_DELAY_MS);
   };
 
+  const firstToolActionIndex = useMemo(
+    () =>
+      primaryItems.findIndex(
+        (item) =>
+          item.kind === 'edit' ||
+          item.kind === 'stop' ||
+          item.kind === 'run' ||
+          item.kind === 'delete'
+      ),
+    [primaryItems]
+  );
+
   return (
     <>
       <div
@@ -262,105 +544,107 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         onMouseMove={handleParentMouseMove}
         onMouseLeave={handleMenuLeave}
       >
-        {categories.length === 0 ? (
-          <button
-            type="button"
-            className="context-menu-item"
-            onClick={() => {
-              onClose();
-              onOpenToolsModal();
-            }}
-          >
-            <span className="context-menu-item-left">
-              <Icon name="download" />
-              <span className="context-menu-item-label">安装 CLI 工具</span>
-            </span>
-          </button>
-        ) : (
-          categories.map((cat) => (
-            <button
-              key={cat.name}
-              type="button"
-              className={`context-menu-item ${activeCategory === cat.name ? 'is-active' : ''}`}
-              onMouseEnter={(e) => handleCategoryEnter(cat.name, e)}
-              onClick={(e) => openCategoryNow(cat.name, e.currentTarget)}
-            >
-              <span className="context-menu-item-left">
-                <Icon name={cat.items[0]?.manifest.icon || 'command'} />
-                <span className="context-menu-item-label">{cat.name}</span>
-              </span>
-              <Icon name="chevron-right" color="#6A6A6A" />
-            </button>
-          ))
-        )}
+        {primaryItems.map((item, idx) => {
+          const isFocused = focusedColumn === 'primary' && primaryIndex === idx;
+          const isActiveParent =
+            item.kind === 'category' &&
+            activeCategory === item.category &&
+            focusedColumn === 'sub';
+          const stateClass = isFocused ? 'is-focused' : isActiveParent ? 'is-active' : '';
 
-        {targetNode.kind === 'tool' && (
-          <>
-            <div className="context-menu-spacer" />
-            {canEditNode && onEditNode && (
-              <button
-                type="button"
-                className="context-menu-item"
-                onMouseEnter={handleNonCategoryEnter}
-                onClick={() => {
-                  onEditNode(targetNode);
-                  onClose();
-                }}
-              >
-                <span className="context-menu-item-left">
-                  <Icon name="edit" />
-                  <span className="context-menu-item-label">编辑</span>
-                </span>
-              </button>
-            )}
-            {isRunning ? (
-              <button
-                type="button"
-                className="context-menu-item"
-                onMouseEnter={handleNonCategoryEnter}
-                onClick={() => {
-                  onStopNode(targetNode.id);
-                  onClose();
-                }}
-              >
-                <span className="context-menu-item-left">
-                  <Icon name="stop" />
-                  <span className="context-menu-item-label">停止</span>
-                </span>
-              </button>
-            ) : (
-              <button
-                type="button"
-                className="context-menu-item"
-                onMouseEnter={handleNonCategoryEnter}
-                onClick={() => {
-                  onRunNode(targetNode.id);
-                  onClose();
-                }}
-              >
-                <span className="context-menu-item-left">
-                  <Icon name="play" />
-                  <span className="context-menu-item-label">执行</span>
-                </span>
-              </button>
-            )}
+          const showSpacer = idx === firstToolActionIndex;
 
-            <button
-              type="button"
-              className="context-menu-item is-danger"
-              onMouseEnter={handleNonCategoryEnter}
-              onClick={() => {
-                onDeleteNode(targetNode.id);
-                onClose();
-              }}
-            >
-              <span className="context-menu-item-left">
-                <Icon name="trash" color="#D70015" />
-                <span className="context-menu-item-label">删除</span>
-              </span>
-            </button>
-          </>
-        )}
+          if (item.kind === 'install-tools') {
+            return (
+              <React.Fragment key={item.id}>
+                {showSpacer && <div className="context-menu-spacer" />}
+                <button
+                  ref={(el) => {
+                    primaryItemRefs.current[idx] = el;
+                  }}
+                  type="button"
+                  className={`context-menu-item ${stateClass}`}
+                  onMouseEnter={(e) => handleNonCategoryEnter(idx, e)}
+                  onClick={() => activatePrimaryItem(idx)}
+                >
+                  <span className="context-menu-item-left">
+                    <Icon name="download" color={isFocused ? '#0071E3' : undefined} />
+                    <span className="context-menu-item-label">安装 CLI 工具</span>
+                  </span>
+                </button>
+              </React.Fragment>
+            );
+          }
+
+          if (item.kind === 'category') {
+            return (
+              <button
+                key={item.id}
+                ref={(el) => {
+                  primaryItemRefs.current[idx] = el;
+                }}
+                type="button"
+                className={`context-menu-item ${stateClass}`}
+                onMouseEnter={(e) => handleCategoryEnter(item.category, idx, e)}
+                onClick={(e) => {
+                  setFocusedColumn('primary');
+                  setPrimaryIndex(idx);
+                  openCategoryNow(item.category, e.currentTarget);
+                }}
+              >
+                <span className="context-menu-item-left">
+                  <Icon
+                    name={item.items[0]?.manifest.icon || 'command'}
+                    color={isFocused ? '#0071E3' : undefined}
+                  />
+                  <span className="context-menu-item-label">{item.category}</span>
+                </span>
+                <Icon name="chevron-right" color={isFocused ? '#0071E3' : '#6A6A6A'} />
+              </button>
+            );
+          }
+
+          const iconName =
+            item.kind === 'edit'
+              ? 'edit'
+              : item.kind === 'stop'
+                ? 'stop'
+                : item.kind === 'run'
+                  ? 'play'
+                  : 'trash';
+          const label =
+            item.kind === 'edit'
+              ? '编辑'
+              : item.kind === 'stop'
+                ? '停止'
+                : item.kind === 'run'
+                  ? '执行'
+                  : '删除';
+          const isDanger = item.kind === 'delete';
+
+          return (
+            <React.Fragment key={item.id}>
+              {showSpacer && <div className="context-menu-spacer" />}
+              <button
+                ref={(el) => {
+                  primaryItemRefs.current[idx] = el;
+                }}
+                type="button"
+                className={`context-menu-item ${isDanger ? 'is-danger' : ''} ${stateClass}`}
+                onMouseEnter={(e) => handleNonCategoryEnter(idx, e)}
+                onClick={() => activatePrimaryItem(idx)}
+              >
+                <span className="context-menu-item-left">
+                  <Icon
+                    name={iconName}
+                    color={isDanger ? '#D70015' : isFocused ? '#0071E3' : undefined}
+                  />
+                  <span className="context-menu-item-label">{label}</span>
+                </span>
+              </button>
+            </React.Fragment>
+          );
+        })}
       </div>
 
       {activeCategory && activeCategoryItems.length > 0 && (
@@ -371,22 +655,32 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           onMouseEnter={handleSubMenuEnter}
           onMouseLeave={handleSubMenuLeave}
         >
-          {activeCategoryItems.map((tool) => (
-            <button
-              key={tool.manifest.id}
-              type="button"
-              className="context-menu-item"
-              onClick={() => {
-                onSelectTool(tool);
-                onClose();
-              }}
-            >
-              <span className="context-menu-item-left">
-                <Icon name={tool.manifest.icon} />
-                <span className="context-menu-item-label">{tool.manifest.name}</span>
-              </span>
-            </button>
-          ))}
+          {activeCategoryItems.map((tool, idx) => {
+            const isFocused = focusedColumn === 'sub' && subIndex === idx;
+            return (
+              <button
+                key={tool.manifest.id}
+                type="button"
+                className={`context-menu-item ${isFocused ? 'is-focused' : ''}`}
+                onMouseEnter={() => {
+                  setFocusedColumn('sub');
+                  setSubIndex(idx);
+                }}
+                onClick={() => {
+                  onSelectTool(tool);
+                  onClose();
+                }}
+              >
+                <span className="context-menu-item-left">
+                  <Icon
+                    name={tool.manifest.icon}
+                    color={isFocused ? '#0071E3' : undefined}
+                  />
+                  <span className="context-menu-item-label">{tool.manifest.name}</span>
+                </span>
+              </button>
+            );
+          })}
         </div>
       )}
     </>

@@ -224,3 +224,96 @@ export function isToolApplicableClient(
   }
   return false;
 }
+
+export type NavDirection = 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight';
+
+export function findNextMindmapNode(
+  doc: WorkflowDocument,
+  flowNodes: Node<MindNodeData>[],
+  currentNodeId: string | null,
+  direction: NavDirection,
+  lastVisitedChildByParent: Map<string, string>
+): string | null {
+  if (doc.nodes.length === 0) return null;
+
+  const byId = new Map(doc.nodes.map((n) => [n.id, n]));
+  const rootNode = doc.nodes.find((n) => n.parentId === null) || doc.nodes[0];
+  if (!rootNode) return null;
+
+  // When no node is selected yet, any arrow key selects the root node
+  if (!currentNodeId || !byId.has(currentNodeId)) {
+    return rootNode.id;
+  }
+
+  const posById = new Map(flowNodes.map((n) => [n.id, n.position]));
+  const yOf = (id: string) => posById.get(id)?.y ?? 0;
+
+  const depthById = new Map<string, number>();
+  const getDepth = (id: string): number => {
+    const cached = depthById.get(id);
+    if (cached !== undefined) return cached;
+    const node = byId.get(id);
+    if (!node || !node.parentId || !byId.has(node.parentId)) {
+      depthById.set(id, 0);
+      return 0;
+    }
+    const d = getDepth(node.parentId) + 1;
+    depthById.set(id, d);
+    return d;
+  };
+  for (const n of doc.nodes) {
+    getDepth(n.id);
+  }
+
+  const current = byId.get(currentNodeId)!;
+
+  if (direction === 'ArrowLeft') {
+    if (current.parentId && byId.has(current.parentId)) {
+      lastVisitedChildByParent.set(current.parentId, current.id);
+      return current.parentId;
+    }
+    return current.id;
+  }
+
+  if (direction === 'ArrowRight') {
+    const children = doc.nodes
+      .filter((n) => n.parentId === current.id)
+      .sort((a, b) => yOf(a.id) - yOf(b.id));
+    if (children.length === 0) return current.id;
+
+    const rememberedId = lastVisitedChildByParent.get(current.id);
+    if (rememberedId && children.some((c) => c.id === rememberedId)) {
+      return rememberedId;
+    }
+
+    const currentY = yOf(current.id);
+    let best = children[0];
+    let bestDist = Math.abs(yOf(best.id) - currentY);
+    for (let i = 1; i < children.length; i++) {
+      const dist = Math.abs(yOf(children[i].id) - currentY);
+      if (dist < bestDist) {
+        best = children[i];
+        bestDist = dist;
+      }
+    }
+    return best.id;
+  }
+
+  // ArrowUp / ArrowDown: navigate siblings and same-depth cousins in visual vertical order
+  const currentDepth = getDepth(current.id);
+  const sameDepth = doc.nodes
+    .filter((n) => getDepth(n.id) === currentDepth)
+    .sort((a, b) => yOf(a.id) - yOf(b.id));
+
+  const idx = sameDepth.findIndex((n) => n.id === current.id);
+  if (idx === -1) return current.id;
+
+  const nextIdx = direction === 'ArrowUp' ? idx - 1 : idx + 1;
+  if (nextIdx < 0 || nextIdx >= sameDepth.length) return current.id;
+
+  const nextNode = sameDepth[nextIdx];
+  if (nextNode.parentId) {
+    lastVisitedChildByParent.set(nextNode.parentId, nextNode.id);
+  }
+  return nextNode.id;
+}
