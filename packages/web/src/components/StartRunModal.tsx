@@ -1,7 +1,11 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import type { ToolParamField } from '../types';
-import type { MissingNodeParamItem } from '../workflow-inputs';
+import {
+  formatConsumerSummary,
+  type MissingNodeParamItem,
+  type RootDisplayParamConsumer,
+} from '../workflow-inputs';
 import {
   EXECUTE_ARIA_KEYSHORTCUTS,
   getExecuteShortcutLabel,
@@ -13,6 +17,7 @@ import { Icon } from './Icon';
 export interface StartRunModalProps {
   workflowName: string;
   inputs: ToolParamField[];
+  inputConsumersByKey?: Record<string, RootDisplayParamConsumer[]>;
   missingNodeParams?: MissingNodeParamItem[];
   nextRunIndex: number;
   onCancel: () => void;
@@ -30,6 +35,7 @@ function overrideStateKey(nodeId: string, paramKey: string): string {
 
 export const StartRunModal: React.FC<StartRunModalProps> = ({
   inputs,
+  inputConsumersByKey,
   missingNodeParams = [],
   nextRunIndex,
   onCancel,
@@ -280,21 +286,33 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
         </div>
 
         <form onSubmit={handleSubmit} className="form-stack">
-          {inputs.map((field, idx) => (
-            <div key={`in:${field.key}`} className="field-group">
-              <label className="field-label" htmlFor={`run-input-${field.key}`}>
-                {field.label || field.key}
-              </label>
-              {renderControl(
-                `run-input-${field.key}`,
-                `in:${field.key}`,
-                field,
-                values[field.key],
-                (next) => setField(field.key, next),
-                idx === 0
-              )}
-            </div>
-          ))}
+          {inputs.map((field, idx) => {
+            const consumers = inputConsumersByKey?.[field.key] || [];
+            const consumerSummary = formatConsumerSummary(consumers);
+            const consumerTitle = consumers.map((c) => c.nodeTitle).join('、');
+            return (
+              <div key={`in:${field.key}`} className="field-group">
+                <div className="field-label-row">
+                  <label className="field-label" htmlFor={`run-input-${field.key}`}>
+                    {field.label || field.key}
+                  </label>
+                  {consumerSummary && (
+                    <span className="field-meta" title={consumerTitle}>
+                      {consumerSummary}
+                    </span>
+                  )}
+                </div>
+                {renderControl(
+                  `run-input-${field.key}`,
+                  `in:${field.key}`,
+                  field,
+                  values[field.key],
+                  (next) => setField(field.key, next),
+                  idx === 0
+                )}
+              </div>
+            );
+          })}
 
           {missingNodeParams.map((item, idx) => {
             const stateKey = overrideStateKey(item.nodeId, item.field.key);

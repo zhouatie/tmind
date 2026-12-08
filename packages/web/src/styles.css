@@ -428,7 +428,11 @@ button {
   border-radius: 12px;
   background: var(--bg-surface);
   border: 1px solid transparent;
-  transition: border-color 150ms ease, background-color 150ms ease;
+  transition:
+    border-color 150ms ease,
+    background-color 150ms ease,
+    opacity 150ms ease,
+    box-shadow 150ms ease;
   cursor: pointer;
   user-select: none;
 }
@@ -445,6 +449,20 @@ button {
 
 .mind-node.is-waiting {
   border-color: rgba(0, 113, 227, 0.36);
+}
+
+.mind-node.is-param-target {
+  background: var(--bg-canvas);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(0, 113, 227, 0.16);
+}
+
+.mind-node.is-param-path {
+  opacity: 0.78;
+}
+
+.mind-node.is-param-dimmed {
+  opacity: 0.32;
 }
 
 .mind-node-pause {
@@ -504,16 +522,43 @@ button {
   height: 28px;
   padding: 0 12px;
   border-radius: 8px;
+  border: 1px solid transparent;
   background: var(--bg-surface);
   color: var(--text-primary);
   font-size: 13px;
   line-height: 1;
   white-space: nowrap;
-  transition: background-color 140ms ease;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease,
+    opacity 140ms ease,
+    box-shadow 140ms ease;
 }
 
 .root-input-item:hover {
   background: var(--bg-hover);
+}
+
+.root-input-item.is-unused .root-input-label {
+  color: var(--text-secondary);
+}
+
+.root-input-item.is-dimmed {
+  opacity: 0.42;
+}
+
+.root-input-item.is-highlighted,
+.root-input-item.is-pinned {
+  background: var(--bg-canvas);
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px rgba(0, 113, 227, 0.14);
+}
+
+.root-input-item.is-highlighted .root-input-label,
+.root-input-item.is-pinned .root-input-label,
+.root-input-more.is-highlighted {
+  color: var(--accent);
 }
 
 .root-input-dot {
@@ -564,6 +609,11 @@ button {
   height: 1.5px;
   background: #d2d2d7;
   flex-shrink: 0;
+  transition: background-color 140ms ease;
+}
+
+.root-inputs-connector.is-highlighted {
+  background: var(--accent);
 }
 
 .mind-node-title {
@@ -1518,6 +1568,15 @@ button {
   cursor: pointer;
 }
 
+.root-drawer-item.is-unused .root-drawer-name {
+  color: var(--text-secondary);
+}
+
+.root-drawer-item.is-pinned .root-drawer-name,
+.root-drawer-item.is-pinned .root-drawer-label {
+  color: var(--accent);
+}
+
 .root-drawer-item-head {
   display: flex;
   align-items: center;
@@ -1572,6 +1631,47 @@ button {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.root-drawer-unused {
+  color: var(--text-secondary);
+  opacity: 0.72;
+}
+
+.root-drawer-consumers {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  min-width: 0;
+}
+
+.root-drawer-sep {
+  font-size: 12px;
+  color: var(--text-secondary);
+  opacity: 0.55;
+  user-select: none;
+}
+
+.root-drawer-consumer-link {
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 0;
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.5;
+  color: var(--text-secondary);
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: color 120ms ease;
+}
+
+.root-drawer-consumer-link:hover,
+.root-drawer-consumer-link:focus-visible {
+  color: var(--accent);
 }
 
 .root-drawer-item-actions {

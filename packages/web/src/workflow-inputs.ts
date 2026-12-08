@@ -35,6 +35,11 @@ export interface WorkflowRequiredInputs {
   totalCount: number;
 }
 
+export interface RootDisplayParamConsumer {
+  nodeId: string;
+  nodeTitle: string;
+}
+
 export interface RootDisplayParamItem {
   id: string;
   label: string;
@@ -43,6 +48,17 @@ export interface RootDisplayParamItem {
   kind: 'declared' | 'inferred' | 'missing' | 'override';
   nodeId?: string;
   paramKey?: string;
+  consumerNodeIds: string[];
+  consumers: RootDisplayParamConsumer[];
+}
+
+export interface ParamHighlightState {
+  mode: 'none' | 'param' | 'node';
+  activeParamId: string | null;
+  highlightedParamIds: Set<string>;
+  targetNodeIds: Set<string>;
+  pathNodeIds: Set<string>;
+  highlightedEdgeIds: Set<string>;
 }
 
 const MUSTACHE_RE = /\{\{\s*([^}]+?)\s*\}\}/g;
@@ -268,7 +284,7 @@ export function analyzeWorkflowRequiredInputs(
 
   for (const node of orderedToolNodes) {
     const manifest = node.toolId ? toolsById.get(node.toolId) : undefined;
-    const nodeTitle = node.title || manifest?.name || node.id;
+    const nodeTitle = states?.[node.id]?.resolvedTitle || node.title || manifest?.name || node.id;
     const manifestParamsByKey = new Map(
       (manifest?.params || []).map((f) => [f.key, f])
     );
@@ -357,6 +373,27 @@ export function analyzeWorkflowRequiredInputs(
   };
 }
 
+export function getUniqueConsumerNodes(
+  consumers: WorkflowInputConsumer[]
+): RootDisplayParamConsumer[] {
+  const seen = new Set<string>();
+  const unique: RootDisplayParamConsumer[] = [];
+  for (const c of consumers) {
+    if (!c.nodeId || seen.has(c.nodeId)) continue;
+    seen.add(c.nodeId);
+    unique.push({ nodeId: c.nodeId, nodeTitle: c.nodeTitle });
+  }
+  return unique;
+}
+
+export function formatConsumerSummary(
+  consumers: RootDisplayParamConsumer[]
+): string | undefined {
+  if (consumers.length === 0) return undefined;
+  if (consumers.length === 1) return consumers[0].nodeTitle;
+  return `${consumers[0].nodeTitle} 等 ${consumers.length} 个节点`;
+}
+
 export function buildRootDisplayParams(
   doc: WorkflowDocument | null,
   toolsById: Map<string, ToolManifest>,
@@ -381,6 +418,7 @@ export function buildRootDisplayParams(
       if (typeof val === 'boolean' && !val && item.field.default === undefined) continue;
       const formatted = formatParamValue(val, item.field);
       if (!formatted) continue;
+      const consumers = getUniqueConsumerNodes(item.usedByNodes);
       items.push({
         id: `run-input:${key}`,
         label: item.field.label || key,
@@ -388,6 +426,8 @@ export function buildRootDisplayParams(
         required: false,
         kind: item.source,
         paramKey: key,
+        consumerNodeIds: consumers.map((c) => c.nodeId),
+        consumers,
       });
     }
 
@@ -403,6 +443,8 @@ export function buildRootDisplayParams(
         required: false,
         kind: 'inferred',
         paramKey: key,
+        consumerNodeIds: [],
+        consumers: [],
       });
     }
 
@@ -413,6 +455,12 @@ export function buildRootDisplayParams(
         const node = nodeById.get(nodeId);
         const manifest = node?.toolId ? toolsById.get(node.toolId) : undefined;
         const paramByKey = new Map((manifest?.params || []).map((f) => [f.key, f]));
+        const nodeTitle =
+          activeRun.states?.[nodeId]?.resolvedTitle ||
+          node?.title ||
+          manifest?.name ||
+          nodeId;
+        const consumers = node ? [{ nodeId, nodeTitle }] : [];
         for (const [paramKey, val] of Object.entries(overrides || {})) {
           const field = paramByKey.get(paramKey);
           const formatted = formatParamValue(val, field);
@@ -425,6 +473,8 @@ export function buildRootDisplayParams(
             kind: 'override',
             nodeId,
             paramKey,
+            consumerNodeIds: consumers.map((c) => c.nodeId),
+            consumers,
           });
         }
       }
@@ -440,6 +490,7 @@ export function buildRootDisplayParams(
       item.field.default !== undefined &&
       item.field.type !== 'boolean' &&
       String(item.field.default).trim().length > 0;
+    const consumers = getUniqueConsumerNodes(item.usedByNodes);
     items.push({
       id: `input:${item.field.key}`,
       label: item.field.label || item.field.key,
@@ -447,6 +498,8 @@ export function buildRootDisplayParams(
       required: Boolean(item.field.required) && !hasDefault,
       kind: item.source,
       paramKey: item.field.key,
+      consumerNodeIds: consumers.map((c) => c.nodeId),
+      consumers,
     });
   }
 
@@ -459,6 +512,7 @@ export function buildRootDisplayParams(
   for (const m of requiredInputs.missingNodeParams) {
     const baseLabel = m.field.label || m.field.key;
     const needsPrefix = (labelCounts.get(baseLabel) || 0) > 1;
+    const consumers = [{ nodeId: m.nodeId, nodeTitle: m.nodeTitle }];
     items.push({
       id: `missing:${m.nodeId}:${m.field.key}`,
       label: needsPrefix ? `${m.nodeTitle} · ${baseLabel}` : baseLabel,
@@ -466,8 +520,89 @@ export function buildRootDisplayParams(
       kind: 'missing',
       nodeId: m.nodeId,
       paramKey: m.field.key,
+      consumerNodeIds: [m.nodeId],
+      consumers,
     });
   }
 
   return items;
+}
+
+export function computeParamHighlightState(
+  doc: WorkflowDocument | null,
+  rootParams: RootDisplayParamItem[],
+  activeParamId: string | null,
+  activeNodeId: string | null
+): ParamHighlightState {
+  const empty: ParamHighlightState = {
+    mode: 'none',
+    activeParamId: null,
+    highlightedParamIds: new Set<string>(),
+    targetNodeIds: new Set<string>(),
+    pathNodeIds: new Set<string>(),
+    highlightedEdgeIds: new Set<string>(),
+  };
+  if (!doc || rootParams.length === 0) {
+    return empty;
+  }
+
+  if (activeParamId) {
+    const param = rootParams.find((p) => p.id === activeParamId);
+    if (param) {
+      const highlightedParamIds = new Set<string>([param.id]);
+      const targetNodeIds = new Set<string>(param.consumerNodeIds);
+      const pathNodeIds = new Set<string>();
+      const highlightedEdgeIds = new Set<string>();
+      const byId = new Map(doc.nodes.map((n) => [n.id, n]));
+      const rootNode = doc.nodes.find((n) => n.parentId === null) || doc.nodes[0];
+      if (rootNode) {
+        pathNodeIds.add(rootNode.id);
+      }
+
+      for (const consumerId of param.consumerNodeIds) {
+        let cursor = byId.get(consumerId);
+        const visited = new Set<string>();
+        while (cursor && !visited.has(cursor.id)) {
+          visited.add(cursor.id);
+          pathNodeIds.add(cursor.id);
+          if (cursor.parentId && byId.has(cursor.parentId)) {
+            highlightedEdgeIds.add(`${cursor.parentId}->${cursor.id}`);
+            cursor = byId.get(cursor.parentId);
+          } else {
+            break;
+          }
+        }
+      }
+
+      return {
+        mode: 'param',
+        activeParamId: param.id,
+        highlightedParamIds,
+        targetNodeIds,
+        pathNodeIds,
+        highlightedEdgeIds,
+      };
+    }
+  }
+
+  if (activeNodeId) {
+    const highlightedParamIds = new Set<string>();
+    for (const param of rootParams) {
+      if (param.consumerNodeIds.includes(activeNodeId)) {
+        highlightedParamIds.add(param.id);
+      }
+    }
+    if (highlightedParamIds.size > 0) {
+      return {
+        mode: 'node',
+        activeParamId: null,
+        highlightedParamIds,
+        targetNodeIds: new Set<string>(),
+        pathNodeIds: new Set<string>(),
+        highlightedEdgeIds: new Set<string>(),
+      };
+    }
+  }
+
+  return empty;
 }

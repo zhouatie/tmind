@@ -16,6 +16,7 @@ import {
   isToolApplicableClient,
   resolveClientNodeContext,
   type NavDirection,
+  type NodeParamHighlightRole,
 } from './layout';
 import type {
   InstalledTool,
@@ -43,8 +44,12 @@ import { Logo } from './components/Logo';
 import {
   analyzeWorkflowRequiredInputs,
   buildRootDisplayParams,
+  computeParamHighlightState,
+  getUniqueConsumerNodes,
   suggestInputKey,
   type MissingNodeParamItem,
+  type RootDisplayParamConsumer,
+  type RootDisplayParamItem,
 } from './workflow-inputs';
 import {
   getCopyShortcutLabel,
@@ -115,6 +120,9 @@ const WorkspaceCanvas: React.FC = () => {
   const [activeRun, setActiveRun] = useState<WorkflowRun | null>(null);
 
   const [selectedNodeIds, setSelectedNodeIds] = useState<Set<string>>(() => new Set());
+  const [hoveredParamId, setHoveredParamId] = useState<string | null>(null);
+  const [pinnedParamId, setPinnedParamId] = useState<string | null>(null);
+  const [hoveredToolNodeId, setHoveredToolNodeId] = useState<string | null>(null);
   const [clipboard, setClipboard] = useState<NodeClipboardEnvelope | null>(() =>
     readClipboardStorage()
   );
@@ -275,6 +283,9 @@ const WorkspaceCanvas: React.FC = () => {
     const currentId = activeWorkflowIdRef.current;
     if (!currentId || !listRes.workflows.some((w) => w.id === currentId)) {
       clearSelection();
+      setPinnedParamId(null);
+      setHoveredParamId(null);
+      setHoveredToolNodeId(null);
       setContextMenu(null);
       setNodePicker(null);
       setPendingTool(null);
@@ -583,6 +594,20 @@ const WorkspaceCanvas: React.FC = () => {
     [activeWorkflow, toolsById, requiredInputs, activeRunId, activeRun]
   );
 
+  useEffect(() => {
+    const validIds = new Set(rootDisplayParams.map((p) => p.id));
+    setPinnedParamId((prev) => (prev && validIds.has(prev) ? prev : null));
+    setHoveredParamId((prev) => (prev && validIds.has(prev) ? prev : null));
+  }, [rootDisplayParams]);
+
+  const inputConsumersByKey = useMemo(() => {
+    const map: Record<string, RootDisplayParamConsumer[]> = {};
+    for (const item of requiredInputs.inputs) {
+      map[item.field.key] = getUniqueConsumerNodes(item.usedByNodes);
+    }
+    return map;
+  }, [requiredInputs.inputs]);
+
   const handleTriggerNewRun = useCallback(() => {
     if (!activeWorkflow) return;
     if (requiredInputs.totalCount > 0) {
@@ -831,6 +856,9 @@ const WorkspaceCanvas: React.FC = () => {
     async (value: string) => {
       const wfId = activeWorkflowIdRef.current;
       if (!wfId) return;
+      setPinnedParamId(null);
+      setHoveredParamId(null);
+      setHoveredToolNodeId(null);
       if (value === BLUEPRINT_VIEW_VALUE) {
         setActiveRunId(null);
         activeRunIdRef.current = null;
@@ -858,11 +886,89 @@ const WorkspaceCanvas: React.FC = () => {
     }
   }, []);
 
+  const ensureNodeVisible = useCallback(
+    (nodeId: string, willShowDrawer: boolean) => {
+      const nodeEl = document.querySelector<HTMLElement>(
+        `.mind-node[data-node-id="${CSS.escape(nodeId)}"]`
+      );
+      if (!nodeEl) return;
+      const rect = nodeEl.getBoundingClientRect();
+      const padLeft = 24;
+      const padTop = 72;
+      const padRight = willShowDrawer ? 412 : 24;
+      const padBottom = 24;
+
+      let dx = 0;
+      let dy = 0;
+      if (rect.left < padLeft) {
+        dx = padLeft - rect.left;
+      } else if (rect.right > window.innerWidth - padRight) {
+        dx = window.innerWidth - padRight - rect.right;
+      }
+      if (rect.top < padTop) {
+        dy = padTop - rect.top;
+      } else if (rect.bottom > window.innerHeight - padBottom) {
+        dy = window.innerHeight - padBottom - rect.bottom;
+      }
+
+      if (dx !== 0 || dy !== 0) {
+        const vp = getViewport();
+        void setViewport({ x: vp.x + dx, y: vp.y + dy, zoom: vp.zoom }, { duration: 150 });
+      }
+    },
+    [getViewport, setViewport]
+  );
+
   const handleSelectRoot = useCallback(() => {
     setContextMenu(null);
     setNodePicker(null);
-    selectSingleNode('root');
-  }, [selectSingleNode]);
+    setPinnedParamId(null);
+    const rootNode =
+      activeWorkflow?.nodes.find((n) => n.parentId === null) || activeWorkflow?.nodes[0];
+    selectSingleNode(rootNode?.id ?? 'root');
+  }, [activeWorkflow, selectSingleNode]);
+
+  const handleHoverRootParam = useCallback(
+    (paramId: string | null, expectedPrevId?: string) => {
+      setHoveredParamId((prev) => {
+        if (paramId === null && expectedPrevId !== undefined && prev !== expectedPrevId) {
+          return prev;
+        }
+        return prev === paramId ? prev : paramId;
+      });
+    },
+    []
+  );
+
+  const handleFocusNode = useCallback(
+    (nodeId: string) => {
+      setContextMenu(null);
+      setNodePicker(null);
+      setPinnedParamId(null);
+      setHoveredParamId(null);
+      selectSingleNode(nodeId);
+      ensureNodeVisible(nodeId, true);
+    },
+    [selectSingleNode, ensureNodeVisible]
+  );
+
+  const handleClickRootParam = useCallback(
+    (item: RootDisplayParamItem) => {
+      setContextMenu(null);
+      setNodePicker(null);
+      if (item.consumerNodeIds.length === 1) {
+        handleFocusNode(item.consumerNodeIds[0]);
+        return;
+      }
+      const rootNode =
+        activeWorkflow?.nodes.find((n) => n.parentId === null) || activeWorkflow?.nodes[0];
+      if (rootNode) {
+        selectSingleNode(rootNode.id);
+      }
+      setPinnedParamId((prev) => (prev === item.id ? null : item.id));
+    },
+    [activeWorkflow, handleFocusNode, selectSingleNode]
+  );
 
   const graph = useMemo(() => {
     if (!activeWorkflow) return { nodes: [], edges: [] };
@@ -885,6 +991,8 @@ const WorkspaceCanvas: React.FC = () => {
         onEditInputs: () => setShowInputsModal(true),
         onStartRun: handleTriggerNewRun,
         onSelectRoot: handleSelectRoot,
+        onHoverRootParam: handleHoverRootParam,
+        onClickRootParam: handleClickRootParam,
       },
       {
         rootParams: rootDisplayParams,
@@ -908,6 +1016,8 @@ const WorkspaceCanvas: React.FC = () => {
     handleOpenExternal,
     handleTriggerNewRun,
     handleSelectRoot,
+    handleHoverRootParam,
+    handleClickRootParam,
   ]);
 
   const handleNodesChange: OnNodesChange = useCallback((changes) => {
@@ -948,6 +1058,31 @@ const WorkspaceCanvas: React.FC = () => {
     }
   }, []);
 
+  const singleSelectedToolNodeId = useMemo(() => {
+    if (selectedNodeIds.size !== 1 || !activeWorkflow) return null;
+    const id = Array.from(selectedNodeIds)[0];
+    const node = activeWorkflow.nodes.find((n) => n.id === id);
+    return node?.kind === 'tool' ? node.id : null;
+  }, [activeWorkflow, selectedNodeIds]);
+
+  const paramHighlight = useMemo(
+    () =>
+      computeParamHighlightState(
+        activeWorkflow,
+        rootDisplayParams,
+        hoveredParamId ?? pinnedParamId,
+        hoveredToolNodeId ?? singleSelectedToolNodeId
+      ),
+    [
+      activeWorkflow,
+      rootDisplayParams,
+      hoveredParamId,
+      pinnedParamId,
+      hoveredToolNodeId,
+      singleSelectedToolNodeId,
+    ]
+  );
+
   const flowNodes = useMemo(() => {
     const activeIds = new Set(graph.nodes.map((n) => n.id));
     for (const id of measuredByIdRef.current.keys()) {
@@ -957,6 +1092,7 @@ const WorkspaceCanvas: React.FC = () => {
     }
     const nodeLookup = store.getState().nodeLookup;
     const isMultiSelection = selectedNodeIds.size > 1;
+    const isParamFocus = paramHighlight.mode === 'param';
 
     return graph.nodes.map((n) => {
       let measured = measuredByIdRef.current.get(n.id);
@@ -974,21 +1110,72 @@ const WorkspaceCanvas: React.FC = () => {
         }
       }
       const isSelected = selectedNodeIds.has(n.id);
+      const isRootNode = n.data.node.kind === 'root';
+      let paramHighlightRole: NodeParamHighlightRole | undefined;
+      if (isParamFocus && !isRootNode) {
+        if (paramHighlight.targetNodeIds.has(n.id)) {
+          paramHighlightRole = 'target';
+        } else if (paramHighlight.pathNodeIds.has(n.id)) {
+          paramHighlightRole = 'path';
+        } else {
+          paramHighlightRole = 'dimmed';
+        }
+      }
       return {
         ...n,
         selected: isSelected,
         data: {
           ...n.data,
           isMultiSelected: isSelected && isMultiSelection,
+          ...(isRootNode
+            ? {
+                paramHighlightMode: paramHighlight.mode,
+                highlightedRootParamIds: paramHighlight.highlightedParamIds,
+                pinnedRootParamId: pinnedParamId,
+              }
+            : {
+                paramHighlightRole,
+              }),
         },
         ...(measured ? { measured } : {}),
       };
     });
-  }, [graph.nodes, selectedNodeIds, store]);
+  }, [graph.nodes, selectedNodeIds, store, paramHighlight, pinnedParamId]);
+
+  const flowEdges = useMemo(() => {
+    if (paramHighlight.mode !== 'param') {
+      return graph.edges;
+    }
+    return graph.edges.map((edge) => {
+      const isHighlighted = paramHighlight.highlightedEdgeIds.has(edge.id);
+      if (isHighlighted) {
+        return {
+          ...edge,
+          zIndex: 2,
+          style: {
+            ...edge.style,
+            stroke: '#0071E3',
+            strokeWidth: 2,
+            opacity: 1,
+          },
+        };
+      }
+      return {
+        ...edge,
+        zIndex: 0,
+        style: {
+          ...edge.style,
+          strokeWidth: 1.5,
+          opacity: 0.25,
+        },
+      };
+    });
+  }, [graph.edges, paramHighlight]);
 
   const handleNodeClick: NodeMouseHandler = (e, node) => {
     setContextMenu(null);
     setNodePicker(null);
+    setPinnedParamId(null);
     const isAdditive = e.metaKey || e.ctrlKey || e.shiftKey;
     if (!isAdditive) {
       selectSingleNode(node.id);
@@ -1001,17 +1188,23 @@ const WorkspaceCanvas: React.FC = () => {
 
   const handleNodeMouseEnter: NodeMouseHandler = (_e, node) => {
     hoveredNodeIdRef.current = node.id;
+    const wfNode = activeWorkflow?.nodes.find((n) => n.id === node.id);
+    if (wfNode?.kind === 'tool') {
+      setHoveredToolNodeId(node.id);
+    }
   };
 
   const handleNodeMouseLeave: NodeMouseHandler = (_e, node) => {
     if (hoveredNodeIdRef.current === node.id) {
       hoveredNodeIdRef.current = null;
     }
+    setHoveredToolNodeId((prev) => (prev === node.id ? null : prev));
   };
 
   const handlePaneClick = () => {
     setContextMenu(null);
     setNodePicker(null);
+    setPinnedParamId(null);
     clearSelection();
   };
 
@@ -1102,6 +1295,9 @@ const WorkspaceCanvas: React.FC = () => {
   const handleSwitchWorkflow = async (id: string) => {
     if (id === activeWorkflow?.id) return;
     clearSelection();
+    setPinnedParamId(null);
+    setHoveredParamId(null);
+    setHoveredToolNodeId(null);
     setContextMenu(null);
     setNodePicker(null);
     lastVisitedChildByParentRef.current.clear();
@@ -1128,6 +1324,9 @@ const WorkspaceCanvas: React.FC = () => {
     activeRunIdRef.current = null;
     setActiveRun(null);
     clearSelection();
+    setPinnedParamId(null);
+    setHoveredParamId(null);
+    setHoveredToolNodeId(null);
     lastVisitedChildByParentRef.current.clear();
     setNewWorkflowName('');
     setSelectedTemplateId('');
@@ -1263,39 +1462,6 @@ const WorkspaceCanvas: React.FC = () => {
     }
     return map;
   }, [activeWorkflow]);
-
-  const ensureNodeVisible = useCallback(
-    (nodeId: string, willShowDrawer: boolean) => {
-      const nodeEl = document.querySelector<HTMLElement>(
-        `.mind-node[data-node-id="${CSS.escape(nodeId)}"]`
-      );
-      if (!nodeEl) return;
-      const rect = nodeEl.getBoundingClientRect();
-      const padLeft = 24;
-      const padTop = 72;
-      const padRight = willShowDrawer ? 412 : 24;
-      const padBottom = 24;
-
-      let dx = 0;
-      let dy = 0;
-      if (rect.left < padLeft) {
-        dx = padLeft - rect.left;
-      } else if (rect.right > window.innerWidth - padRight) {
-        dx = window.innerWidth - padRight - rect.right;
-      }
-      if (rect.top < padTop) {
-        dy = padTop - rect.top;
-      } else if (rect.bottom > window.innerHeight - padBottom) {
-        dy = window.innerHeight - padBottom - rect.bottom;
-      }
-
-      if (dx !== 0 || dy !== 0) {
-        const vp = getViewport();
-        void setViewport({ x: vp.x + dx, y: vp.y + dy, zoom: vp.zoom }, { duration: 150 });
-      }
-    },
-    [getViewport, setViewport]
-  );
 
   // Canvas keyboard controls
   useEffect(() => {
@@ -1437,9 +1603,10 @@ const WorkspaceCanvas: React.FC = () => {
         return;
       }
 
-      if (e.key === 'Escape' && selectedNodeIds.size > 0) {
+      if (e.key === 'Escape' && (selectedNodeIds.size > 0 || pinnedParamId)) {
         e.preventDefault();
         e.stopPropagation();
+        setPinnedParamId(null);
         clearSelection();
         return;
       }
@@ -1512,6 +1679,7 @@ const WorkspaceCanvas: React.FC = () => {
     graph.nodes,
     states,
     selectedNodeIds,
+    pinnedParamId,
     singleSelectedNodeId,
     selectedNode,
     selectedToolNodeIds,
@@ -1785,7 +1953,7 @@ const WorkspaceCanvas: React.FC = () => {
 
       <ReactFlow
         nodes={flowNodes}
-        edges={graph.edges}
+        edges={flowEdges}
         nodeTypes={nodeTypes}
         onNodesChange={handleNodesChange}
         onNodeClick={handleNodeClick}
@@ -1966,12 +2134,19 @@ const WorkspaceCanvas: React.FC = () => {
           requiredInputs={requiredInputs}
           activeRun={activeRunId ? activeRun : null}
           runActionLabel={runActionLabel}
+          pinnedParamId={pinnedParamId}
+          onHoverParam={handleHoverRootParam}
+          onFocusNode={handleFocusNode}
           onEditInputs={() => setShowInputsModal(true)}
           onStartRun={handleTriggerNewRun}
           onEditNode={handleStartEditNode}
           onPromoteMissingParam={handlePromoteMissingParam}
           onDeclareInferredInput={handleDeclareInferredInput}
-          onClose={clearSelection}
+          onClose={() => {
+            setPinnedParamId(null);
+            setHoveredParamId(null);
+            clearSelection();
+          }}
         />
       )}
 
@@ -2006,6 +2181,7 @@ const WorkspaceCanvas: React.FC = () => {
         <StartRunModal
           workflowName={activeWorkflow.name}
           inputs={requiredInputs.inputs.map((i) => i.field)}
+          inputConsumersByKey={inputConsumersByKey}
           missingNodeParams={requiredInputs.missingNodeParams}
           nextRunIndex={runs.length + 1}
           onCancel={() => setShowStartRunModal(false)}

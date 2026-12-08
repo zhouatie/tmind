@@ -186,3 +186,95 @@ test('analyzeWorkflowRequiredInputs infers undeclared {{inputs.*}} references fr
   assert.equal(result.inputs[0].field.label, '工单号');
   assert.equal(result.missingNodeParams.length, 0);
 });
+
+test('buildRootDisplayParams and computeParamHighlightState resolve bidirectional parameter dependencies', async () => {
+  const mod = await loadWorkflowInputsModule();
+  const doc = {
+    version: 1,
+    id: 'wf_3',
+    name: '依赖高亮测试',
+    updatedAt: '',
+    inputs: [
+      { key: 'ticket', label: '工单号', type: 'text', required: true },
+      { key: 'unused', label: '冗余参数', type: 'text', required: false },
+    ],
+    nodes: [
+      { id: 'root', parentId: null, kind: 'root', title: '依赖高亮测试', params: {}, createdAt: '' },
+      {
+        id: 'n1',
+        parentId: 'root',
+        kind: 'tool',
+        toolId: 'ws',
+        title: 'Workspace',
+        params: { target: '{{inputs.ticket}}', platform: '{{inputs.ticket}}' },
+        createdAt: '',
+      },
+      {
+        id: 'n2',
+        parentId: 'n1',
+        kind: 'tool',
+        toolId: 'agent',
+        title: 'Agent',
+        params: { prompt: '', repoDir: '' },
+        createdAt: '',
+      },
+      {
+        id: 'n3',
+        parentId: 'n2',
+        kind: 'tool',
+        toolId: 'deploy',
+        title: 'Deploy',
+        params: { issueKey: '{{inputs.ticket}}' },
+        createdAt: '',
+      },
+    ],
+  };
+
+  const required = mod.analyzeWorkflowRequiredInputs(doc, SAMPLE_TOOLS);
+  const rootParams = mod.buildRootDisplayParams(doc, SAMPLE_TOOLS, required, null);
+
+  // ticket is referenced twice in n1 and once in n3 -> deduplicated to [n1, n3]
+  const ticketParam = rootParams.find((p) => p.id === 'input:ticket');
+  assert.ok(ticketParam);
+  assert.deepEqual(ticketParam.consumerNodeIds, ['n1', 'n3']);
+  assert.equal(mod.formatConsumerSummary(ticketParam.consumers), 'Workspace 等 2 个节点');
+
+  const unusedParam = rootParams.find((p) => p.id === 'input:unused');
+  assert.ok(unusedParam);
+  assert.deepEqual(unusedParam.consumerNodeIds, []);
+  assert.equal(mod.formatConsumerSummary(unusedParam.consumers), undefined);
+
+  const promptParam = rootParams.find((p) => p.id === 'missing:n2:prompt');
+  assert.ok(promptParam);
+  assert.deepEqual(promptParam.consumerNodeIds, ['n2']);
+  assert.equal(mod.formatConsumerSummary(promptParam.consumers), 'Agent');
+
+  // Param -> Nodes: missing:n2:prompt highlights n2 as target, root->n1->n2 as path
+  const promptHighlight = mod.computeParamHighlightState(doc, rootParams, 'missing:n2:prompt', null);
+  assert.equal(promptHighlight.mode, 'param');
+  assert.deepEqual(Array.from(promptHighlight.targetNodeIds), ['n2']);
+  assert.deepEqual(Array.from(promptHighlight.pathNodeIds).sort(), ['n1', 'n2', 'root']);
+  assert.deepEqual(Array.from(promptHighlight.highlightedEdgeIds).sort(), ['n1->n2', 'root->n1']);
+
+  // Param -> Nodes: unused param highlights no targets or edges
+  const unusedHighlight = mod.computeParamHighlightState(doc, rootParams, 'input:unused', null);
+  assert.equal(unusedHighlight.mode, 'param');
+  assert.equal(unusedHighlight.targetNodeIds.size, 0);
+  assert.equal(unusedHighlight.highlightedEdgeIds.size, 0);
+
+  // Node -> Params (reverse): hovering n3 highlights input:ticket
+  const reverseN3 = mod.computeParamHighlightState(doc, rootParams, null, 'n3');
+  assert.equal(reverseN3.mode, 'node');
+  assert.deepEqual(Array.from(reverseN3.highlightedParamIds), ['input:ticket']);
+
+  // Node -> Params (reverse): hovering n2 highlights missing:n2:prompt
+  const reverseN2 = mod.computeParamHighlightState(doc, rootParams, null, 'n2');
+  assert.equal(reverseN2.mode, 'node');
+  assert.deepEqual(Array.from(reverseN2.highlightedParamIds), ['missing:n2:prompt']);
+
+  // Precedence: activeParamId takes priority over activeNodeId
+  const precedence = mod.computeParamHighlightState(doc, rootParams, 'input:ticket', 'n2');
+  assert.equal(precedence.mode, 'param');
+  assert.deepEqual(Array.from(precedence.highlightedParamIds), ['input:ticket']);
+  assert.deepEqual(Array.from(precedence.targetNodeIds).sort(), ['n1', 'n3']);
+});

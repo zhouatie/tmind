@@ -18,6 +18,10 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     rootParams,
     isRunMode,
     isMultiSelected,
+    paramHighlightRole,
+    paramHighlightMode,
+    highlightedRootParamIds,
+    pinnedRootParamId,
     onOpenMenu,
     onOpenPicker,
     onRun,
@@ -29,11 +33,20 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     onEditInputs,
     onStartRun,
     onSelectRoot,
+    onHoverRootParam,
+    onClickRootParam,
   } = data;
   const isRoot = node.kind === 'root';
   const visibleRootParams = isRoot && rootParams ? rootParams.slice(0, 5) : [];
-  const hiddenRootParamCount =
-    isRoot && rootParams && rootParams.length > 5 ? rootParams.length - 5 : 0;
+  const hiddenRootParams =
+    isRoot && rootParams && rootParams.length > 5 ? rootParams.slice(5) : [];
+  const hiddenRootParamCount = hiddenRootParams.length;
+  const hasHighlightedHiddenParam = hiddenRootParams.some((item) =>
+    highlightedRootParamIds?.has(item.id)
+  );
+  const anyRootParamHighlighted = Boolean(
+    highlightedRootParamIds && highlightedRootParamIds.size > 0
+  );
   const status = runtime?.status || 'idle';
   const isActive = status === 'running' || status === 'ready';
   const isRunning = status === 'running';
@@ -73,9 +86,18 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     });
   };
 
+  const paramRoleClass =
+    paramHighlightRole === 'target'
+      ? 'is-param-target'
+      : paramHighlightRole === 'path'
+        ? 'is-param-path'
+        : paramHighlightRole === 'dimmed'
+          ? 'is-param-dimmed'
+          : '';
+
   const nodePill = (
     <div
-      className={`mind-node ${isRoot ? 'is-root' : ''} ${selected ? 'is-selected' : ''} ${isMultiSelected ? 'is-multi-selected' : ''} ${isWaiting ? 'is-waiting' : ''}`}
+      className={`mind-node ${isRoot ? 'is-root' : ''} ${selected ? 'is-selected' : ''} ${isMultiSelected ? 'is-multi-selected' : ''} ${isWaiting ? 'is-waiting' : ''} ${paramRoleClass}`}
       data-node-id={node.id}
       onContextMenu={handleContextMenu}
     >
@@ -234,22 +256,55 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
           }}
         >
           <div className="root-inputs-list">
-            {visibleRootParams.map((item) => (
-              <div
-                key={item.id}
-                className={`root-input-item ${isRunMode ? 'is-run' : ''}`}
-                title={item.value ? `${item.label}: ${item.value}` : item.label}
-              >
-                {!isRunMode && item.required && <span className="root-input-dot" />}
-                <span className="root-input-label">{item.label}</span>
-                {item.value && <span className="root-input-value">{item.value}</span>}
-              </div>
-            ))}
+            {visibleRootParams.map((item) => {
+              const isHighlighted = Boolean(highlightedRootParamIds?.has(item.id));
+              const isPinned = pinnedRootParamId === item.id;
+              const isDimmed = paramHighlightMode === 'param' && !isHighlighted;
+              const isUnused =
+                !isRunMode && item.kind === 'declared' && item.consumerNodeIds.length === 0;
+              const baseTitle = item.value ? `${item.label}: ${item.value}` : item.label;
+              const consumerNames = item.consumers.map((c) => c.nodeTitle).join('、');
+              const titleText = consumerNames ? `${baseTitle} → ${consumerNames}` : baseTitle;
+
+              return (
+                <div
+                  key={item.id}
+                  className={`root-input-item ${isRunMode ? 'is-run' : ''} ${isHighlighted ? 'is-highlighted' : ''} ${isPinned ? 'is-pinned' : ''} ${isDimmed ? 'is-dimmed' : ''} ${isUnused ? 'is-unused' : ''}`}
+                  data-param-id={item.id}
+                  title={titleText}
+                  onMouseEnter={() => onHoverRootParam?.(item.id)}
+                  onMouseLeave={() => onHoverRootParam?.(null, item.id)}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (onClickRootParam) {
+                      onClickRootParam(item);
+                    } else {
+                      onSelectRoot?.();
+                    }
+                  }}
+                >
+                  {!isRunMode && item.required && <span className="root-input-dot" />}
+                  <span className="root-input-label">{item.label}</span>
+                  {item.value && <span className="root-input-value">{item.value}</span>}
+                </div>
+              );
+            })}
             {hiddenRootParamCount > 0 && (
-              <div className="root-input-item root-input-more">+{hiddenRootParamCount}</div>
+              <div
+                className={`root-input-item root-input-more ${hasHighlightedHiddenParam ? 'is-highlighted' : ''} ${paramHighlightMode === 'param' && !hasHighlightedHiddenParam ? 'is-dimmed' : ''}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onSelectRoot?.();
+                }}
+              >
+                +{hiddenRootParamCount}
+              </div>
             )}
           </div>
-          <span className="root-inputs-connector" aria-hidden="true" />
+          <span
+            className={`root-inputs-connector ${anyRootParamHighlighted ? 'is-highlighted' : ''}`}
+            aria-hidden="true"
+          />
         </div>
         {nodePill}
       </div>

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import type {
   ToolManifest,
   ToolParamField,
@@ -8,7 +8,9 @@ import type {
 } from '../types';
 import {
   formatParamValue,
+  getUniqueConsumerNodes,
   type MissingNodeParamItem,
+  type RootDisplayParamConsumer,
   type WorkflowRequiredInputs,
 } from '../workflow-inputs';
 import { getNewRunShortcutLabel, NEW_RUN_ARIA_KEYSHORTCUTS } from '../shortcuts';
@@ -20,6 +22,9 @@ export interface WorkflowInputsDrawerProps {
   requiredInputs: WorkflowRequiredInputs;
   activeRun: WorkflowRun | null;
   runActionLabel: string;
+  pinnedParamId?: string | null;
+  onHoverParam?: (paramId: string | null, expectedPrevId?: string) => void;
+  onFocusNode?: (nodeId: string) => void;
   onEditInputs: () => void;
   onStartRun: () => void;
   onEditNode: (node: WorkflowNode) => void;
@@ -34,6 +39,9 @@ export const WorkflowInputsDrawer: React.FC<WorkflowInputsDrawerProps> = ({
   requiredInputs,
   activeRun,
   runActionLabel,
+  pinnedParamId,
+  onHoverParam,
+  onFocusNode,
   onEditInputs,
   onStartRun,
   onEditNode,
@@ -44,6 +52,12 @@ export const WorkflowInputsDrawer: React.FC<WorkflowInputsDrawerProps> = ({
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const newRunShortcutLabel = useMemo(() => getNewRunShortcutLabel(), []);
+
+  useEffect(() => {
+    return () => {
+      onHoverParam?.(null);
+    };
+  }, [onHoverParam]);
 
   const nodeById = new Map(workflow.nodes.map((n) => [n.id, n]));
 
@@ -77,8 +91,8 @@ export const WorkflowInputsDrawer: React.FC<WorkflowInputsDrawerProps> = ({
   const runEntries: Array<{
     id: string;
     label: string;
-    meta?: string;
     value: string;
+    consumers: RootDisplayParamConsumer[];
   }> = [];
 
   if (activeRun) {
@@ -96,9 +110,10 @@ export const WorkflowInputsDrawer: React.FC<WorkflowInputsDrawerProps> = ({
       const formatted = formatParamValue(val, item.field);
       if (!formatted) continue;
       runEntries.push({
-        id: `in:${key}`,
+        id: `run-input:${key}`,
         label: item.field.label || key,
         value: formatted,
+        consumers: getUniqueConsumerNodes(item.usedByNodes),
       });
     }
 
@@ -107,9 +122,10 @@ export const WorkflowInputsDrawer: React.FC<WorkflowInputsDrawerProps> = ({
       const formatted = formatParamValue(val, fieldByKey.get(key));
       if (!formatted) continue;
       runEntries.push({
-        id: `extra:${key}`,
+        id: `run-input:${key}`,
         label: key,
         value: formatted,
+        consumers: [],
       });
     }
 
@@ -118,20 +134,53 @@ export const WorkflowInputsDrawer: React.FC<WorkflowInputsDrawerProps> = ({
         const node = nodeById.get(nodeId);
         const manifest = node?.toolId ? toolsById.get(node.toolId) : undefined;
         const paramByKey = new Map((manifest?.params || []).map((f) => [f.key, f]));
+        const nodeTitle =
+          activeRun.states?.[nodeId]?.resolvedTitle ||
+          node?.title ||
+          manifest?.name ||
+          nodeId;
+        const consumers = node ? [{ nodeId, nodeTitle }] : [];
         for (const [paramKey, val] of Object.entries(overrides || {})) {
           const field = paramByKey.get(paramKey);
           const formatted = formatParamValue(val, field);
           if (!formatted) continue;
           runEntries.push({
-            id: `ov:${nodeId}:${paramKey}`,
+            id: `run-override:${nodeId}:${paramKey}`,
             label: field?.label || paramKey,
-            meta: node?.title || manifest?.name,
             value: formatted,
+            consumers,
           });
         }
       }
     }
   }
+
+  const renderConsumers = (consumers: RootDisplayParamConsumer[]) => {
+    if (consumers.length === 0) return null;
+    return (
+      <div className="root-drawer-consumers">
+        {consumers.map((consumer, idx) => (
+          <React.Fragment key={consumer.nodeId}>
+            {idx > 0 && (
+              <span className="root-drawer-sep" aria-hidden="true">
+                ·
+              </span>
+            )}
+            <button
+              type="button"
+              className="root-drawer-consumer-link"
+              onClick={(e) => {
+                e.stopPropagation();
+                onFocusNode?.(consumer.nodeId);
+              }}
+            >
+              {consumer.nodeTitle}
+            </button>
+          </React.Fragment>
+        ))}
+      </div>
+    );
+  };
 
   return (
     <aside className="output-drawer">
@@ -166,12 +215,17 @@ export const WorkflowInputsDrawer: React.FC<WorkflowInputsDrawerProps> = ({
           runEntries.length > 0 ? (
             <div className="root-drawer-list">
               {runEntries.map((entry) => (
-                <div key={entry.id} className="root-drawer-item">
+                <div
+                  key={entry.id}
+                  className={`root-drawer-item ${pinnedParamId === entry.id ? 'is-pinned' : ''}`}
+                  onMouseEnter={() => onHoverParam?.(entry.id)}
+                  onMouseLeave={() => onHoverParam?.(null, entry.id)}
+                >
                   <div className="root-drawer-item-head">
                     <span className="root-drawer-label">{entry.label}</span>
-                    {entry.meta && <span className="root-drawer-meta">{entry.meta}</span>}
                   </div>
                   <div className="root-drawer-value">{entry.value}</div>
+                  {renderConsumers(entry.consumers)}
                 </div>
               ))}
             </div>
@@ -181,6 +235,10 @@ export const WorkflowInputsDrawer: React.FC<WorkflowInputsDrawerProps> = ({
         ) : requiredInputs.totalCount > 0 ? (
           <div className="root-drawer-list">
             {requiredInputs.inputs.map((item) => {
+              const paramId = `input:${item.field.key}`;
+              const consumers = getUniqueConsumerNodes(item.usedByNodes);
+              const isUnused = item.source === 'declared' && consumers.length === 0;
+              const isPinned = pinnedParamId === paramId;
               const hasDefault =
                 item.field.default !== undefined &&
                 item.field.type !== 'boolean' &&
@@ -194,8 +252,10 @@ export const WorkflowInputsDrawer: React.FC<WorkflowInputsDrawerProps> = ({
 
               return (
                 <div
-                  key={`input:${item.field.key}`}
-                  className="root-drawer-item root-drawer-item--interactive"
+                  key={paramId}
+                  className={`root-drawer-item root-drawer-item--interactive ${isPinned ? 'is-pinned' : ''} ${isUnused ? 'is-unused' : ''}`}
+                  onMouseEnter={() => onHoverParam?.(paramId)}
+                  onMouseLeave={() => onHoverParam?.(null, paramId)}
                   onClick={() => {
                     if (item.source === 'declared') {
                       onEditInputs();
@@ -238,18 +298,24 @@ export const WorkflowInputsDrawer: React.FC<WorkflowInputsDrawerProps> = ({
                   <div className="root-drawer-sub">
                     <span className="input-mono">{item.field.key}</span>
                     {defaultText && <span>{defaultText}</span>}
+                    {isUnused && <span className="root-drawer-unused">未引用</span>}
                   </div>
+                  {renderConsumers(consumers)}
                 </div>
               );
             })}
 
             {requiredInputs.missingNodeParams.map((item) => {
               const rowKey = `${item.nodeId}:${item.field.key}`;
+              const paramId = `missing:${rowKey}`;
+              const isPinned = pinnedParamId === paramId;
               const targetNode = nodeById.get(item.nodeId);
               return (
                 <div
-                  key={`missing:${rowKey}`}
-                  className="root-drawer-item root-drawer-item--interactive"
+                  key={paramId}
+                  className={`root-drawer-item root-drawer-item--interactive ${isPinned ? 'is-pinned' : ''}`}
+                  onMouseEnter={() => onHoverParam?.(paramId)}
+                  onMouseLeave={() => onHoverParam?.(null, paramId)}
                   onClick={() => {
                     if (targetNode) onEditNode(targetNode);
                   }}
@@ -286,9 +352,7 @@ export const WorkflowInputsDrawer: React.FC<WorkflowInputsDrawerProps> = ({
                       )}
                     </div>
                   </div>
-                  <div className="root-drawer-sub">
-                    <span>{item.nodeTitle}</span>
-                  </div>
+                  {renderConsumers([{ nodeId: item.nodeId, nodeTitle: item.nodeTitle }])}
                 </div>
               );
             })}

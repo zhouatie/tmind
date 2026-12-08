@@ -3,6 +3,8 @@ import type { Edge, Node } from '@xyflow/react';
 import type { InstalledTool, NodeRuntimeState, WorkflowDocument, WorkflowNode } from './types';
 import type { RootDisplayParamItem } from './workflow-inputs';
 
+export type NodeParamHighlightRole = 'target' | 'path' | 'dimmed';
+
 export interface MindNodeData extends Record<string, unknown> {
   node: WorkflowNode;
   displayTitle: string;
@@ -12,6 +14,10 @@ export interface MindNodeData extends Record<string, unknown> {
   rootParams?: RootDisplayParamItem[];
   isRunMode?: boolean;
   isMultiSelected?: boolean;
+  paramHighlightRole?: NodeParamHighlightRole;
+  paramHighlightMode?: 'none' | 'param' | 'node';
+  highlightedRootParamIds?: Set<string>;
+  pinnedRootParamId?: string | null;
   onOpenMenu: (node: WorkflowNode, x: number, y: number) => void;
   onOpenPicker: (
     node: WorkflowNode,
@@ -26,6 +32,8 @@ export interface MindNodeData extends Record<string, unknown> {
   onEditInputs: () => void;
   onStartRun: () => void;
   onSelectRoot?: () => void;
+  onHoverRootParam?: (paramId: string | null, expectedPrevId?: string) => void;
+  onClickRootParam?: (item: RootDisplayParamItem) => void;
 }
 
 interface TreeItem {
@@ -80,7 +88,7 @@ function estimateRootInputsWidth(
     const valueFont = isRunMode
       ? "500 13px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif"
       : "400 12px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif";
-    let w = 24; // horizontal padding (12 + 12)
+    let w = 26; // horizontal padding (12 + 12) + border (1 + 1)
     if (!isRunMode && item.required) {
       w += 6 + 8; // dot + gap
     }
@@ -123,6 +131,8 @@ export function buildMindmapGraph(
     onEditInputs: () => void;
     onStartRun: () => void;
     onSelectRoot?: () => void;
+    onHoverRootParam?: (paramId: string | null, expectedPrevId?: string) => void;
+    onClickRootParam?: (item: RootDisplayParamItem) => void;
   },
   options: {
     rootParams?: RootDisplayParamItem[];
