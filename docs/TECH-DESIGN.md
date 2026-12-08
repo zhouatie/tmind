@@ -15,8 +15,7 @@ tmind/
 │   ├── project-dir.json
 │   ├── node-service.json
 │   ├── agent-claude.json
-│   ├── t3-serve.json
-│   ├── t3-app.json
+│   ├── t3-thread.json
 │   └── popo-doc.json
 ├── docs/
 │   ├── UI-rule.md
@@ -45,7 +44,7 @@ export interface ToolParamField {
 }
 
 export interface ToolManifest {
-  id: string;                        // 唯一标识，如 "project-dir"、"t3-app"
+  id: string;                        // 唯一标识，如 "project-dir"、"t3-thread"
   name: string;                      // 右键菜单与节点显示名
   category: string;                  // 菜单一级分组，支持多级路径如 "AI/Agent" 或单级 "开发"
   icon?: string;                     // Reicon 图标名
@@ -230,6 +229,5 @@ export interface WorkflowDocument {
 2. `node-service.json` — 启动 Node 服务（`category: "开发"`，`mode: "daemon"`，`applicableParents: ["capability:cwd"]`，支持自定义脚本如 `npm run dev`）
 3. `shell-command.json` — 执行 Shell 命令（`category: "开发"`，`mode: "oneshot"`，`applicableParents: ["*"]`）
 4. `agent-claude.json` — Agent 节点（`category: "AI"`，`mode: "oneshot"`，弹窗输入 Prompt，自动注入 `{{parent.output}}`）
-5. `t3-serve.json` — T3 后台服务（`category: "AI"`，`mode: "daemon"`，调用 `t3 serve`）
-6. `t3-app.json` — T3 桌面交接（`category: "AI"`，`mode: "oneshot"`，调用 `t3 app`）
-7. `popo-doc.json` — 读取 POPO 文档（`category: "文档"`，`mode: "oneshot"`，调用 `popo-cli popo doc_get_doc_detail`）
+5. `t3-thread.json` — T3 开发任务（`category: "AI"`，`mode: "oneshot"`，调用 `t3-thread-cli`）
+6. `popo-doc.json` — 读取 POPO 文档（`category: "文档"`，`mode: "oneshot"`，调用 `popo-cli popo doc_get_doc_detail`）
