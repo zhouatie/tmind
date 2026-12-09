@@ -4,6 +4,7 @@ import {
   ArrowUpRight,
   Box,
   Broom,
+  Chat,
   Check,
   CheckListNotes,
   ChevronDown,
@@ -51,6 +52,7 @@ import {
 const ICON_MAP: Record<string, IconComponent> = {
   add: Add,
   box: Box,
+  chat: Chat,
   cleanup: Broom,
   check: Check,
   checklist: CheckListNotes,

@@ -36,6 +36,7 @@ export const BUILTIN_CONFIG = {
     'overmind-testcase': 'balanced',
     'git-merge': 'coding',
     't3-thread': 'coding',
+    't3-session': 'coding',
   },
 };
 

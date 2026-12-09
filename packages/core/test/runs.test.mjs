@@ -658,3 +658,59 @@ test('daemon matching readyPattern across chunks becomes ready and allows clean 
     assert.equal(finalDaemon?.exitCode, 0);
   });
 });
+
+test('getBlueprintStatesWithCleanup hydrates persisted externalUrl for blueprint nodes across restart', async () => {
+  await withTempHome(async (home) => {
+    const registry = new ToolRegistry(home);
+    registry.installManifest({
+      id: 'session-link',
+      name: 'External Session',
+      category: 'Test',
+      mode: 'oneshot',
+      applicableParents: ['root', '*'],
+      provides: {
+        sessionLink: '{{output.context.sessionLink}}',
+      },
+      externalUrl: '{{context.sessionLink}}',
+      command: 'echo ok',
+    });
+
+    const doc = {
+      version: 1,
+      id: 'wf_blueprint_ext',
+      name: 'Blueprint External Link',
+      updatedAt: new Date().toISOString(),
+      nodes: [
+        {
+          id: 'root',
+          parentId: null,
+          kind: 'root',
+          title: 'Blueprint External Link',
+          params: {},
+          createdAt: new Date().toISOString(),
+        },
+        {
+          id: 'n_session',
+          parentId: 'root',
+          kind: 'tool',
+          toolId: 'session-link',
+          title: 'Session',
+          params: {},
+          resolvedContext: {
+            sessionLink: 'https://example.test/threads/persisted-1',
+          },
+          createdAt: new Date().toISOString(),
+        },
+      ],
+    };
+
+    const freshEngine = new ExecutionEngine(registry);
+    const states = await freshEngine.getBlueprintStatesWithCleanup(doc);
+    assert.ok(states.n_session);
+    assert.equal(states.n_session.status, 'idle');
+    assert.equal(states.n_session.externalUrl, 'https://example.test/threads/persisted-1');
+    assert.deepEqual(states.n_session.resolvedContext, {
+      sessionLink: 'https://example.test/threads/persisted-1',
+    });
+  });
+});

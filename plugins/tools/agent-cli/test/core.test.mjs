@@ -452,3 +452,198 @@ test('models and config read-form / write-form round-trip seamlessly', async () 
   assert.ok(modelOpts.some((o) => o.value === 'antigravity_2/gemini-4-neon'));
   assert.ok(modelOpts.some((o) => o.value === 'claude:haiku'));
 });
+
+test('buildT3StartArgs omits --wait when wait is false', () => {
+  const args = buildT3StartArgs({
+    cwd: '/repo',
+    wait: false,
+    title: 'tmind/t3code',
+    provider: 'antigravity_2',
+    model: 'gemini-4-neon',
+  });
+  assert.equal(args.includes('--wait'), false);
+  assert.deepEqual(args, [
+    'thread',
+    'start',
+    '--json',
+    '--title',
+    'tmind/t3code',
+    '--provider',
+    'antigravity_2',
+    '--model',
+    'gemini-4-neon',
+    '/repo',
+    '-',
+  ]);
+});
+
+test('runCli create starts T3 thread non-blocking, backfills link, writes context, opens URL, and pauses with code 2', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-cli-create-'));
+  const configPath = path.join(tmpDir, 'config.json');
+  const contextFile = path.join(tmpDir, 'ctx.json');
+  const parentOutputFile = path.join(tmpDir, 'parent.out');
+  fs.writeFileSync(parentOutputFile, '{"branch":"feat/chat","cwd":"/tmp/wt"}\n', 'utf-8');
+
+  saveConfig(configPath, {
+    ...BUILTIN_CONFIG,
+    profiles: {
+      ...BUILTIN_CONFIG.profiles,
+      coding: {
+        label: 'Coding',
+        backend: 't3',
+        provider: 'antigravity_2',
+        model: 'gemini-4-neon',
+        options: { thought_level: 'high' },
+      },
+    },
+  });
+
+  const calls = [];
+  const openedUrls = [];
+  let stdout = '';
+  let stderr = '';
+
+  const code = await runCli(
+    [
+      'create',
+      '--cwd',
+      tmpDir,
+      '--title',
+      'feat/chat',
+      '--parent-output-file',
+      parentOutputFile,
+      '--open',
+      '--wait-continue',
+    ],
+    {
+      configPath,
+      contextFile,
+      checkBinary: async (bin) => bin === 't3',
+      openUrl: async (url) => {
+        openedUrls.push(url);
+        return true;
+      },
+      execCmd: async (bin, args, opts) => {
+        calls.push({ bin, args, opts });
+        if (args[0] === 'project' && args[1] === 'add') {
+          return { code: 0, stdout: '', stderr: '' };
+        }
+        if (args[0] === 'thread' && args[1] === 'start') {
+          // Simulate t3 thread start --json returning only threadId
+          return { code: 0, stdout: JSON.stringify({ threadId: 'mcp:sess-1' }), stderr: '' };
+        }
+        if (args[0] === 'thread' && args[1] === 'show') {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              thread: {
+                threadId: 'mcp:sess-1',
+                title: 'feat/chat',
+                link: 'https://app.t3.codes/threads/env-1/mcp%3Asess-1',
+                providerInstanceId: 'antigravity_2',
+                model: 'gemini-4-neon',
+              },
+            }),
+            stderr: '',
+          };
+        }
+        return { code: 0, stdout: '', stderr: '' };
+      },
+      stdoutWrite: (s) => {
+        stdout += s;
+      },
+      stderrWrite: (s) => {
+        stderr += s;
+      },
+    }
+  );
+
+  assert.equal(code, 2);
+  assert.equal(stderr, '');
+  assert.ok(stdout.includes('已创建并关联 T3 会话'));
+  assert.ok(stdout.includes('https://app.t3.codes/threads/env-1/mcp%3Asess-1'));
+
+  const startCall = calls.find((c) => c.args[0] === 'thread' && c.args[1] === 'start');
+  assert.ok(startCall);
+  assert.equal(startCall.args.includes('--wait'), false);
+  assert.ok(startCall.args.includes('--title'));
+  assert.ok(startCall.args.includes('feat/chat'));
+  assert.ok(startCall.opts.stdinText.includes('请先记住背景但暂不读取其他文件'));
+  assert.ok(startCall.opts.stdinText.includes('"branch":"feat/chat"'));
+
+  assert.deepEqual(openedUrls, ['https://app.t3.codes/threads/env-1/mcp%3Asess-1']);
+
+  const savedCtx = JSON.parse(fs.readFileSync(contextFile, 'utf-8'));
+  assert.deepEqual(savedCtx, {
+    t3ThreadId: 'mcp:sess-1',
+    t3ThreadLink: 'https://app.t3.codes/threads/env-1/mcp%3Asess-1',
+    t3ThreadTitle: 'feat/chat',
+    agentProfile: 'coding',
+    agentModel: 'gemini-4-neon',
+    agentProvider: 'antigravity_2',
+  });
+});
+
+test('runCli create --thread attaches existing thread and rejects non-t3 explicit models', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-cli-attach-'));
+  const configPath = path.join(tmpDir, 'config.json');
+  const contextFile = path.join(tmpDir, 'ctx.json');
+  const calls = [];
+  let stdout = '';
+
+  const attachCode = await runCli(
+    ['create', '--cwd', tmpDir, '--thread', 'mcp:existing-42', '--json'],
+    {
+      configPath,
+      contextFile,
+      checkBinary: async (bin) => bin === 't3',
+      execCmd: async (bin, args) => {
+        calls.push({ bin, args });
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            thread: {
+              threadId: 'mcp:existing-42',
+              title: 'Existing Thread',
+              link: 'https://app.t3.codes/threads/env-1/mcp%3Aexisting-42',
+              providerInstanceId: 'antigravity_2',
+              model: 'gemini-4-neon',
+            },
+          }),
+          stderr: '',
+        };
+      },
+      stdoutWrite: (s) => {
+        stdout += s;
+      },
+      stderrWrite: () => {},
+    }
+  );
+
+  assert.equal(attachCode, 0);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].args, ['thread', 'show', 'mcp:existing-42', '--messages', '1', '--json']);
+
+  const payload = JSON.parse(stdout);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.action, 'attached');
+  assert.equal(payload.waitingForInput, false);
+  assert.equal(payload.threadId, 'mcp:existing-42');
+  assert.equal(payload.threadLink, 'https://app.t3.codes/threads/env-1/mcp%3Aexisting-42');
+  assert.equal(payload.title, 'Existing Thread');
+
+  let errOut = '';
+  const invalidModelCode = await runCli(
+    ['create', '--cwd', tmpDir, '--model', 'claude:sonnet'],
+    {
+      configPath,
+      checkBinary: async (bin) => bin === 't3',
+      stdoutWrite: () => {},
+      stderrWrite: (s) => {
+        errOut += s;
+      },
+    }
+  );
+  assert.equal(invalidModelCode, 1);
+  assert.ok(errOut.includes('仅支持 T3 模型'));
+});
