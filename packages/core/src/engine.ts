@@ -911,12 +911,23 @@ export class ExecutionEngine extends EventEmitter {
       state.pid = child.pid;
       this.emitState({ ...state });
 
+      const isDaemon = !isFollowUp && manifest.mode === 'daemon';
       let settled = false;
+      let daemonReady = false;
+      let readyBuffer = '';
       let readyTimer: NodeJS.Timeout | undefined;
       let stdoutText = '';
       const MAX_STDOUT_CHARS = 512_000;
+      const MAX_READY_BUFFER_CHARS = 4096;
       const readyRegex =
-        !isFollowUp && manifest.readyPattern ? new RegExp(manifest.readyPattern, 'i') : null;
+        isDaemon && manifest.readyPattern ? new RegExp(manifest.readyPattern, 'i') : null;
+
+      const clearReadyTimer = () => {
+        if (readyTimer) {
+          clearTimeout(readyTimer);
+          readyTimer = undefined;
+        }
+      };
 
       const applyRuntimeProvides = () => {
         const fileContext = readContextFile(contextFile);
@@ -969,19 +980,21 @@ export class ExecutionEngine extends EventEmitter {
       const settle = (finalState: NodeRuntimeState) => {
         if (settled) return;
         settled = true;
-        if (readyTimer) clearTimeout(readyTimer);
+        clearReadyTimer();
         resolve(finalState);
       };
 
       const markDaemonReady = () => {
         if (this.children.get(key) !== child || state.status !== 'running') return;
+        daemonReady = true;
+        clearReadyTimer();
         applyRuntimeProvides();
         state.status = 'ready';
         this.emitState({ ...state });
         settle({ ...state });
       };
 
-      if (!isFollowUp && manifest.mode === 'daemon') {
+      if (isDaemon) {
         const delay = manifest.readyTimeoutMs ?? 1500;
         readyTimer = setTimeout(() => {
           if (this.children.get(key) === child && state.status === 'running') {
@@ -1014,8 +1027,11 @@ export class ExecutionEngine extends EventEmitter {
         });
         this.emitState({ ...state });
 
-        if (!isFollowUp && manifest.mode === 'daemon' && readyRegex && readyRegex.test(chunk)) {
-          markDaemonReady();
+        if (isDaemon && !daemonReady && readyRegex) {
+          readyBuffer = (readyBuffer + chunk).slice(-MAX_READY_BUFFER_CHARS);
+          if (readyRegex.test(readyBuffer)) {
+            markDaemonReady();
+          }
         }
       };
 
@@ -1023,6 +1039,7 @@ export class ExecutionEngine extends EventEmitter {
       child.stderr?.on('data', (buf: Buffer) => appendOutput('stderr', buf));
 
       child.on('error', (err) => {
+        clearReadyTimer();
         const isCurrentChild = this.children.get(key) === child;
         if (isCurrentChild) {
           this.children.delete(key);
@@ -1051,6 +1068,7 @@ export class ExecutionEngine extends EventEmitter {
       });
 
       child.on('close', (code) => {
+        clearReadyTimer();
         const isCurrentChild = this.children.get(key) === child;
         if (isCurrentChild) {
           this.children.delete(key);
@@ -1080,7 +1098,20 @@ export class ExecutionEngine extends EventEmitter {
         state.exitCode = code;
 
         if (state.status !== 'stopped') {
-          if (code === 0) {
+          if (isDaemon && !daemonReady) {
+            if (code !== null && code !== 0 && awaitInputCodes.has(code)) {
+              state.status = 'waiting';
+              state.waitingReason = 'input';
+              applyRuntimeProvides();
+            } else {
+              state.status = 'failed';
+              state.waitingReason = undefined;
+              if (code === 0 && !state.error) {
+                state.error = 'Daemon exited before becoming ready (exit code 0).';
+              }
+              this.captureEarlyContext(nodeMeta, state);
+            }
+          } else if (code === 0) {
             if (state.status === 'waiting' && state.waitingReason === 'pause') {
               applyRuntimeProvides();
             } else {

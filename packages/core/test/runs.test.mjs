@@ -504,3 +504,157 @@ test('pauseAfter pauses daemon node after ready, survives subsequent logs, resum
     }
   });
 });
+
+test('daemon exiting with code 0 before becoming ready is marked failed and blocks downstream', async () => {
+  await withTempHome(async (tmpDir) => {
+    const registry = new ToolRegistry(tmpDir);
+    // Simulate `npm run start | tee .run.log` where upstream fails but `tee` exits 0
+    registry.installManifest({
+      id: 'piped-failing-daemon',
+      name: 'Piped Failing Daemon',
+      category: 'Dev',
+      mode: 'daemon',
+      readyPattern: 'Welcome to Metro|listening',
+      readyTimeoutMs: 5000,
+      command:
+        'node -e "console.error(\'npm ERR! code ENOENT\'); process.exit(254);" | cat',
+    });
+    registry.installManifest({
+      id: 'timeout-only-failing-daemon',
+      name: 'Timeout Only Failing Daemon',
+      category: 'Dev',
+      mode: 'daemon',
+      readyTimeoutMs: 5000,
+      command: 'node -e "console.log(\'exited early\'); process.exit(0);"',
+    });
+    registry.installManifest({
+      id: 'after-failing-daemon',
+      name: 'After Failing Daemon',
+      category: 'Test',
+      mode: 'oneshot',
+      command: 'printf "should-not-run"',
+    });
+
+    const wfStore = new WorkflowStore();
+    const runStore = new RunStore();
+    const engine = new ExecutionEngine(registry);
+
+    const doc = createEmptyWorkflow('Daemon Early Exit Pipeline');
+    doc.nodes.push(
+      {
+        id: 'n_piped',
+        parentId: 'root',
+        kind: 'tool',
+        toolId: 'piped-failing-daemon',
+        title: 'RN 启动',
+        params: {},
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: 'n_down',
+        parentId: 'n_piped',
+        kind: 'tool',
+        toolId: 'after-failing-daemon',
+        title: 'Downstream',
+        params: {},
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: 'n_timeout_only',
+        parentId: 'root',
+        kind: 'tool',
+        toolId: 'timeout-only-failing-daemon',
+        title: 'Early Exit Daemon',
+        params: {},
+        createdAt: new Date().toISOString(),
+      }
+    );
+    wfStore.save(doc);
+
+    const run = runStore.create(doc, { name: 'Early Exit Round' });
+    const res = await engine.runWorkflow(doc, {
+      runId: run.id,
+      inputs: run.inputs,
+      keepDaemons: true,
+    });
+
+    assert.equal(res.ok, false);
+    assert.equal(res.status, 'failed');
+    assert.equal(res.states.n_piped.status, 'failed');
+    assert.equal(res.states.n_piped.exitCode, 0);
+    assert.match(res.states.n_piped.error || '', /before becoming ready/i);
+    assert.match(res.states.n_piped.output, /ENOENT/);
+    assert.equal(res.states.n_down, undefined);
+
+    assert.equal(res.states.n_timeout_only.status, 'failed');
+    assert.equal(res.states.n_timeout_only.exitCode, 0);
+    assert.match(res.states.n_timeout_only.error || '', /before becoming ready/i);
+  });
+});
+
+test('daemon matching readyPattern across chunks becomes ready and allows clean exit after ready', async () => {
+  await withTempHome(async (tmpDir) => {
+    const registry = new ToolRegistry(tmpDir);
+    registry.installManifest({
+      id: 'split-ready-daemon',
+      name: 'Split Ready Daemon',
+      category: 'Dev',
+      mode: 'daemon',
+      readyPattern: 'Welcome to Metro',
+      readyTimeoutMs: 5000,
+      command:
+        'node -e "process.stdout.write(\'Welcome \'); setTimeout(() => { process.stdout.write(\'to Metro\\n\'); setTimeout(() => process.exit(0), 60); }, 40);"',
+    });
+    registry.installManifest({
+      id: 'after-split-ready',
+      name: 'After Split Ready',
+      category: 'Test',
+      mode: 'oneshot',
+      command: 'printf "downstream-ok"',
+    });
+
+    const wfStore = new WorkflowStore();
+    const runStore = new RunStore();
+    const engine = new ExecutionEngine(registry);
+
+    const doc = createEmptyWorkflow('Split Ready Daemon Pipeline');
+    doc.nodes.push(
+      {
+        id: 'n_daemon',
+        parentId: 'root',
+        kind: 'tool',
+        toolId: 'split-ready-daemon',
+        title: 'Split Daemon',
+        params: {},
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: 'n_down',
+        parentId: 'n_daemon',
+        kind: 'tool',
+        toolId: 'after-split-ready',
+        title: 'Downstream',
+        params: {},
+        createdAt: new Date().toISOString(),
+      }
+    );
+    wfStore.save(doc);
+
+    const run = runStore.create(doc, { name: 'Split Ready Round' });
+    const res = await engine.runWorkflow(doc, {
+      runId: run.id,
+      inputs: run.inputs,
+      keepDaemons: true,
+    });
+
+    assert.equal(res.ok, true);
+    assert.equal(res.states.n_down.status, 'success');
+    assert.equal(res.states.n_down.output.trim(), 'downstream-ok');
+
+    // Wait for the daemon's clean post-ready exit(0)
+    await new Promise((r) => setTimeout(r, 150));
+    const finalDaemon = engine.getNodeState(doc.id, 'n_daemon', run.id);
+    assert.equal(finalDaemon?.status, 'success');
+    assert.equal(finalDaemon?.exitCode, 0);
+  });
+});
