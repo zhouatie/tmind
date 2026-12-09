@@ -1,4 +1,4 @@
-import type { ToolParamField, ToolParamVisibilityCondition } from './types';
+import type { ToolParamField, ToolParamOption, ToolParamVisibilityCondition } from './types';
 
 export function getDefaultParamValue(field: ToolParamField): unknown {
   if (field.default !== undefined) {
@@ -20,6 +20,7 @@ export function buildInitialParamValues(
     if (raw !== undefined) {
       if (
         field.type === 'select' &&
+        !field.optionsCommand &&
         field.options &&
         field.options.length > 0 &&
         !field.options.some((opt) => opt.value === String(raw))
@@ -97,6 +98,20 @@ export function isParamFieldModified(field: ToolParamField, value: unknown): boo
     return Boolean(value) !== Boolean(fallback);
   }
   return String(value ?? '').trim() !== String(fallback ?? '').trim();
+}
+
+export function mergeSelectOptions(
+  staticOptions: ToolParamOption[] | undefined,
+  dynamicOptions: ToolParamOption[] | undefined,
+  currentValue: unknown
+): ToolParamOption[] {
+  const base =
+    dynamicOptions && dynamicOptions.length > 0 ? dynamicOptions : staticOptions || [];
+  const current = typeof currentValue === 'string' ? currentValue : String(currentValue ?? '');
+  if (current && !base.some((opt) => opt.value === current)) {
+    return [...base, { label: current, value: current }];
+  }
+  return base;
 }
 
 export function collectVisibleParamValues(

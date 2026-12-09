@@ -1,7 +1,7 @@
 {
   "id": "git-commit",
   "name": "Git 自动提交",
-  "description": "自动暂存变更并调用 T3 Code 生成提交信息完成 Git 提交，无变更时可自动跳过",
+  "description": "自动暂存变更并调用统一 Agent 生成提交信息完成 Git 提交，支持模型档位配置，无变更时可自动跳过",
   "category": "工作区",
   "icon": "check",
   "mode": "oneshot",
@@ -20,10 +20,14 @@
       "label": "提交信息",
       "type": "select",
       "required": false,
-      "default": "t3",
+      "default": "agent",
       "options": [
         {
-          "label": "T3 Code 自动生成",
+          "label": "AI 自动生成（统一 Agent）",
+          "value": "agent"
+        },
+        {
+          "label": "T3 Code",
           "value": "t3"
         },
         {
@@ -80,6 +84,56 @@
         {
           "label": "仅已暂存变更",
           "value": "staged"
+        }
+      ]
+    },
+    {
+      "key": "aiProfile",
+      "label": "模型档位",
+      "type": "select",
+      "required": false,
+      "default": "",
+      "advanced": true,
+      "visibleWhen": {
+        "field": "aiProvider",
+        "in": ["agent", "t3"]
+      },
+      "optionsCommand": "agent-cli profiles --format options --caller git-commit",
+      "options": [
+        {
+          "label": "默认（fast）",
+          "value": ""
+        },
+        {
+          "label": "轻量快速（fast）",
+          "value": "fast"
+        },
+        {
+          "label": "均衡（balanced）",
+          "value": "balanced"
+        },
+        {
+          "label": "强推理（coding）",
+          "value": "coding"
+        }
+      ]
+    },
+    {
+      "key": "aiModel",
+      "label": "指定模型",
+      "type": "select",
+      "required": false,
+      "default": "",
+      "advanced": true,
+      "visibleWhen": {
+        "field": "aiProvider",
+        "in": ["agent", "t3"]
+      },
+      "optionsCommand": "agent-cli models --format options --include-empty",
+      "options": [
+        {
+          "label": "跟随档位默认",
+          "value": ""
         }
       ]
     },
@@ -144,7 +198,7 @@
       "advanced": true,
       "visibleWhen": {
         "field": "aiProvider",
-        "in": ["t3", "custom"]
+        "in": ["agent", "t3", "custom"]
       }
     },
     {
@@ -182,7 +236,95 @@
       "advanced": true
     }
   ],
-  "command": "REPO_DIR={{shell:params.repoPath || shell:context.cwd}}; [ -n \"$REPO_DIR\" ] || REPO_DIR=\"$PWD\"; set -- commit --repo \"$REPO_DIR\"; if [ -n {{shell:params.message}} ]; then set -- \"$@\" --message {{shell:params.message}}; fi; if [ -n {{shell:params.aiProvider}} ] && [ {{shell:params.aiProvider}} != \"manual\" ]; then set -- \"$@\" --ai {{shell:params.aiProvider}}; fi; if [ {{shell:params.aiProvider}} = \"custom\" ] && [ -n {{shell:params.aiCmd}} ]; then set -- \"$@\" --ai-cmd {{shell:params.aiCmd}}; fi; if [ -n {{shell:params.stage}} ]; then set -- \"$@\" --stage {{shell:params.stage}}; fi; if [ {{shell:params.aiProvider}} != \"manual\" ] && [ -n {{shell:params.style}} ]; then set -- \"$@\" --style {{shell:params.style}}; fi; if [ {{shell:params.aiProvider}} != \"manual\" ] && [ -n {{shell:params.lang}} ]; then set -- \"$@\" --lang {{shell:params.lang}}; fi; if [ -n {{shell:params.ifClean}} ]; then set -- \"$@\" --if-clean {{shell:params.ifClean}}; fi; if [ {{shell:params.noVerify}} = \"true\" ]; then set -- \"$@\" --no-verify; fi; if [ -n {{shell:params.aiPrompt}} ] && [ {{shell:params.aiProvider}} != \"manual\" ] && [ {{shell:params.aiProvider}} != \"heuristic\" ]; then set -- \"$@\" --ai-prompt {{shell:params.aiPrompt}}; fi; git-commit-cli \"$@\"",
+  "command": "REPO_DIR={{shell:params.repoPath || shell:context.cwd}}; [ -n \"$REPO_DIR\" ] || REPO_DIR=\"$PWD\"; set -- commit --repo \"$REPO_DIR\"; if [ -n {{shell:params.message}} ]; then set -- \"$@\" --message {{shell:params.message}}; fi; if [ -n {{shell:params.aiProvider}} ] && [ {{shell:params.aiProvider}} != \"manual\" ]; then set -- \"$@\" --ai {{shell:params.aiProvider}}; fi; if [ {{shell:params.aiProvider}} = \"custom\" ] && [ -n {{shell:params.aiCmd}} ]; then set -- \"$@\" --ai-cmd {{shell:params.aiCmd}}; fi; if [ -n {{shell:params.aiProfile}} ] && [ {{shell:params.aiProvider}} != \"manual\" ] && [ {{shell:params.aiProvider}} != \"heuristic\" ] && [ {{shell:params.aiProvider}} != \"custom\" ]; then set -- \"$@\" --ai-profile {{shell:params.aiProfile}}; fi; if [ -n {{shell:params.aiModel}} ] && [ {{shell:params.aiProvider}} != \"manual\" ] && [ {{shell:params.aiProvider}} != \"heuristic\" ] && [ {{shell:params.aiProvider}} != \"custom\" ]; then set -- \"$@\" --ai-model {{shell:params.aiModel}}; fi; if [ -n {{shell:params.stage}} ]; then set -- \"$@\" --stage {{shell:params.stage}}; fi; if [ {{shell:params.aiProvider}} != \"manual\" ] && [ -n {{shell:params.style}} ]; then set -- \"$@\" --style {{shell:params.style}}; fi; if [ {{shell:params.aiProvider}} != \"manual\" ] && [ -n {{shell:params.lang}} ]; then set -- \"$@\" --lang {{shell:params.lang}}; fi; if [ -n {{shell:params.ifClean}} ]; then set -- \"$@\" --if-clean {{shell:params.ifClean}}; fi; if [ {{shell:params.noVerify}} = \"true\" ]; then set -- \"$@\" --no-verify; fi; if [ -n {{shell:params.aiPrompt}} ] && [ {{shell:params.aiProvider}} != \"manual\" ] && [ {{shell:params.aiProvider}} != \"heuristic\" ]; then set -- \"$@\" --ai-prompt {{shell:params.aiPrompt}}; fi; git-commit-cli \"$@\"",
   "checkCommand": "which git-commit-cli && which git",
-  "installCommand": "if [ -d ./plugins/tools/git-commit ]; then npm install -g ./plugins/tools/git-commit; else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/git-commit' >&2; exit 1; fi"
+  "installCommand": "if [ -d ./plugins/tools/git-commit ]; then npm install -g ./plugins/tools/git-commit && (which agent-cli >/dev/null 2>&1 || [ ! -d ./plugins/tools/agent-cli ] || npm install -g ./plugins/tools/agent-cli); else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/git-commit ./plugins/tools/agent-cli' >&2; exit 1; fi",
+  "configure": {
+    "title": "统一 Agent 模型配置",
+    "readCommand": "agent-cli config read-form",
+    "saveCommand": "agent-cli config write-form --coding-model {{shell:params.codingModel}} --coding-level {{shell:params.codingLevel}} --balanced-model {{shell:params.balancedModel}} --balanced-level {{shell:params.balancedLevel}} --fast-model {{shell:params.fastModel}} --fast-level {{shell:params.fastLevel}}",
+    "params": [
+      {
+        "key": "codingModel",
+        "label": "强推理模型 (coding)",
+        "type": "select",
+        "default": "",
+        "options": [
+          {
+            "label": "跟随默认模型",
+            "value": ""
+          }
+        ],
+        "optionsCommand": "agent-cli models --format options --include-empty --empty-label '跟随默认模型'"
+      },
+      {
+        "key": "balancedModel",
+        "label": "均衡模型 (balanced)",
+        "type": "select",
+        "default": "",
+        "options": [
+          {
+            "label": "跟随默认模型",
+            "value": ""
+          }
+        ],
+        "optionsCommand": "agent-cli models --format options --include-empty --empty-label '跟随默认模型'"
+      },
+      {
+        "key": "fastModel",
+        "label": "轻量模型 (fast)",
+        "type": "select",
+        "default": "",
+        "options": [
+          {
+            "label": "跟随默认模型",
+            "value": ""
+          }
+        ],
+        "optionsCommand": "agent-cli models --format options --include-empty --empty-label '跟随默认模型'"
+      },
+      {
+        "key": "codingLevel",
+        "label": "coding 推理强度",
+        "type": "select",
+        "default": "",
+        "advanced": true,
+        "options": [
+          { "label": "默认", "value": "" },
+          { "label": "low", "value": "low" },
+          { "label": "medium", "value": "medium" },
+          { "label": "high", "value": "high" },
+          { "label": "xhigh", "value": "xhigh" }
+        ]
+      },
+      {
+        "key": "balancedLevel",
+        "label": "balanced 推理强度",
+        "type": "select",
+        "default": "",
+        "advanced": true,
+        "options": [
+          { "label": "默认", "value": "" },
+          { "label": "low", "value": "low" },
+          { "label": "medium", "value": "medium" },
+          { "label": "high", "value": "high" },
+          { "label": "xhigh", "value": "xhigh" }
+        ]
+      },
+      {
+        "key": "fastLevel",
+        "label": "fast 推理强度",
+        "type": "select",
+        "default": "",
+        "advanced": true,
+        "options": [
+          { "label": "默认", "value": "" },
+          { "label": "low", "value": "low" },
+          { "label": "medium", "value": "medium" },
+          { "label": "high", "value": "high" },
+          { "label": "xhigh", "value": "xhigh" }
+        ]
+      }
+    ]
+  }
 }

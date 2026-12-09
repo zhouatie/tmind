@@ -3,6 +3,7 @@ import { api } from '../api';
 import type { InstalledTool } from '../types';
 import { useModalEscape } from '../use-modal-escape';
 import { Icon } from './Icon';
+import { ToolConfigModal } from './ToolConfigModal';
 
 export interface ToolsModalProps {
   onClose: () => void;
@@ -14,9 +15,10 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ onClose, onChanged }) =>
   const [installPath, setInstallPath] = useState('');
   const [busy, setBusy] = useState(false);
   const [installingId, setInstallingId] = useState<string | null>(null);
+  const [configuringTool, setConfiguringTool] = useState<InstalledTool | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  useModalEscape(onClose);
+  useModalEscape(onClose, { disabled: Boolean(configuringTool) });
 
   const load = async () => {
     const res = await api.listTools(true);
@@ -130,6 +132,16 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ onClose, onChanged }) =>
                     安装 CLI
                   </button>
                 )}
+                {item.available !== false && item.manifest.configure && (
+                  <button
+                    type="button"
+                    className="node-action-btn"
+                    title="配置"
+                    onClick={() => setConfiguringTool(item)}
+                  >
+                    <Icon name="settings" />
+                  </button>
+                )}
                 {item.scope === 'global' && (
                   <button
                     type="button"
@@ -145,6 +157,17 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ onClose, onChanged }) =>
           ))}
         </div>
       </div>
+
+      {configuringTool && (
+        <ToolConfigModal
+          tool={configuringTool}
+          onCancel={() => setConfiguringTool(null)}
+          onSaved={async () => {
+            await load();
+            await onChanged();
+          }}
+        />
+      )}
     </div>
   );
 };

@@ -10,7 +10,7 @@ export const EXIT_CODES = {
 };
 
 export const VALID_STRATEGIES = new Set(['merge', 'no-ff', 'squash']);
-export const VALID_AI_PROVIDERS = new Set(['auto', 't3', 'claude', 'codex', 'custom', 'none']);
+export const VALID_AI_PROVIDERS = new Set(['agent', 'auto', 't3', 'claude', 'codex', 'custom', 'none']);
 export const VALID_DELETE_MODES = new Set(['local', 'local-and-remote', 'keep']);
 
 const LOCK_STALE_ALIVE_MS = 30 * 60_000;
@@ -31,7 +31,11 @@ export function formatHelp() {
   --source, -s <branch>         可选：开发分支名（留空自动取当前目录所在分支）
   --target, -t <branch>         可选：目标主干分支名（留空自动识别 origin/HEAD、main 或 master）
   --strategy <mode>             可选：合并策略：merge（默认）| no-ff | squash
-  --ai <provider>               可选：冲突解决 AI：t3 | auto（默认，优先 t3，其次 claude/codex）| claude | codex | custom | none
+  --ai <provider>               可选：冲突解决 AI：agent | auto（默认，通过统一 agent-cli 调用）| t3 | claude | codex | custom | none
+  --ai-profile <profile>        可选：统一 Agent 模型档位（如 coding / balanced / fast，留空走 agent-cli 默认）
+  --ai-model <model>            可选：临时指定模型（如 provider/model 或 claude:sonnet，覆盖档位）
+  --ai-provider-id <id>         可选：显式指定 T3 Provider 实例 ID
+  --ai-option <k=v>             可选：透传给 agent-cli 的模型选项（可重复，如 effort=high）
   --ai-cmd <cmd>                可选：--ai custom 时执行的自定义命令（可通过 GIT_MERGE_* 环境变量获取上下文）
   --ai-prompt <text>            可选：追加给 AI 的额外冲突解决指令或业务上下文
   --delete-source <mode>        可选：合并后清理开发分支：local（默认，含关联 worktree）| local-and-remote | keep
@@ -102,6 +106,10 @@ export function parseArgs(argv) {
     target: '',
     strategy: 'merge',
     ai: 'auto',
+    aiProfile: '',
+    aiModel: '',
+    aiProviderId: '',
+    aiOptions: [],
     aiCmd: '',
     aiPrompt: '',
     deleteSource: 'local',
@@ -162,6 +170,14 @@ export function parseArgs(argv) {
         );
       }
       opts.ai = val;
+    } else if (token === '--ai-profile') {
+      opts.aiProfile = nextValue().trim();
+    } else if (token === '--ai-model') {
+      opts.aiModel = nextValue().trim();
+    } else if (token === '--ai-provider-id' || token === '--ai-provider') {
+      opts.aiProviderId = nextValue().trim();
+    } else if (token === '--ai-option') {
+      opts.aiOptions.push(nextValue().trim());
     } else if (token === '--ai-cmd') {
       opts.aiCmd = nextValue().trim();
     } else if (token === '--ai-prompt') {
@@ -596,22 +612,14 @@ export async function resolveAiProvider(requested, aiCmd, deps) {
     }
     return 'custom';
   }
-  if (mode === 't3' || mode === 'claude' || mode === 'codex') {
-    const ok = await isBinaryAvailable(mode, deps);
+  if (mode === 'agent' || mode === 'auto' || mode === 't3' || mode === 'claude' || mode === 'codex') {
+    const ok = await isBinaryAvailable('agent-cli', deps);
     if (!ok) {
-      throw new Error(`未检测到 AI CLI "${mode}"，请先安装或切换 --ai 选项`);
+      throw new Error(
+        '遇到合并冲突，但未检测到统一 Agent CLI "agent-cli"。请先安装：npm install -g ./plugins/tools/agent-cli，或通过 --ai custom --ai-cmd 指定自定义命令'
+      );
     }
-    return mode;
-  }
-  if (mode === 'auto') {
-    for (const candidate of ['t3', 'claude', 'codex']) {
-      if (await isBinaryAvailable(candidate, deps)) {
-        return candidate;
-      }
-    }
-    throw new Error(
-      '遇到合并冲突，但未检测到可用的 AI CLI（t3 / claude / codex）。请安装 T3 Code，或通过 --ai custom --ai-cmd 指定自定义命令'
-    );
+    return mode === 'auto' ? 'agent' : mode;
   }
   throw new Error(`不支持的 AI 模式: ${mode}`);
 }
@@ -665,7 +673,7 @@ export function buildConflictPrompt(ctx) {
   return lines.join('\n');
 }
 
-export function parseT3JsonOutput(raw) {
+export function parseAgentJsonOutput(raw) {
   const trimmed = typeof raw === 'string' ? raw.trim() : '';
   if (!trimmed) return null;
 
@@ -692,25 +700,7 @@ export function parseT3JsonOutput(raw) {
     }
   }
 
-  if (trimmed.endsWith('}')) {
-    let idx = trimmed.lastIndexOf('\n{');
-    while (idx >= 0) {
-      const parsed = tryParse(trimmed.slice(idx + 1));
-      if (parsed) return parsed;
-      idx = trimmed.lastIndexOf('\n{', idx - 1);
-    }
-  }
-
   return null;
-}
-
-function pickNonEmptyString(...values) {
-  for (const val of values) {
-    if (typeof val === 'string' && val.trim()) {
-      return val.trim();
-    }
-  }
-  return '';
 }
 
 async function invokeAiResolver(provider, ctx, deps) {
@@ -725,28 +715,40 @@ async function invokeAiResolver(provider, ctx, deps) {
   const baseEnv = { ...process.env };
   delete baseEnv.CLAUDECODE;
 
-  if (provider === 't3') {
-    // Ensure merge directory is registered in T3 Code (best-effort)
-    await deps
-      .execCmd('t3', ['project', 'add', ctx.mergeCwd], {
-        cwd: ctx.mergeCwd,
-        env: baseEnv,
-        allowNonZero: true,
-      })
-      .catch(() => {});
-
+  if (provider === 'agent' || provider === 't3' || provider === 'claude' || provider === 'codex') {
     const title = `解决合并冲突: ${ctx.sourceBranch} → ${ctx.targetBranch}`;
     const args = [
-      'thread',
-      'start',
-      '--wait',
-      '--json',
+      'run',
+      '--caller',
+      'git-merge',
+      '--mode',
+      'edit',
+      '--cwd',
+      ctx.mergeCwd,
       '--title',
       title,
-      ctx.mergeCwd,
-      '-',
+      '--json',
     ];
-    const res = await deps.execCmd('t3', args, {
+    if (ctx.gitCommonDir) {
+      args.push('--add-dir', ctx.gitCommonDir);
+    }
+    if (provider !== 'agent') {
+      args.push('--backend', provider);
+    }
+    if (ctx.aiProfile) {
+      args.push('--profile', ctx.aiProfile);
+    }
+    if (ctx.aiProviderId) {
+      args.push('--provider', ctx.aiProviderId);
+    }
+    if (ctx.aiModel) {
+      args.push('--model', ctx.aiModel);
+    }
+    for (const opt of ctx.aiOptions || []) {
+      if (opt) args.push('--option', opt);
+    }
+
+    const res = await deps.execCmd('agent-cli', args, {
       cwd: ctx.mergeCwd,
       env: baseEnv,
       input: prompt,
@@ -754,79 +756,39 @@ async function invokeAiResolver(provider, ctx, deps) {
       allowNonZero: true,
     });
 
-    const parsed = parseT3JsonOutput(res?.stdout);
-    const thread =
-      parsed?.thread && typeof parsed.thread === 'object' ? parsed.thread : null;
-    const t3ThreadLink = pickNonEmptyString(parsed?.link, thread?.link);
-    const t3ThreadId = pickNonEmptyString(
-      parsed?.threadId,
-      parsed?.id,
-      thread?.threadId,
-      thread?.id
-    );
-    const reply = pickNonEmptyString(
-      parsed?.reply,
-      parsed?.text,
-      parsed?.message,
-      parsed?.response,
-      parsed?.result,
-      typeof parsed?.output === 'string' ? parsed.output : ''
-    );
+    const parsed = parseAgentJsonOutput(res?.stdout);
+    const t3ThreadLink = typeof parsed?.threadLink === 'string' ? parsed.threadLink.trim() : '';
+    const t3ThreadId = typeof parsed?.threadId === 'string' ? parsed.threadId.trim() : '';
+    const reply = typeof parsed?.reply === 'string' ? parsed.reply.trim() : '';
+    const aiProfile = typeof parsed?.profile === 'string' ? parsed.profile.trim() : '';
+    const aiModel = typeof parsed?.model === 'string' ? parsed.model.trim() : '';
+    const aiBackend = typeof parsed?.backend === 'string' ? parsed.backend.trim() : '';
 
     if (t3ThreadLink) {
-      log(`[git-merge] T3 会话: ${t3ThreadLink}`);
+      log(`[git-merge] Agent 会话: ${t3ThreadLink}`);
+    }
+    if (aiProfile || aiModel) {
+      log(
+        `[git-merge] Agent 配置: backend=${aiBackend || provider} profile=${aiProfile || 'default'}${aiModel ? ` model=${aiModel}` : ''}`
+      );
     }
     if (reply) {
-      log(`[git-merge] T3 回复: ${reply.slice(0, 600)}`);
+      log(`[git-merge] Agent 回复: ${reply.slice(0, 600)}`);
     } else if (!parsed && res?.stdout?.trim()) {
       log(res.stdout.trim());
     }
     if (res?.exitCode === 2) {
-      log('[git-merge] T3 返回等待输入状态（退出码 2），继续校验当前冲突解决结果...');
+      log('[git-merge] Agent 返回等待输入状态（退出码 2），继续校验当前冲突解决结果...');
     }
 
     return {
       ...res,
       ...(t3ThreadLink ? { t3ThreadLink } : {}),
       ...(t3ThreadId ? { t3ThreadId } : {}),
+      ...(aiProfile ? { aiProfile } : {}),
+      ...(aiModel ? { aiModel } : {}),
+      ...(aiBackend ? { aiBackend } : {}),
     };
-  }
-
-  if (provider === 'claude') {
-    const args = [
-      '-p',
-      '--permission-mode',
-      'acceptEdits',
-      '--allowedTools',
-      'Read,Edit,Write,Glob,Grep,Bash(git *)',
-    ];
-    if (ctx.gitCommonDir) {
-      args.push('--add-dir', ctx.gitCommonDir);
-    }
-    return deps.execCmd('claude', args, {
-      cwd: ctx.mergeCwd,
-      env: baseEnv,
-      input: prompt,
-      forwardStdout: true,
-      forwardStderr: true,
-      allowNonZero: true,
-    });
-  }
-
-  if (provider === 'codex') {
-    const args = ['exec', '-C', ctx.mergeCwd, '--sandbox', 'workspace-write', '--ephemeral'];
-    if (ctx.gitCommonDir) {
-      args.push('--add-dir', ctx.gitCommonDir);
-    }
-    args.push('-');
-    return deps.execCmd('codex', args, {
-      cwd: ctx.mergeCwd,
-      env: baseEnv,
-      input: prompt,
-      forwardStdout: true,
-      forwardStderr: true,
-      allowNonZero: true,
-    });
   }
 
   if (provider === 'custom') {
@@ -987,6 +949,8 @@ export async function runMerge(opts, deps) {
       let conflictFiles = [];
       let usedAiResolver = null;
       let aiThreadLink = '';
+      let aiProfile = '';
+      let aiModel = '';
       let aiAttempts = 0;
       let action = 'merged';
       let mergeCommit = '';
@@ -1154,6 +1118,10 @@ export async function runMerge(opts, deps) {
                   sourceCommits,
                   targetCommits,
                   aiPrompt: opts.aiPrompt,
+                  aiProfile: opts.aiProfile,
+                  aiModel: opts.aiModel,
+                  aiProviderId: opts.aiProviderId,
+                  aiOptions: opts.aiOptions,
                   aiCmd: opts.aiCmd,
                   attempt,
                   retryReason,
@@ -1163,6 +1131,15 @@ export async function runMerge(opts, deps) {
 
               if (aiRes && aiRes.t3ThreadLink) {
                 aiThreadLink = aiRes.t3ThreadLink;
+              }
+              if (aiRes && aiRes.aiBackend) {
+                usedAiResolver = aiRes.aiBackend;
+              }
+              if (aiRes && aiRes.aiProfile) {
+                aiProfile = aiRes.aiProfile;
+              }
+              if (aiRes && aiRes.aiModel) {
+                aiModel = aiRes.aiModel;
               }
 
               if (aiRes && aiRes.exitCode !== 0) {
@@ -1424,6 +1401,8 @@ export async function runMerge(opts, deps) {
         conflictFiles,
         aiResolver: usedAiResolver,
         ...(aiThreadLink ? { aiThreadLink } : {}),
+        ...(aiProfile ? { aiProfile } : {}),
+        ...(aiModel ? { aiModel } : {}),
         aiAttempts,
         pushed,
         sourceWorktreeRemoved,

@@ -177,3 +177,35 @@ test('analyzeWorkflowRequiredInputs skips hidden required fields', async () => {
   assert.equal(resCustom.missingNodeParams.length, 1);
   assert.equal(resCustom.missingNodeParams[0].field.key, 'aiCmd');
 });
+
+test('buildInitialParamValues preserves custom values on dynamic optionsCommand selects and mergeSelectOptions appends missing value', async () => {
+  const mod = await loadModule('src/param-visibility.ts');
+
+  const dynamicFields = [
+    {
+      key: 'aiProfile',
+      label: '模型档位',
+      type: 'select',
+      default: '',
+      options: [{ label: '默认', value: '' }],
+      optionsCommand: 'agent-cli profiles --format options',
+    },
+  ];
+
+  const initial = mod.buildInitialParamValues(dynamicFields, { aiProfile: 'custom-tier' });
+  assert.equal(initial.aiProfile, 'custom-tier');
+
+  const merged = mod.mergeSelectOptions(
+    dynamicFields[0].options,
+    [
+      { label: '默认', value: '' },
+      { label: '强推理', value: 'coding' },
+    ],
+    'custom-tier'
+  );
+  assert.deepEqual(merged, [
+    { label: '默认', value: '' },
+    { label: '强推理', value: 'coding' },
+    { label: 'custom-tier', value: 'custom-tier' },
+  ]);
+});

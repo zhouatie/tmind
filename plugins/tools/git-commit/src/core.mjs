@@ -9,7 +9,15 @@ export const EXIT_CODES = {
 };
 
 export const VALID_STAGE_MODES = new Set(['all', 'tracked', 'staged']);
-export const VALID_AI_PROVIDERS = new Set(['auto', 't3', 'claude', 'codex', 'custom', 'heuristic']);
+export const VALID_AI_PROVIDERS = new Set([
+  'agent',
+  'auto',
+  't3',
+  'claude',
+  'codex',
+  'custom',
+  'heuristic',
+]);
 export const VALID_STYLES = new Set(['conventional', 'concise', 'detailed']);
 export const VALID_LANGS = new Set(['auto', 'zh', 'en']);
 export const VALID_IF_CLEAN = new Set(['skip', 'fail']);
@@ -41,8 +49,12 @@ export function formatHelp() {
   --repo, --cwd, -C <dir>       可选：Git 仓库目录或其任意 worktree/子目录（默认当前目录）
   --stage <mode>                可选：暂存策略：all（默认，git add -A）| tracked（git add -u）| staged（仅提交已暂存）
   --message, -m <text>          可选：显式指定提交信息（填写后直接提交，不再自动生成）
-  --ai <provider>               可选：提交信息生成方式：t3 | auto（默认，优先 t3，其次 claude/codex，不可用时回退内置规则）
-                                      | claude | codex | custom | heuristic
+  --ai <provider>               可选：提交信息生成方式：agent | auto（默认，走统一 agent-cli，不可用时回退内置规则）
+                                      | t3 | claude | codex | custom | heuristic
+  --ai-profile <profile>        可选：统一 Agent 模型档位（如 fast / balanced / coding，留空走 agent-cli 默认）
+  --ai-model <model>            可选：临时指定模型（如 provider/model 或 claude:haiku，覆盖档位）
+  --ai-provider-id <id>         可选：显式指定 T3 Provider 实例 ID
+  --ai-option <k=v>             可选：透传给 agent-cli 的模型选项（可重复，如 effort=low）
   --ai-cmd <cmd>                可选：--ai custom 时执行的自定义命令（支持 GIT_COMMIT_* 环境变量，stdout 作为提交信息）
   --ai-prompt <text>            可选：追加给 AI 的补充说明（如需求背景、关联单号、风格偏好）
   --style <style>               可选：提交信息风格：conventional（默认）| concise | detailed
@@ -110,6 +122,10 @@ export function parseArgs(argv) {
     stage: 'all',
     message: '',
     ai: 'auto',
+    aiProfile: '',
+    aiModel: '',
+    aiProviderId: '',
+    aiOptions: [],
     aiCmd: '',
     aiPrompt: '',
     style: 'conventional',
@@ -166,6 +182,14 @@ export function parseArgs(argv) {
         );
       }
       opts.ai = val;
+    } else if (token === '--ai-profile') {
+      opts.aiProfile = nextValue().trim();
+    } else if (token === '--ai-model') {
+      opts.aiModel = nextValue().trim();
+    } else if (token === '--ai-provider-id' || token === '--ai-provider') {
+      opts.aiProviderId = nextValue().trim();
+    } else if (token === '--ai-option') {
+      opts.aiOptions.push(nextValue().trim());
     } else if (token === '--ai-cmd') {
       opts.aiCmd = nextValue().trim();
     } else if (token === '--ai-prompt') {
@@ -759,7 +783,7 @@ async function isBinaryAvailable(bin, deps) {
   return res.exitCode === 0;
 }
 
-export function parseT3JsonOutput(raw) {
+export function parseAgentJsonOutput(raw) {
   const trimmed = typeof raw === 'string' ? raw.trim() : '';
   if (!trimmed) return null;
 
@@ -786,69 +810,7 @@ export function parseT3JsonOutput(raw) {
     }
   }
 
-  if (trimmed.endsWith('}')) {
-    let idx = trimmed.lastIndexOf('\n{');
-    while (idx >= 0) {
-      const parsed = tryParse(trimmed.slice(idx + 1));
-      if (parsed) return parsed;
-      idx = trimmed.lastIndexOf('\n{', idx - 1);
-    }
-  }
-
   return null;
-}
-
-function pickNonEmptyString(...values) {
-  for (const val of values) {
-    if (typeof val === 'string' && val.trim()) {
-      return val.trim();
-    }
-  }
-  return '';
-}
-
-export function extractT3ReplyText(parsed) {
-  if (!parsed || typeof parsed !== 'object') {
-    return '';
-  }
-
-  const direct = pickNonEmptyString(
-    parsed.reply,
-    parsed.text,
-    parsed.message,
-    parsed.response,
-    parsed.result,
-    parsed.answer,
-    typeof parsed.output === 'string' ? parsed.output : ''
-  );
-  if (direct) {
-    return direct;
-  }
-
-  if (parsed.output && typeof parsed.output === 'object') {
-    const nested = pickNonEmptyString(
-      parsed.output.commitMessage,
-      parsed.output.message,
-      parsed.output.subject,
-      parsed.output.text
-    );
-    if (nested) {
-      return nested;
-    }
-  }
-
-  if (Array.isArray(parsed.messages)) {
-    for (let i = parsed.messages.length - 1; i >= 0; i -= 1) {
-      const msg = parsed.messages[i];
-      if (!msg || typeof msg !== 'object') continue;
-      if (msg.role === 'assistant') {
-        const text = pickNonEmptyString(msg.text, msg.content, msg.message);
-        if (text) return text;
-      }
-    }
-  }
-
-  return '';
 }
 
 export async function resolveAiProviderCandidates(requested, aiCmd, deps) {
@@ -862,19 +824,19 @@ export async function resolveAiProviderCandidates(requested, aiCmd, deps) {
     }
     return ['custom'];
   }
-  if (mode === 't3' || mode === 'claude' || mode === 'codex') {
-    const ok = await isBinaryAvailable(mode, deps);
+  if (mode === 'agent' || mode === 't3' || mode === 'claude' || mode === 'codex') {
+    const ok = await isBinaryAvailable('agent-cli', deps);
     if (!ok) {
-      throw new Error(`未检测到 AI CLI "${mode}"，请先安装或切换 --ai 选项`);
+      throw new Error(
+        '未检测到统一 Agent CLI "agent-cli"，请先安装：npm install -g ./plugins/tools/agent-cli'
+      );
     }
     return [mode];
   }
   if (mode === 'auto') {
     const candidates = [];
-    for (const candidate of ['t3', 'claude', 'codex']) {
-      if (await isBinaryAvailable(candidate, deps)) {
-        candidates.push(candidate);
-      }
+    if (await isBinaryAvailable('agent-cli', deps)) {
+      candidates.push('agent');
     }
     candidates.push('heuristic');
     return candidates;
@@ -894,29 +856,38 @@ async function invokeAiMessageGenerator(provider, ctx, deps) {
   const baseEnv = { ...process.env };
   delete baseEnv.CLAUDECODE;
 
-  if (provider === 't3') {
-    // Ensure worktree directory is registered in T3 Code (best-effort)
-    await deps
-      .execCmd('t3', ['project', 'add', ctx.worktreeRoot], {
-        cwd: ctx.worktreeRoot,
-        env: baseEnv,
-        allowNonZero: true,
-      })
-      .catch(() => {});
-
+  if (provider === 'agent' || provider === 't3' || provider === 'claude' || provider === 'codex') {
     const scopeLabel = ctx.branch || path.basename(ctx.worktreeRoot) || 'repo';
     const title = `生成提交信息: ${scopeLabel}`;
     const args = [
-      'thread',
-      'start',
-      '--wait',
-      '--json',
+      'run',
+      '--caller',
+      'git-commit',
+      '--mode',
+      'text',
+      '--cwd',
+      ctx.worktreeRoot,
       '--title',
       title,
-      ctx.worktreeRoot,
-      '-',
+      '--json',
     ];
-    const res = await deps.execCmd('t3', args, {
+    if (provider !== 'agent') {
+      args.push('--backend', provider);
+    }
+    if (ctx.aiProfile) {
+      args.push('--profile', ctx.aiProfile);
+    }
+    if (ctx.aiProviderId) {
+      args.push('--provider', ctx.aiProviderId);
+    }
+    if (ctx.aiModel) {
+      args.push('--model', ctx.aiModel);
+    }
+    for (const opt of ctx.aiOptions || []) {
+      if (opt) args.push('--option', opt);
+    }
+
+    const res = await deps.execCmd('agent-cli', args, {
       cwd: ctx.worktreeRoot,
       env: baseEnv,
       input: prompt,
@@ -924,94 +895,40 @@ async function invokeAiMessageGenerator(provider, ctx, deps) {
       allowNonZero: true,
     });
 
-    const parsed = parseT3JsonOutput(res?.stdout);
-    const thread =
-      parsed?.thread && typeof parsed.thread === 'object' ? parsed.thread : null;
-    const t3ThreadLink = pickNonEmptyString(parsed?.link, thread?.link);
-    const t3ThreadId = pickNonEmptyString(
-      parsed?.threadId,
-      parsed?.id,
-      thread?.threadId,
-      thread?.id
-    );
-    const reply = extractT3ReplyText(parsed);
+    const parsed = parseAgentJsonOutput(res?.stdout);
+    const reply = typeof parsed?.reply === 'string' ? parsed.reply.trim() : '';
+    const t3ThreadLink = typeof parsed?.threadLink === 'string' ? parsed.threadLink.trim() : '';
+    const t3ThreadId = typeof parsed?.threadId === 'string' ? parsed.threadId.trim() : '';
+    const aiProfile = typeof parsed?.profile === 'string' ? parsed.profile.trim() : '';
+    const aiModel = typeof parsed?.model === 'string' ? parsed.model.trim() : '';
+    const aiBackend = typeof parsed?.backend === 'string' ? parsed.backend.trim() : '';
 
     if (t3ThreadLink) {
-      log(`[git-commit] T3 会话: ${t3ThreadLink}`);
+      log(`[git-commit] Agent 会话: ${t3ThreadLink}`);
     }
-    if (res?.exitCode === 2) {
-      log('[git-commit] T3 返回等待输入状态（退出码 2），尝试提取已生成的提交信息...');
+    if (aiProfile || aiModel) {
+      log(
+        `[git-commit] Agent 配置: backend=${aiBackend || provider} profile=${aiProfile || 'default'}${aiModel ? ` model=${aiModel}` : ''}`
+      );
+    }
+    if (res?.exitCode === 2 && reply) {
+      log('[git-commit] Agent 返回等待输入状态（退出码 2），尝试提取已生成的提交信息...');
     }
 
-    const errorText = pickNonEmptyString(
-      parsed?.error,
-      typeof parsed?.error === 'object' ? parsed?.error?.message : ''
-    );
     const effectiveExitCode = res?.exitCode === 2 && reply ? 0 : res?.exitCode ?? 1;
+    const errorText = (typeof parsed?.error === 'string' && parsed.error.trim()) || res?.stderr || '';
+
     return {
       ...res,
       exitCode: effectiveExitCode,
       stdout: reply || (parsed ? '' : res?.stdout || ''),
-      stderr: res?.stderr || errorText || '',
+      stderr: errorText,
       ...(t3ThreadLink ? { t3ThreadLink } : {}),
       ...(t3ThreadId ? { t3ThreadId } : {}),
+      ...(aiProfile ? { aiProfile } : {}),
+      ...(aiModel ? { aiModel } : {}),
+      ...(aiBackend ? { aiBackend } : {}),
     };
-  }
-
-  if (provider === 'claude') {
-    const args = [
-      '-p',
-      '--tools',
-      '',
-      '--no-session-persistence',
-      '--output-format',
-      'text',
-    ];
-    return deps.execCmd('claude', args, {
-      cwd: ctx.worktreeRoot,
-      env: baseEnv,
-      input: prompt,
-      allowNonZero: true,
-    });
-  }
-
-  if (provider === 'codex') {
-    const outFile = path.join(
-      os.tmpdir(),
-      `git-commit-codex-${process.pid}-${Date.now()}.txt`
-    );
-    const args = [
-      'exec',
-      '-C',
-      ctx.worktreeRoot,
-      '--sandbox',
-      'read-only',
-      '--ephemeral',
-      '-o',
-      outFile,
-      '-',
-    ];
-    try {
-      const res = await deps.execCmd('codex', args, {
-        cwd: ctx.worktreeRoot,
-        env: baseEnv,
-        input: prompt,
-        allowNonZero: true,
-      });
-      if (fsImpl.existsSync(outFile)) {
-        const lastMsg = fsImpl.readFileSync(outFile, 'utf-8').trim();
-        if (lastMsg) {
-          return { ...res, stdout: lastMsg };
-        }
-      }
-      return res;
-    } finally {
-      try {
-        fsImpl.rmSync(outFile, { force: true });
-      } catch {
-        // ignore cleanup error
-      }
-    }
   }
 
   if (provider === 'custom') {
@@ -1094,9 +1011,11 @@ async function generateCommitMessage(opts, ctx, deps, log) {
       }
       return {
         message: cleaned,
-        source: provider,
+        source: res.aiBackend || provider,
         ...(res.t3ThreadLink ? { aiThreadLink: res.t3ThreadLink } : {}),
         ...(res.t3ThreadId ? { aiThreadId: res.t3ThreadId } : {}),
+        ...(res.aiProfile ? { aiProfile: res.aiProfile } : {}),
+        ...(res.aiModel ? { aiModel: res.aiModel } : {}),
       };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1242,6 +1161,8 @@ export async function runCommit(opts, deps) {
     source: messageSource,
     aiThreadLink,
     aiThreadId,
+    aiProfile,
+    aiModel,
   } = await generateCommitMessage(
     opts,
     {
@@ -1250,6 +1171,10 @@ export async function runCommit(opts, deps) {
       branch,
       style: opts.style,
       lang: effectiveLang,
+      aiProfile: opts.aiProfile,
+      aiModel: opts.aiModel,
+      aiProviderId: opts.aiProviderId,
+      aiOptions: opts.aiOptions,
       aiCmd: opts.aiCmd,
       aiPrompt: opts.aiPrompt,
       recentCommits,
@@ -1281,6 +1206,8 @@ export async function runCommit(opts, deps) {
         messageSource,
         ...(aiThreadLink ? { aiThreadLink } : {}),
         ...(aiThreadId ? { aiThreadId } : {}),
+        ...(aiProfile ? { aiProfile } : {}),
+        ...(aiModel ? { aiModel } : {}),
         stage: opts.stage,
         filesChanged: changeCtx.files.length,
         files: changeCtx.files.map((f) => f.path),
@@ -1331,6 +1258,8 @@ export async function runCommit(opts, deps) {
       messageSource,
       ...(aiThreadLink ? { aiThreadLink } : {}),
       ...(aiThreadId ? { aiThreadId } : {}),
+      ...(aiProfile ? { aiProfile } : {}),
+      ...(aiModel ? { aiModel } : {}),
       stage: opts.stage,
       filesChanged: changeCtx.files.length,
       files: changeCtx.files.map((f) => f.path),

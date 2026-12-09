@@ -1,0 +1,15 @@
+{
+  "name": "agent-cli",
+  "version": "0.1.0",
+  "description": "Unified standalone CLI for invoking AI agents (T3 Code, Claude Code, Codex, custom) with centralized model profiles.",
+  "type": "module",
+  "bin": {
+    "agent-cli": "./bin/agent-cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

@@ -1,7 +1,7 @@
 {
   "id": "git-merge",
   "name": "Git 合并主干",
-  "description": "将开发分支合并到主干，遇冲突调用 T3 Code 自动解决，完成后可清理开发分支与 Worktree",
+  "description": "将开发分支合并到主干，遇冲突调用统一 Agent 自动解决，支持模型档位配置，完成后可清理开发分支与 Worktree",
   "category": "工作区",
   "icon": "hierarchy",
   "mode": "oneshot",
@@ -11,6 +11,7 @@
     "branch": "{{output.json.targetBranch}}",
     "repoRoot": "{{output.json.repoRoot}}"
   },
+  "externalUrl": "{{output.json.aiThreadLink}}",
   "titleTemplate": "{{output.json.sourceBranch || params.sourceBranch || context.branch || '当前分支'}} → {{output.json.targetBranch || params.targetBranch || '主干'}}",
   "params": [
     {
@@ -32,10 +33,14 @@
       "label": "冲突处理",
       "type": "select",
       "required": false,
-      "default": "t3",
+      "default": "agent",
       "options": [
         {
-          "label": "T3 Code 自动解决",
+          "label": "AI 自动解决（统一 Agent）",
+          "value": "agent"
+        },
+        {
+          "label": "T3 Code",
           "value": "t3"
         },
         {
@@ -77,6 +82,56 @@
         {
           "label": "保留开发分支",
           "value": "keep"
+        }
+      ]
+    },
+    {
+      "key": "aiProfile",
+      "label": "模型档位",
+      "type": "select",
+      "required": false,
+      "default": "",
+      "advanced": true,
+      "visibleWhen": {
+        "field": "aiProvider",
+        "in": ["agent", "t3"]
+      },
+      "optionsCommand": "agent-cli profiles --format options --caller git-merge",
+      "options": [
+        {
+          "label": "默认（coding）",
+          "value": ""
+        },
+        {
+          "label": "强推理（coding）",
+          "value": "coding"
+        },
+        {
+          "label": "均衡（balanced）",
+          "value": "balanced"
+        },
+        {
+          "label": "轻量快速（fast）",
+          "value": "fast"
+        }
+      ]
+    },
+    {
+      "key": "aiModel",
+      "label": "指定模型",
+      "type": "select",
+      "required": false,
+      "default": "",
+      "advanced": true,
+      "visibleWhen": {
+        "field": "aiProvider",
+        "in": ["agent", "t3"]
+      },
+      "optionsCommand": "agent-cli models --format options --include-empty",
+      "options": [
+        {
+          "label": "跟随档位默认",
+          "value": ""
         }
       ]
     },
@@ -147,7 +202,95 @@
       "advanced": true
     }
   ],
-  "command": "REPO_DIR={{shell:params.repoPath || shell:context.cwd}}; [ -n \"$REPO_DIR\" ] || REPO_DIR=\"$PWD\"; set -- merge --repo \"$REPO_DIR\"; if [ -z {{shell:params.repoPath}} ] && [ -n {{shell:context.repoRoot}} ]; then set -- \"$@\" --repo-root {{shell:context.repoRoot}}; fi; if [ -n {{shell:params.sourceBranch}} ]; then set -- \"$@\" --source {{shell:params.sourceBranch}}; elif [ -z {{shell:params.repoPath}} ] && [ -n {{shell:context.branch}} ]; then set -- \"$@\" --source {{shell:context.branch}}; fi; if [ -n {{shell:params.targetBranch}} ]; then set -- \"$@\" --target {{shell:params.targetBranch}}; fi; if [ -n {{shell:params.strategy}} ]; then set -- \"$@\" --strategy {{shell:params.strategy}}; fi; if [ -n {{shell:params.aiProvider}} ]; then set -- \"$@\" --ai {{shell:params.aiProvider}}; fi; if [ {{shell:params.aiProvider}} = \"custom\" ] && [ -n {{shell:params.aiCmd}} ]; then set -- \"$@\" --ai-cmd {{shell:params.aiCmd}}; fi; if [ {{shell:params.aiProvider}} != \"none\" ] && [ -n {{shell:params.aiPrompt}} ]; then set -- \"$@\" --ai-prompt {{shell:params.aiPrompt}}; fi; if [ -n {{shell:params.deleteSource}} ]; then set -- \"$@\" --delete-source {{shell:params.deleteSource}}; fi; if [ {{shell:params.pullTarget}} = \"true\" ]; then set -- \"$@\" --pull-target; fi; if [ {{shell:params.push}} = \"true\" ]; then set -- \"$@\" --push; fi; if [ -n {{shell:params.message}} ]; then set -- \"$@\" --message {{shell:params.message}}; fi; git-merge-cli \"$@\"",
+  "command": "REPO_DIR={{shell:params.repoPath || shell:context.cwd}}; [ -n \"$REPO_DIR\" ] || REPO_DIR=\"$PWD\"; set -- merge --repo \"$REPO_DIR\"; if [ -z {{shell:params.repoPath}} ] && [ -n {{shell:context.repoRoot}} ]; then set -- \"$@\" --repo-root {{shell:context.repoRoot}}; fi; if [ -n {{shell:params.sourceBranch}} ]; then set -- \"$@\" --source {{shell:params.sourceBranch}}; elif [ -z {{shell:params.repoPath}} ] && [ -n {{shell:context.branch}} ]; then set -- \"$@\" --source {{shell:context.branch}}; fi; if [ -n {{shell:params.targetBranch}} ]; then set -- \"$@\" --target {{shell:params.targetBranch}}; fi; if [ -n {{shell:params.strategy}} ]; then set -- \"$@\" --strategy {{shell:params.strategy}}; fi; if [ -n {{shell:params.aiProvider}} ]; then set -- \"$@\" --ai {{shell:params.aiProvider}}; fi; if [ {{shell:params.aiProvider}} = \"custom\" ] && [ -n {{shell:params.aiCmd}} ]; then set -- \"$@\" --ai-cmd {{shell:params.aiCmd}}; fi; if [ -n {{shell:params.aiProfile}} ] && [ {{shell:params.aiProvider}} != \"none\" ] && [ {{shell:params.aiProvider}} != \"custom\" ]; then set -- \"$@\" --ai-profile {{shell:params.aiProfile}}; fi; if [ -n {{shell:params.aiModel}} ] && [ {{shell:params.aiProvider}} != \"none\" ] && [ {{shell:params.aiProvider}} != \"custom\" ]; then set -- \"$@\" --ai-model {{shell:params.aiModel}}; fi; if [ {{shell:params.aiProvider}} != \"none\" ] && [ -n {{shell:params.aiPrompt}} ]; then set -- \"$@\" --ai-prompt {{shell:params.aiPrompt}}; fi; if [ -n {{shell:params.deleteSource}} ]; then set -- \"$@\" --delete-source {{shell:params.deleteSource}}; fi; if [ {{shell:params.pullTarget}} = \"true\" ]; then set -- \"$@\" --pull-target; fi; if [ {{shell:params.push}} = \"true\" ]; then set -- \"$@\" --push; fi; if [ -n {{shell:params.message}} ]; then set -- \"$@\" --message {{shell:params.message}}; fi; git-merge-cli \"$@\"",
   "checkCommand": "which git-merge-cli && which git",
-  "installCommand": "if [ -d ./plugins/tools/git-merge ]; then npm install -g ./plugins/tools/git-merge; else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/git-merge' >&2; exit 1; fi"
+  "installCommand": "if [ -d ./plugins/tools/git-merge ]; then npm install -g ./plugins/tools/git-merge && (which agent-cli >/dev/null 2>&1 || [ ! -d ./plugins/tools/agent-cli ] || npm install -g ./plugins/tools/agent-cli); else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/git-merge ./plugins/tools/agent-cli' >&2; exit 1; fi",
+  "configure": {
+    "title": "统一 Agent 模型配置",
+    "readCommand": "agent-cli config read-form",
+    "saveCommand": "agent-cli config write-form --coding-model {{shell:params.codingModel}} --coding-level {{shell:params.codingLevel}} --balanced-model {{shell:params.balancedModel}} --balanced-level {{shell:params.balancedLevel}} --fast-model {{shell:params.fastModel}} --fast-level {{shell:params.fastLevel}}",
+    "params": [
+      {
+        "key": "codingModel",
+        "label": "强推理模型 (coding)",
+        "type": "select",
+        "default": "",
+        "options": [
+          {
+            "label": "跟随默认模型",
+            "value": ""
+          }
+        ],
+        "optionsCommand": "agent-cli models --format options --include-empty --empty-label '跟随默认模型'"
+      },
+      {
+        "key": "balancedModel",
+        "label": "均衡模型 (balanced)",
+        "type": "select",
+        "default": "",
+        "options": [
+          {
+            "label": "跟随默认模型",
+            "value": ""
+          }
+        ],
+        "optionsCommand": "agent-cli models --format options --include-empty --empty-label '跟随默认模型'"
+      },
+      {
+        "key": "fastModel",
+        "label": "轻量模型 (fast)",
+        "type": "select",
+        "default": "",
+        "options": [
+          {
+            "label": "跟随默认模型",
+            "value": ""
+          }
+        ],
+        "optionsCommand": "agent-cli models --format options --include-empty --empty-label '跟随默认模型'"
+      },
+      {
+        "key": "codingLevel",
+        "label": "coding 推理强度",
+        "type": "select",
+        "default": "",
+        "advanced": true,
+        "options": [
+          { "label": "默认", "value": "" },
+          { "label": "low", "value": "low" },
+          { "label": "medium", "value": "medium" },
+          { "label": "high", "value": "high" },
+          { "label": "xhigh", "value": "xhigh" }
+        ]
+      },
+      {
+        "key": "balancedLevel",
+        "label": "balanced 推理强度",
+        "type": "select",
+        "default": "",
+        "advanced": true,
+        "options": [
+          { "label": "默认", "value": "" },
+          { "label": "low", "value": "low" },
+          { "label": "medium", "value": "medium" },
+          { "label": "high", "value": "high" },
+          { "label": "xhigh", "value": "xhigh" }
+        ]
+      },
+      {
+        "key": "fastLevel",
+        "label": "fast 推理强度",
+        "type": "select",
+        "default": "",
+        "advanced": true,
+        "options": [
+          { "label": "默认", "value": "" },
+          { "label": "low", "value": "low" },
+          { "label": "medium", "value": "medium" },
+          { "label": "high", "value": "high" },
+          { "label": "xhigh", "value": "xhigh" }
+        ]
+      }
+    ]
+  }
 }

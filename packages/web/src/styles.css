@@ -1460,6 +1460,12 @@ button {
   margin-bottom: 24px;
 }
 
+.modal-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .modal-title {
   font-size: 18px;
   font-weight: 600;

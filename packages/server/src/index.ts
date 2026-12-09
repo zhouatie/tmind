@@ -434,6 +434,71 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     return c.json(result, result.ok ? 200 : 500);
   });
 
+  app.post('/api/tools/:id/options', async (c) => {
+    const id = c.req.param('id');
+    const tool = await registry.getTool(id);
+    if (!tool) {
+      return c.json({ error: `Tool not found: ${id}` }, 404);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      scope?: 'params' | 'configure';
+      context?: Record<string, string>;
+    };
+    const scope = body.scope === 'configure' ? 'configure' : 'params';
+    const context =
+      body.context && typeof body.context === 'object' && !Array.isArray(body.context)
+        ? Object.fromEntries(
+            Object.entries(body.context).map(([k, v]) => [k, String(v ?? '')])
+          )
+        : {};
+    const optionsByKey = await registry.resolveParamOptions(tool.manifest, { scope, context });
+    return c.json({ optionsByKey });
+  });
+
+  app.get('/api/tools/:id/config', async (c) => {
+    const id = c.req.param('id');
+    const tool = await registry.getTool(id);
+    if (!tool) {
+      return c.json({ error: `Tool not found: ${id}` }, 404);
+    }
+    if (!tool.manifest.configure) {
+      return c.json({ error: `Tool "${id}" does not support configuration` }, 400);
+    }
+    const data = await registry.readToolConfig(tool.manifest);
+    return c.json(data);
+  });
+
+  app.post('/api/tools/:id/config', async (c) => {
+    const id = c.req.param('id');
+    const tool = await registry.getTool(id);
+    if (!tool) {
+      return c.json({ error: `Tool not found: ${id}` }, 404);
+    }
+    if (!tool.manifest.configure) {
+      return c.json({ error: `Tool "${id}" does not support configuration` }, 400);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      params?: Record<string, unknown>;
+    };
+    const params =
+      body.params && typeof body.params === 'object' && !Array.isArray(body.params)
+        ? body.params
+        : {};
+    const result = await registry.saveToolConfig(tool.manifest, params);
+    if (!result.ok) {
+      return c.json(
+        {
+          ok: false,
+          error: result.output || `Save config failed (exit code ${result.exitCode})`,
+          output: result.output,
+        },
+        500
+      );
+    }
+    broadcast({ type: 'tools:updated' });
+    return c.json({ ok: true, output: result.output });
+  });
+
   app.delete('/api/tools/:id', (c) => {
     const id = c.req.param('id');
     const removed = registry.removeTool(id);

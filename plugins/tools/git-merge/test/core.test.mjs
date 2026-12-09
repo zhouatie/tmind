@@ -8,8 +8,8 @@ import { fileURLToPath } from 'node:url';
 import {
   buildConflictPrompt,
   hasConflictMarkersInContent,
+  parseAgentJsonOutput,
   parseArgs,
-  parseT3JsonOutput,
   resolveAiProvider,
   runMerge,
 } from '../src/core.mjs';
@@ -144,8 +144,20 @@ test('parseArgs parses options, defaults, inline values, and rejects invalid inp
   assert.equal(o.maxAiRetries, 3);
   assert.equal(o.abortOnFail, false);
 
-  const t3Opt = parseArgs(['--ai', 't3']);
+  const t3Opt = parseArgs([
+    '--ai',
+    't3',
+    '--ai-profile',
+    'coding',
+    '--ai-model',
+    'antigravity_2/gemini-4-neon',
+    '--ai-option',
+    'effort=high',
+  ]);
   assert.equal(t3Opt.ai, 't3');
+  assert.equal(t3Opt.aiProfile, 'coding');
+  assert.equal(t3Opt.aiModel, 'antigravity_2/gemini-4-neon');
+  assert.deepEqual(t3Opt.aiOptions, ['effort=high']);
 
   const keep = parseArgs(['--keep-branch']);
   assert.equal(keep.deleteSource, 'keep');
@@ -173,38 +185,35 @@ test('hasConflictMarkersInContent detects standard and diff3 markers and skips b
   assert.equal(hasConflictMarkersInContent(bin), false);
 });
 
-test('resolveAiProvider respects priority and validates custom/missing binaries', async () => {
+test('resolveAiProvider delegates AI modes to agent-cli and validates custom/missing CLI', async () => {
   assert.equal(await resolveAiProvider('none', '', {}), 'none');
   assert.equal(await resolveAiProvider('custom', 'my-cmd', {}), 'custom');
   await assert.rejects(() => resolveAiProvider('custom', '', {}), /--ai-cmd/);
 
-  const allDeps = {
-    checkBinary: async (bin) => bin === 't3' || bin === 'claude' || bin === 'codex',
+  const agentDeps = {
+    checkBinary: async (bin) => bin === 'agent-cli',
   };
-  assert.equal(await resolveAiProvider('auto', '', allDeps), 't3');
-  assert.equal(await resolveAiProvider('t3', '', allDeps), 't3');
+  assert.equal(await resolveAiProvider('auto', '', agentDeps), 'agent');
+  assert.equal(await resolveAiProvider('agent', '', agentDeps), 'agent');
+  assert.equal(await resolveAiProvider('t3', '', agentDeps), 't3');
+  assert.equal(await resolveAiProvider('claude', '', agentDeps), 'claude');
+  assert.equal(await resolveAiProvider('codex', '', agentDeps), 'codex');
 
-  const claudeAndCodex = { checkBinary: async (bin) => bin === 'claude' || bin === 'codex' };
-  assert.equal(await resolveAiProvider('auto', '', claudeAndCodex), 'claude');
-  await assert.rejects(() => resolveAiProvider('t3', '', claudeAndCodex), /"t3"/);
-
-  const onlyCodex = { checkBinary: async (bin) => bin === 'codex' };
-  assert.equal(await resolveAiProvider('auto', '', onlyCodex), 'codex');
-
-  const neither = { checkBinary: async () => false };
-  await assert.rejects(() => resolveAiProvider('auto', '', neither), /未检测到可用的 AI CLI/);
+  const missing = { checkBinary: async () => false };
+  await assert.rejects(() => resolveAiProvider('auto', '', missing), /agent-cli/);
+  await assert.rejects(() => resolveAiProvider('t3', '', missing), /agent-cli/);
 });
 
-test('parseT3JsonOutput parses direct and trailing JSON output', () => {
-  assert.deepEqual(parseT3JsonOutput('{"threadId":"th_1","link":"t3://th_1"}'), {
+test('parseAgentJsonOutput parses direct and trailing JSON output', () => {
+  assert.deepEqual(parseAgentJsonOutput('{"threadId":"th_1","threadLink":"t3://th_1"}'), {
     threadId: 'th_1',
-    link: 't3://th_1',
+    threadLink: 't3://th_1',
   });
   assert.deepEqual(
-    parseT3JsonOutput('some log line\n{"threadId":"th_2","reply":"done"}\n'),
+    parseAgentJsonOutput('some log line\n{"threadId":"th_2","reply":"done"}\n'),
     { threadId: 'th_2', reply: 'done' }
   );
-  assert.equal(parseT3JsonOutput('plain text'), null);
+  assert.equal(parseAgentJsonOutput('plain text'), null);
 });
 
 test('buildConflictPrompt includes files, commits, custom prompt, and retry reason', () => {
@@ -699,7 +708,7 @@ test('handles already-merged branch and supports --delete-source keep', async ()
   }
 });
 
-test('resolves merge conflict via t3 provider and exposes thread link', async () => {
+test('resolves merge conflict via agent-cli with profile/model and exposes thread link', async () => {
   const tmp = makeTempDir();
   try {
     const repo = initGitRepo(tmp);
@@ -714,25 +723,33 @@ test('resolves merge conflict via t3 provider and exposes thread link', async ()
     gitSync(wt, ['add', 'app.txt']);
     gitSync(wt, ['commit', '-m', 'feat edit']);
 
-    const t3Calls = [];
+    const agentCalls = [];
     const logs = [];
     const res = await runMerge(
-      { repo: wt, ai: 't3', deleteSource: 'local' },
+      {
+        repo: wt,
+        ai: 'agent',
+        aiProfile: 'coding',
+        aiModel: 'antigravity_2/gemini-4-neon',
+        deleteSource: 'local',
+      },
       {
         execGit: execGitAsync,
-        checkBinary: async (bin) => bin === 't3',
+        checkBinary: async (bin) => bin === 'agent-cli',
         execCmd: async (bin, args, options) => {
-          t3Calls.push({ bin, args, cwd: options.cwd, input: options.input });
-          if (args[0] === 'project' && args[1] === 'add') {
-            return { stdout: '', stderr: '', exitCode: 0 };
-          }
-          if (args[0] === 'thread' && args[1] === 'start') {
+          agentCalls.push({ bin, args, cwd: options.cwd, input: options.input });
+          if (bin === 'agent-cli' && args[0] === 'run') {
             fs.writeFileSync(path.join(options.cwd, 'app.txt'), 'merged-by-t3\n', 'utf-8');
             gitSync(options.cwd, ['add', 'app.txt']);
             return {
               stdout: JSON.stringify({
+                ok: true,
+                exitCode: 0,
+                backend: 't3',
+                profile: 'coding',
+                model: 'gemini-4-neon',
                 threadId: 'th_merge_1',
-                link: 't3://thread/th_merge_1',
+                threadLink: 't3://thread/th_merge_1',
                 reply: 'Resolved app.txt conflict',
               }),
               stderr: '',
@@ -750,17 +767,25 @@ test('resolves merge conflict via t3 provider and exposes thread link', async ()
     assert.equal(res.hadConflicts, true);
     assert.equal(res.aiResolver, 't3');
     assert.equal(res.aiThreadLink, 't3://thread/th_merge_1');
+    assert.equal(res.aiProfile, 'coding');
+    assert.equal(res.aiModel, 'gemini-4-neon');
     assert.equal(res.sourceBranchDeleted, true);
     assert.equal(res.sourceWorktreeRemoved, true);
     assert.equal(fs.readFileSync(path.join(repo, 'app.txt'), 'utf-8'), 'merged-by-t3\n');
 
-    assert.equal(t3Calls.length, 2);
-    assert.deepEqual(t3Calls[0].args, ['project', 'add', repo]);
-    assert.equal(t3Calls[1].bin, 't3');
-    assert.ok(t3Calls[1].args.includes('--wait'));
-    assert.ok(t3Calls[1].args.includes('--json'));
-    assert.match(t3Calls[1].input, /feat\/t3/);
-    assert.match(t3Calls[1].input, /不要向用户提问或等待确认/);
+    assert.equal(agentCalls.length, 1);
+    assert.equal(agentCalls[0].bin, 'agent-cli');
+    assert.ok(agentCalls[0].args.includes('--caller'));
+    assert.ok(agentCalls[0].args.includes('git-merge'));
+    assert.ok(agentCalls[0].args.includes('--mode'));
+    assert.ok(agentCalls[0].args.includes('edit'));
+    assert.ok(agentCalls[0].args.includes('--profile'));
+    assert.ok(agentCalls[0].args.includes('coding'));
+    assert.ok(agentCalls[0].args.includes('--model'));
+    assert.ok(agentCalls[0].args.includes('antigravity_2/gemini-4-neon'));
+    assert.ok(agentCalls[0].args.includes('--json'));
+    assert.match(agentCalls[0].input, /feat\/t3/);
+    assert.match(agentCalls[0].input, /不要向用户提问或等待确认/);
     assert.ok(logs.some((l) => l.includes('t3://thread/th_merge_1')));
   } finally {
     removeTempDir(tmp);

@@ -7,6 +7,7 @@ import type {
   NodeRuntimeState,
   TemplateDocument,
   ToolParamField,
+  ToolParamOption,
   WorkflowDocument,
   WorkflowNode,
   WorkflowRun,
@@ -71,6 +72,30 @@ export const api = {
   installToolCli(id: string): Promise<{ ok: boolean; output: string }> {
     return request(`/api/tools/${encodeURIComponent(id)}/install-cli`, {
       method: 'POST',
+    });
+  },
+  getToolParamOptions(
+    id: string,
+    payload: { scope?: 'params' | 'configure'; context?: Record<string, string> } = {}
+  ): Promise<{ optionsByKey: Record<string, ToolParamOption[]> }> {
+    return request(`/api/tools/${encodeURIComponent(id)}/options`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  getToolConfig(id: string): Promise<{
+    values: Record<string, unknown>;
+    optionsByKey: Record<string, ToolParamOption[]>;
+  }> {
+    return request(`/api/tools/${encodeURIComponent(id)}/config`);
+  },
+  saveToolConfig(
+    id: string,
+    params: Record<string, unknown>
+  ): Promise<{ ok: boolean; output?: string }> {
+    return request(`/api/tools/${encodeURIComponent(id)}/config`, {
+      method: 'POST',
+      body: JSON.stringify({ params }),
     });
   },
   removeTool(id: string): Promise<{ ok: boolean }> {

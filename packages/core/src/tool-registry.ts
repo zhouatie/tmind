@@ -3,7 +3,15 @@ import path from 'node:path';
 import { exec, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
 import { ensureDir, getGlobalToolsDir, getLocalToolsDir } from './paths.js';
-import type { InstalledTool, ToolManifest, WorkflowNode } from './types.js';
+import { parseOutputJson, renderTemplate } from './template.js';
+import type {
+  InstalledTool,
+  ToolConfigureConfig,
+  ToolManifest,
+  ToolParamField,
+  ToolParamOption,
+  WorkflowNode,
+} from './types.js';
 
 const execAsync = promisify(exec);
 
@@ -101,6 +109,32 @@ export function validateToolManifest(raw: unknown): ToolManifest {
       )
     : undefined;
 
+  let configure: ToolConfigureConfig | undefined;
+  if (obj.configure !== undefined) {
+    if (!obj.configure || typeof obj.configure !== 'object' || Array.isArray(obj.configure)) {
+      throw new Error(`Tool "${obj.id}" "configure" must be an object`);
+    }
+    const rawCfg = obj.configure as Record<string, unknown>;
+    if (typeof rawCfg.saveCommand !== 'string' || !rawCfg.saveCommand.trim()) {
+      throw new Error(`Tool "${obj.id}" "configure" requires a non-empty "saveCommand"`);
+    }
+    if (!Array.isArray(rawCfg.params) || rawCfg.params.length === 0) {
+      throw new Error(`Tool "${obj.id}" "configure" requires a non-empty "params" array`);
+    }
+    configure = {
+      title:
+        typeof rawCfg.title === 'string' && rawCfg.title.trim()
+          ? rawCfg.title.trim()
+          : undefined,
+      params: rawCfg.params as ToolParamField[],
+      readCommand:
+        typeof rawCfg.readCommand === 'string' && rawCfg.readCommand.trim()
+          ? rawCfg.readCommand
+          : undefined,
+      saveCommand: rawCfg.saveCommand,
+    };
+  }
+
   return {
     id: obj.id.trim(),
     name: obj.name.trim(),
@@ -135,6 +169,7 @@ export function validateToolManifest(raw: unknown): ToolManifest {
     readyTimeoutMs: typeof obj.readyTimeoutMs === 'number' ? obj.readyTimeoutMs : undefined,
     checkCommand: typeof obj.checkCommand === 'string' ? obj.checkCommand : undefined,
     installCommand: typeof obj.installCommand === 'string' ? obj.installCommand : undefined,
+    configure,
   };
 }
 
@@ -306,6 +341,208 @@ export class ToolRegistry {
 
       child.on('close', (code) => {
         resolve({ ok: code === 0, exitCode: code, output });
+      });
+    });
+  }
+
+  private async runOptionsCommand(renderedCommand: string): Promise<ToolParamOption[] | null> {
+    const shell = process.env.SHELL || '/bin/zsh';
+    try {
+      const { stdout } = await execAsync(renderedCommand, {
+        shell,
+        cwd: this.workspaceCwd,
+        timeout: 8000,
+        maxBuffer: 2 * 1024 * 1024,
+        env: process.env,
+      });
+      const parsed = parseOutputJson(stdout);
+      const rawList = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === 'object' && Array.isArray((parsed as { options?: unknown }).options)
+          ? (parsed as { options: unknown[] }).options
+          : null;
+      if (!rawList) {
+        return null;
+      }
+      const options: ToolParamOption[] = [];
+      const seen = new Set<string>();
+      for (const item of rawList) {
+        if (typeof item === 'string') {
+          if (seen.has(item)) continue;
+          seen.add(item);
+          options.push({ label: item, value: item });
+          continue;
+        }
+        if (!item || typeof item !== 'object') continue;
+        const obj = item as { label?: unknown; value?: unknown };
+        if (typeof obj.value !== 'string') continue;
+        if (seen.has(obj.value)) continue;
+        seen.add(obj.value);
+        const label =
+          typeof obj.label === 'string' && obj.label.trim() ? obj.label.trim() : obj.value;
+        options.push({ label, value: obj.value });
+      }
+      return options.length > 0 ? options : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async resolveParamOptions(
+    manifest: ToolManifest,
+    options: { scope?: 'params' | 'configure'; context?: Record<string, string> } = {}
+  ): Promise<Record<string, ToolParamOption[]>> {
+    const scope = options.scope || 'params';
+    const fields = scope === 'configure' ? manifest.configure?.params || [] : manifest.params || [];
+    const context = options.context || {};
+
+    const commandByFieldKey = new Map<string, string>();
+    const uniqueCommands = new Set<string>();
+
+    for (const field of fields) {
+      if (!field.optionsCommand?.trim()) continue;
+      const rendered = renderTemplate(field.optionsCommand, {
+        params: {},
+        context,
+        parent: { output: '', outputFile: '' },
+        node: { id: manifest.id, title: manifest.name },
+      }).trim();
+      if (!rendered) continue;
+      commandByFieldKey.set(field.key, rendered);
+      uniqueCommands.add(rendered);
+    }
+
+    if (uniqueCommands.size === 0) {
+      return {};
+    }
+
+    const resultsByCommand = new Map<string, ToolParamOption[] | null>();
+    await Promise.all(
+      Array.from(uniqueCommands).map(async (cmd) => {
+        const list = await this.runOptionsCommand(cmd);
+        resultsByCommand.set(cmd, list);
+      })
+    );
+
+    const optionsByKey: Record<string, ToolParamOption[]> = {};
+    for (const field of fields) {
+      const cmd = commandByFieldKey.get(field.key);
+      if (!cmd) continue;
+      const dynamicOpts = resultsByCommand.get(cmd);
+      if (dynamicOpts && dynamicOpts.length > 0) {
+        optionsByKey[field.key] = dynamicOpts;
+      } else if (field.options && field.options.length > 0) {
+        optionsByKey[field.key] = field.options;
+      }
+    }
+
+    return optionsByKey;
+  }
+
+  async readToolConfig(
+    manifest: ToolManifest
+  ): Promise<{ values: Record<string, unknown>; optionsByKey: Record<string, ToolParamOption[]> }> {
+    const configure = manifest.configure;
+    if (!configure) {
+      throw new Error(`Tool "${manifest.id}" does not declare a configure section.`);
+    }
+
+    const readValues = async (): Promise<Record<string, unknown>> => {
+      if (!configure.readCommand?.trim()) {
+        return {};
+      }
+      const shell = process.env.SHELL || '/bin/zsh';
+      try {
+        const { stdout } = await execAsync(configure.readCommand, {
+          shell,
+          cwd: this.workspaceCwd,
+          timeout: 8000,
+          maxBuffer: 2 * 1024 * 1024,
+          env: process.env,
+        });
+        const parsed = parseOutputJson(stdout);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          return parsed as Record<string, unknown>;
+        }
+        return {};
+      } catch {
+        return {};
+      }
+    };
+
+    const [values, optionsByKey] = await Promise.all([
+      readValues(),
+      this.resolveParamOptions(manifest, { scope: 'configure' }),
+    ]);
+
+    return { values, optionsByKey };
+  }
+
+  saveToolConfig(
+    manifest: ToolManifest,
+    params: Record<string, unknown>
+  ): Promise<{ ok: boolean; exitCode: number | null; output: string }> {
+    const configure = manifest.configure;
+    if (!configure) {
+      return Promise.resolve({
+        ok: false,
+        exitCode: 1,
+        output: `Tool "${manifest.id}" does not declare a configure section.`,
+      });
+    }
+
+    const rendered = renderTemplate(configure.saveCommand, {
+      params,
+      context: {},
+      parent: { output: '', outputFile: '' },
+      node: { id: manifest.id, title: manifest.name },
+    });
+
+    const shell = process.env.SHELL || '/bin/zsh';
+    return new Promise((resolve) => {
+      const child = spawn(shell, ['-c', rendered], {
+        cwd: this.workspaceCwd,
+        env: process.env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      let output = '';
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+        resolve({
+          ok: false,
+          exitCode: 124,
+          output: `${output}\nConfiguration save command timed out.`.trim(),
+        });
+      }, 15_000);
+      timer.unref?.();
+
+      const handleChunk = (buf: Buffer) => {
+        output += buf.toString('utf-8');
+      };
+
+      child.stdout.on('data', handleChunk);
+      child.stderr.on('data', handleChunk);
+
+      child.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ ok: false, exitCode: 1, output: `${output}\n${err.message}`.trim() });
+      });
+
+      child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ ok: code === 0, exitCode: code, output: output.trim() });
       });
     });
   }

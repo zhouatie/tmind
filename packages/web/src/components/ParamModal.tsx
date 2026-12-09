@@ -1,19 +1,21 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { api } from '../api';
 import {
   buildInitialParamValues,
   collectVisibleParamValues,
   isParamFieldModified,
   isParamFieldVisible,
+  mergeSelectOptions,
 } from '../param-visibility';
 import { insertTokenIntoTextWithImages } from '../image-attachments';
 import { formatToolMeta, renderCommandPreview } from '../preview';
-import type { InstalledTool, ToolParamField } from '../types';
+import type { InstalledTool, ToolParamField, ToolParamOption } from '../types';
 import { extractReferencedInputKeys, suggestInputKey } from '../workflow-inputs';
 import { useModalEscape } from '../use-modal-escape';
 import { Dropdown } from './Dropdown';
 import { Icon } from './Icon';
 import { ImageTextarea } from './ImageTextarea';
+import { ToolConfigModal } from './ToolConfigModal';
 
 export interface ParamModalProps {
   tool: InstalledTool;
@@ -64,9 +66,35 @@ export const ParamModal: React.FC<ParamModalProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [pickingKey, setPickingKey] = useState<string | null>(null);
   const [uploadingKeys, setUploadingKeys] = useState<Record<string, boolean>>({});
+  const [dynamicOptionsByKey, setDynamicOptionsByKey] = useState<
+    Record<string, ToolParamOption[]>
+  >({});
+  const [configOpen, setConfigOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  useModalEscape(onCancel, { disabled: submitting });
+  const hasDynamicOptions = useMemo(
+    () => fields.some((f) => Boolean(f.optionsCommand)),
+    [fields]
+  );
+
+  const loadDynamicOptions = useCallback(async () => {
+    if (!hasDynamicOptions) return;
+    try {
+      const res = await api.getToolParamOptions(tool.manifest.id, {
+        scope: 'params',
+        context: parentContext,
+      });
+      setDynamicOptionsByKey(res.optionsByKey || {});
+    } catch {
+      // Silently keep static fallback options
+    }
+  }, [hasDynamicOptions, tool.manifest.id, parentContext]);
+
+  useEffect(() => {
+    void loadDynamicOptions();
+  }, [loadDynamicOptions]);
+
+  useModalEscape(onCancel, { disabled: submitting || configOpen });
 
   const isUploading = useMemo(
     () => Object.values(uploadingKeys).some(Boolean),
@@ -323,7 +351,11 @@ export const ParamModal: React.FC<ParamModalProps> = ({
           <Dropdown
             id={`field-${field.key}`}
             value={String(values[field.key] ?? '')}
-            options={(field.options || []).map((opt) => ({
+            options={mergeSelectOptions(
+              field.options,
+              dynamicOptionsByKey[field.key],
+              values[field.key]
+            ).map((opt) => ({
               value: opt.value,
               label: opt.label,
             }))}
@@ -351,9 +383,21 @@ export const ParamModal: React.FC<ParamModalProps> = ({
       <div className="modal-panel" onMouseDown={(e) => e.stopPropagation()}>
         <div className="modal-header">
           <h2 className="modal-title">{tool.manifest.name}</h2>
-          <button type="button" className="node-action-btn" onClick={onCancel}>
-            <Icon name="close" />
-          </button>
+          <div className="modal-header-actions">
+            {tool.manifest.configure && (
+              <button
+                type="button"
+                className="node-action-btn"
+                title="工具配置"
+                onClick={() => setConfigOpen(true)}
+              >
+                <Icon name="settings" />
+              </button>
+            )}
+            <button type="button" className="node-action-btn" onClick={onCancel}>
+              <Icon name="close" />
+            </button>
+          </div>
         </div>
 
         <form onSubmit={handleFormSubmit}>
@@ -459,6 +503,16 @@ export const ParamModal: React.FC<ParamModalProps> = ({
           </div>
         </form>
       </div>
+
+      {configOpen && tool.manifest.configure && (
+        <ToolConfigModal
+          tool={tool}
+          onCancel={() => setConfigOpen(false)}
+          onSaved={async () => {
+            await loadDynamicOptions();
+          }}
+        />
+      )}
     </div>
   );
 };

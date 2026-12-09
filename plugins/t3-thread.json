@@ -1,14 +1,16 @@
 {
   "id": "t3-thread",
   "name": "T3 开发任务",
-  "description": "在 T3 中发起自动化开发任务，支持 Worktree 隔离",
+  "description": "通过统一 Agent CLI 在 T3 中发起自动化开发任务，支持模型档位配置与 Worktree 隔离",
   "category": "AI",
   "icon": "sparkles",
   "mode": "oneshot",
   "applicableParents": ["capability:cwd", "*"],
   "provides": {
     "t3ThreadId": "{{output.context.t3ThreadId}}",
-    "t3ThreadLink": "{{output.context.t3ThreadLink}}"
+    "t3ThreadLink": "{{output.context.t3ThreadLink}}",
+    "agentProfile": "{{output.context.agentProfile}}",
+    "agentModel": "{{output.context.agentModel}}"
   },
   "externalUrl": "{{context.t3ThreadLink}}",
   "titleTemplate": "{{params.prompt}}",
@@ -26,15 +28,145 @@
       "type": "text",
       "required": false,
       "placeholder": "留空则在当前目录开发，如 main"
+    },
+    {
+      "key": "aiProfile",
+      "label": "模型档位",
+      "type": "select",
+      "required": false,
+      "default": "",
+      "advanced": true,
+      "optionsCommand": "agent-cli profiles --format options --caller t3-thread",
+      "options": [
+        {
+          "label": "默认（coding）",
+          "value": ""
+        },
+        {
+          "label": "强推理（coding）",
+          "value": "coding"
+        },
+        {
+          "label": "均衡（balanced）",
+          "value": "balanced"
+        },
+        {
+          "label": "轻量快速（fast）",
+          "value": "fast"
+        }
+      ]
+    },
+    {
+      "key": "aiModel",
+      "label": "指定模型",
+      "type": "select",
+      "required": false,
+      "default": "",
+      "advanced": true,
+      "optionsCommand": "agent-cli models --format options --include-empty",
+      "options": [
+        {
+          "label": "跟随档位默认",
+          "value": ""
+        }
+      ]
     }
   ],
-  "command": "TARGET_DIR={{shell:context.cwd}}; [ -n \"$TARGET_DIR\" ] || TARGET_DIR=\"$PWD\"; set -- start --cwd \"$TARGET_DIR\" --prompt {{shell:params.prompt}}; if [ -n {{shell:params.worktree}} ]; then set -- \"$@\" --worktree {{shell:params.worktree}}; fi; if [ -s {{shell:parent.outputFile}} ]; then set -- \"$@\" --parent-output-file {{shell:parent.outputFile}}; fi; t3-thread-cli \"$@\"",
+  "command": "TARGET_DIR={{shell:context.cwd}}; [ -n \"$TARGET_DIR\" ] || TARGET_DIR=\"$PWD\"; set -- start --caller t3-thread --cwd \"$TARGET_DIR\" --prompt {{shell:params.prompt}}; if [ -n {{shell:params.worktree}} ]; then set -- \"$@\" --worktree {{shell:params.worktree}}; fi; if [ -n {{shell:params.aiProfile}} ]; then set -- \"$@\" --profile {{shell:params.aiProfile}}; fi; if [ -n {{shell:params.aiModel}} ]; then set -- \"$@\" --model {{shell:params.aiModel}}; fi; if [ -s {{shell:parent.outputFile}} ]; then set -- \"$@\" --parent-output-file {{shell:parent.outputFile}}; fi; agent-cli \"$@\"",
   "awaitInputExitCodes": [2],
   "followUp": {
     "placeholder": "继续回复…",
     "requiresContext": ["t3ThreadId"],
-    "command": "t3-thread-cli send --thread {{shell:context.t3ThreadId}} --message {{shell:input}}"
+    "command": "agent-cli send --thread {{shell:context.t3ThreadId}} --message {{shell:input}}"
   },
-  "checkCommand": "which t3-thread-cli && which t3",
-  "installCommand": "if [ -d ./plugins/tools/t3-thread-cli ]; then npm install -g ./plugins/tools/t3-thread-cli; else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/t3-thread-cli' >&2; exit 1; fi"
+  "checkCommand": "which agent-cli && which t3",
+  "installCommand": "if [ -d ./plugins/tools/agent-cli ]; then npm install -g ./plugins/tools/agent-cli; else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/agent-cli' >&2; exit 1; fi",
+  "configure": {
+    "title": "统一 Agent 模型配置",
+    "readCommand": "agent-cli config read-form",
+    "saveCommand": "agent-cli config write-form --coding-model {{shell:params.codingModel}} --coding-level {{shell:params.codingLevel}} --balanced-model {{shell:params.balancedModel}} --balanced-level {{shell:params.balancedLevel}} --fast-model {{shell:params.fastModel}} --fast-level {{shell:params.fastLevel}}",
+    "params": [
+      {
+        "key": "codingModel",
+        "label": "强推理模型 (coding)",
+        "type": "select",
+        "default": "",
+        "options": [
+          {
+            "label": "跟随默认模型",
+            "value": ""
+          }
+        ],
+        "optionsCommand": "agent-cli models --format options --include-empty --empty-label '跟随默认模型'"
+      },
+      {
+        "key": "balancedModel",
+        "label": "均衡模型 (balanced)",
+        "type": "select",
+        "default": "",
+        "options": [
+          {
+            "label": "跟随默认模型",
+            "value": ""
+          }
+        ],
+        "optionsCommand": "agent-cli models --format options --include-empty --empty-label '跟随默认模型'"
+      },
+      {
+        "key": "fastModel",
+        "label": "轻量模型 (fast)",
+        "type": "select",
+        "default": "",
+        "options": [
+          {
+            "label": "跟随默认模型",
+            "value": ""
+          }
+        ],
+        "optionsCommand": "agent-cli models --format options --include-empty --empty-label '跟随默认模型'"
+      },
+      {
+        "key": "codingLevel",
+        "label": "coding 推理强度",
+        "type": "select",
+        "default": "",
+        "advanced": true,
+        "options": [
+          { "label": "默认", "value": "" },
+          { "label": "low", "value": "low" },
+          { "label": "medium", "value": "medium" },
+          { "label": "high", "value": "high" },
+          { "label": "xhigh", "value": "xhigh" }
+        ]
+      },
+      {
+        "key": "balancedLevel",
+        "label": "balanced 推理强度",
+        "type": "select",
+        "default": "",
+        "advanced": true,
+        "options": [
+          { "label": "默认", "value": "" },
+          { "label": "low", "value": "low" },
+          { "label": "medium", "value": "medium" },
+          { "label": "high", "value": "high" },
+          { "label": "xhigh", "value": "xhigh" }
+        ]
+      },
+      {
+        "key": "fastLevel",
+        "label": "fast 推理强度",
+        "type": "select",
+        "default": "",
+        "advanced": true,
+        "options": [
+          { "label": "默认", "value": "" },
+          { "label": "low", "value": "low" },
+          { "label": "medium", "value": "medium" },
+          { "label": "high", "value": "high" },
+          { "label": "xhigh", "value": "xhigh" }
+        ]
+      }
+    ]
+  }
 }

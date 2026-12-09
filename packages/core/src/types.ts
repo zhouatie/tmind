@@ -30,6 +30,7 @@ export interface ToolParamField {
   default?: ToolParamScalar;
   placeholder?: string;
   options?: ToolParamOption[];
+  optionsCommand?: string;
   advanced?: boolean;
   visibleWhen?: ToolParamVisibilityCondition | ToolParamVisibilityCondition[];
 }
@@ -49,6 +50,13 @@ export interface ToolCleanupConfig {
   cwd?: string;
   resourceLabel?: string;
   confirmForceExitCodes?: number[];
+}
+
+export interface ToolConfigureConfig {
+  title?: string;
+  params: ToolParamField[];
+  readCommand?: string;
+  saveCommand: string;
 }
 
 export interface ToolManifest {
@@ -71,6 +79,7 @@ export interface ToolManifest {
   readyTimeoutMs?: number;
   checkCommand?: string;
   installCommand?: string;
+  configure?: ToolConfigureConfig;
 }
 
 export interface InstalledTool {

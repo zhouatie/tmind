@@ -1,0 +1,454 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import {
+  BUILTIN_CONFIG,
+  loadConfig,
+  parseModelSpec,
+  resolveExecutionConfig,
+  saveConfig,
+} from '../src/config.mjs';
+import { extractReplyText, extractThreadMetadata, parseT3Json } from '../src/t3.mjs';
+import { buildClaudeArgs, buildCodexArgs, buildT3StartArgs, runCli } from '../src/core.mjs';
+
+test('parseModelSpec parses plain model, provider/model, and backend:model shorthands', () => {
+  assert.deepEqual(parseModelSpec('gemini-4-neon'), {
+    backend: '',
+    provider: '',
+    model: 'gemini-4-neon',
+  });
+  assert.deepEqual(parseModelSpec('antigravity_2/gemini-3-flash'), {
+    backend: '',
+    provider: 'antigravity_2',
+    model: 'gemini-3-flash',
+  });
+  assert.deepEqual(parseModelSpec('claude:haiku'), {
+    backend: 'claude',
+    provider: '',
+    model: 'haiku',
+  });
+  assert.deepEqual(parseModelSpec('t3:codex/gpt-5-mini'), {
+    backend: 't3',
+    provider: 'codex',
+    model: 'gpt-5-mini',
+  });
+});
+
+test('resolveExecutionConfig honors priority: flag > env > callerDefaults > defaultProfile', () => {
+  const userConfig = {
+    defaultProfile: 'balanced',
+    profiles: {
+      fast: {
+        backend: 't3',
+        provider: 'antigravity_2',
+        model: 'gemini-3-flash',
+        options: { effort: 'low' },
+      },
+      coding: {
+        backend: 't3',
+        provider: 'antigravity_2',
+        model: 'gemini-4-neon',
+        options: { effort: 'high' },
+      },
+    },
+    callerDefaults: {
+      'git-commit': 'fast',
+      'git-merge': 'coding',
+    },
+  };
+
+  // callerDefaults applies automatically
+  const commitCfg = resolveExecutionConfig({ caller: 'git-commit' }, userConfig, {});
+  assert.equal(commitCfg.profile, 'fast');
+  assert.equal(commitCfg.provider, 'antigravity_2');
+  assert.equal(commitCfg.model, 'gemini-3-flash');
+  assert.deepEqual(commitCfg.options, { effort: 'low' });
+
+  // explicit profile overrides callerDefault
+  const overrideProfile = resolveExecutionConfig(
+    { caller: 'git-commit', profile: 'coding' },
+    userConfig,
+    {}
+  );
+  assert.equal(overrideProfile.profile, 'coding');
+  assert.equal(overrideProfile.model, 'gemini-4-neon');
+  assert.deepEqual(overrideProfile.options, { effort: 'high' });
+
+  // explicit model override drops incompatible profile options unless --option is also passed
+  const overrideModel = resolveExecutionConfig(
+    { caller: 'git-commit', model: 'codex/gpt-5-mini' },
+    userConfig,
+    {}
+  );
+  assert.equal(overrideModel.provider, 'codex');
+  assert.equal(overrideModel.model, 'gpt-5-mini');
+  assert.deepEqual(overrideModel.options, {});
+
+  // forcing incompatible backend does not leak another backend's model
+  const crossBackend = resolveExecutionConfig(
+    { caller: 'git-commit', backend: 'claude' },
+    userConfig,
+    {}
+  );
+  assert.equal(crossBackend.backend, 'claude');
+  assert.equal(crossBackend.model, '');
+
+  // env override works when flags are absent
+  const envCfg = resolveExecutionConfig(
+    { caller: 'git-commit' },
+    userConfig,
+    { AGENT_PROFILE: 'coding' }
+  );
+  assert.equal(envCfg.profile, 'coding');
+  assert.equal(envCfg.model, 'gemini-4-neon');
+});
+
+test('buildT3StartArgs / buildClaudeArgs / buildCodexArgs map model and options accurately', () => {
+  const t3Args = buildT3StartArgs({
+    cwd: '/repo',
+    title: 'Commit msg',
+    provider: 'antigravity_2',
+    model: 'gemini-3-flash',
+    options: { effort: 'low' },
+  });
+  assert.deepEqual(t3Args, [
+    'thread',
+    'start',
+    '--wait',
+    '--json',
+    '--title',
+    'Commit msg',
+    '--provider',
+    'antigravity_2',
+    '--model',
+    'gemini-3-flash',
+    '--option',
+    'effort=low',
+    '/repo',
+    '-',
+  ]);
+
+  const claudeTextArgs = buildClaudeArgs({
+    mode: 'text',
+    model: 'haiku',
+    options: { effort: 'low' },
+  });
+  assert.ok(claudeTextArgs.includes('--tools'));
+  assert.ok(claudeTextArgs.includes('--no-session-persistence'));
+  assert.ok(claudeTextArgs.includes('--model'));
+  assert.ok(claudeTextArgs.includes('haiku'));
+  assert.ok(claudeTextArgs.includes('--effort'));
+
+  const codexEditArgs = buildCodexArgs(
+    {
+      cwd: '/repo',
+      mode: 'edit',
+      addDir: '/repo/.git',
+      model: 'gpt-5',
+      options: { reasoningEffort: 'high' },
+    },
+    '/tmp/out.txt'
+  );
+  assert.ok(codexEditArgs.includes('workspace-write'));
+  assert.ok(codexEditArgs.includes('--add-dir'));
+  assert.ok(codexEditArgs.includes('/repo/.git'));
+  assert.ok(codexEditArgs.includes('-m'));
+  assert.ok(codexEditArgs.includes('gpt-5'));
+  assert.ok(codexEditArgs.includes('model_reasoning_effort=high'));
+});
+
+test('parseT3Json, extractThreadMetadata, and extractReplyText handle nested payloads', () => {
+  const parsed = parseT3Json(
+    'banner\n{"thread":{"id":"th_9","link":"https://app.t3.codes/threads/e/th_9","providerInstanceId":"antigravity_2","model":"gemini-3-flash"},"reply":"feat: ok"}'
+  );
+  assert.deepEqual(extractThreadMetadata(parsed), {
+    t3ThreadId: 'th_9',
+    t3ThreadLink: 'https://app.t3.codes/threads/e/th_9',
+    providerInstanceId: 'antigravity_2',
+    model: 'gemini-3-flash',
+  });
+  assert.equal(extractReplyText(parsed), 'feat: ok');
+});
+
+test('runCli run uses callerDefaults profile from config and outputs structured JSON', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-cli-test-'));
+  const configPath = path.join(tmpDir, 'config.json');
+  saveConfig(configPath, {
+    ...BUILTIN_CONFIG,
+    profiles: {
+      ...BUILTIN_CONFIG.profiles,
+      fast: {
+        label: 'Fast',
+        backend: 't3',
+        provider: 'antigravity_2',
+        model: 'gemini-3-flash',
+        options: { effort: 'low' },
+      },
+    },
+  });
+
+  const calls = [];
+  let stdout = '';
+  const code = await runCli(
+    ['run', '--caller', 'git-commit', '--cwd', tmpDir, '--prompt', 'gen commit', '--json'],
+    {
+      configPath,
+      checkBinary: async (bin) => bin === 't3',
+      execCmd: async (bin, args, opts) => {
+        calls.push({ bin, args, opts });
+        if (bin === 't3' && args[0] === 'project') {
+          return { code: 0, stdout: '', stderr: '' };
+        }
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            threadId: 'th_fast_1',
+            link: 'https://app.t3.codes/threads/e/th_fast_1',
+            providerInstanceId: 'antigravity_2',
+            model: 'gemini-3-flash',
+            reply: 'feat(core): support profiles',
+          }),
+          stderr: '',
+        };
+      },
+      stdoutWrite: (s) => {
+        stdout += s;
+      },
+      stderrWrite: () => {},
+    }
+  );
+
+  assert.equal(code, 0);
+  const startCall = calls.find((c) => c.bin === 't3' && c.args[0] === 'thread');
+  assert.ok(startCall);
+  assert.ok(startCall.args.includes('--provider'));
+  assert.ok(startCall.args.includes('antigravity_2'));
+  assert.ok(startCall.args.includes('--model'));
+  assert.ok(startCall.args.includes('gemini-3-flash'));
+  assert.ok(startCall.args.includes('effort=low'));
+
+  const payload = JSON.parse(stdout);
+  assert.equal(payload.ok, true);
+  assert.equal(payload.profile, 'fast');
+  assert.equal(payload.reply, 'feat(core): support profiles');
+  assert.equal(payload.threadLink, 'https://app.t3.codes/threads/e/th_fast_1');
+});
+
+test('runCli start writes TMIND_CONTEXT_FILE and preserves exit code 2', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-cli-start-'));
+  const contextFile = path.join(tmpDir, 'context.json');
+  const configPath = path.join(tmpDir, 'config.json');
+
+  let stdout = '';
+  const code = await runCli(
+    ['start', '--cwd', tmpDir, '--prompt', 'build feature', '--profile', 'coding', '--model', 'antigravity_2/gemini-4-neon'],
+    {
+      configPath,
+      contextFile,
+      checkBinary: async (bin) => bin === 't3',
+      execCmd: async (bin, args) => {
+        if (bin === 't3' && args[0] === 'project') {
+          return { code: 0, stdout: '', stderr: '' };
+        }
+        return {
+          code: 2,
+          stdout: JSON.stringify({
+            threadId: 'th_code_1',
+            link: 'https://app.t3.codes/threads/e/th_code_1',
+            question: '选择方案 A 还是 B？',
+          }),
+          stderr: '',
+        };
+      },
+      stdoutWrite: (s) => {
+        stdout += s;
+      },
+      stderrWrite: () => {},
+    }
+  );
+
+  assert.equal(code, 2);
+  assert.match(stdout, /选择方案 A 还是 B/);
+  const savedCtx = JSON.parse(fs.readFileSync(contextFile, 'utf-8'));
+  assert.equal(savedCtx.t3ThreadId, 'th_code_1');
+  assert.equal(savedCtx.t3ThreadLink, 'https://app.t3.codes/threads/e/th_code_1');
+  assert.equal(savedCtx.agentProfile, 'coding');
+  assert.equal(savedCtx.agentModel, 'gemini-4-neon');
+});
+
+test('runCli send forwards follow-up message and updates context file', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-cli-send-'));
+  const contextFile = path.join(tmpDir, 'context.json');
+  let stdout = '';
+
+  const code = await runCli(
+    ['send', '--thread', 'th_123', '--message', '选方案 A'],
+    {
+      contextFile,
+      execCmd: async (bin, args) => {
+        assert.equal(bin, 't3');
+        assert.equal(args[0], 'thread');
+        assert.equal(args[1], 'send');
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            threadId: 'th_123',
+            link: 'https://app.t3.codes/threads/e/th_123',
+            reply: '已完成修改',
+          }),
+          stderr: '',
+        };
+      },
+      stdoutWrite: (s) => {
+        stdout += s;
+      },
+      stderrWrite: () => {},
+    }
+  );
+
+  assert.equal(code, 0);
+  assert.equal(stdout.trim(), '已完成修改');
+  const savedCtx = JSON.parse(fs.readFileSync(contextFile, 'utf-8'));
+  assert.equal(savedCtx.t3ThreadLink, 'https://app.t3.codes/threads/e/th_123');
+});
+
+test('config init / set / set-caller and profiles --format options work end-to-end', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-cli-cfg-'));
+  const configPath = path.join(tmpDir, 'config.json');
+
+  let out = '';
+  const initCode = await runCli(['config', 'init', '--json'], {
+    configPath,
+    checkBinary: async () => false,
+    stdoutWrite: (s) => {
+      out += s;
+    },
+    stderrWrite: () => {},
+  });
+  assert.equal(initCode, 0);
+  assert.equal(fs.existsSync(configPath), true);
+
+  out = '';
+  const setCode = await runCli(
+    ['config', 'set', 'fast', '--model', 'antigravity_2/gemini-3-flash', '--option', 'effort=low', '--json'],
+    {
+      configPath,
+      stdoutWrite: (s) => {
+        out += s;
+      },
+      stderrWrite: () => {},
+    }
+  );
+  assert.equal(setCode, 0);
+
+  const loaded = loadConfig({ configPath });
+  assert.equal(loaded.config.profiles.fast.provider, 'antigravity_2');
+  assert.equal(loaded.config.profiles.fast.model, 'gemini-3-flash');
+  assert.deepEqual(loaded.config.profiles.fast.options, { effort: 'low' });
+
+  out = '';
+  const optCode = await runCli(['profiles', '--format', 'options'], {
+    configPath,
+    stdoutWrite: (s) => {
+      out += s;
+    },
+    stderrWrite: () => {},
+  });
+  assert.equal(optCode, 0);
+  const options = JSON.parse(out);
+  assert.equal(options[0].value, '');
+  assert.ok(options.some((o) => o.value === 'fast' && o.label.includes('gemini-3-flash')));
+});
+
+test('models and config read-form / write-form round-trip seamlessly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-cli-form-'));
+  const configPath = path.join(tmpDir, 'config.json');
+  const t3UserdataDir = path.join(tmpDir, 't3-userdata');
+  fs.mkdirSync(t3UserdataDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(t3UserdataDir, 'settings.json'),
+    JSON.stringify({
+      favorites: [
+        { provider: 'antigravity_2', model: 'gemini-4-neon' },
+        { provider: 'antigravity_2', model: 'gemini-4-hydrogen' },
+      ],
+      providerInstances: {
+        antigravity_2: { enabled: true, displayName: 'Antigravity' },
+      },
+    }),
+    'utf-8'
+  );
+
+  let out = '';
+  const writeCode = await runCli(
+    [
+      'config',
+      'write-form',
+      '--coding-model',
+      'antigravity_2/gemini-4-neon',
+      '--coding-level',
+      'high',
+      '--balanced-model',
+      'antigravity_2/gemini-4-hydrogen',
+      '--balanced-level',
+      'medium',
+      '--fast-model',
+      'claude:haiku',
+      '--fast-level',
+      'low',
+    ],
+    {
+      configPath,
+      stdoutWrite: (s) => {
+        out += s;
+      },
+      stderrWrite: () => {},
+    }
+  );
+  assert.equal(writeCode, 0);
+
+  const loaded = loadConfig({ configPath });
+  assert.equal(loaded.config.profiles.coding.backend, 't3');
+  assert.equal(loaded.config.profiles.coding.provider, 'antigravity_2');
+  assert.equal(loaded.config.profiles.coding.model, 'gemini-4-neon');
+  assert.deepEqual(loaded.config.profiles.coding.options, { thought_level: 'high' });
+  assert.equal(loaded.config.profiles.fast.backend, 'claude');
+  assert.equal(loaded.config.profiles.fast.model, 'haiku');
+  assert.deepEqual(loaded.config.profiles.fast.options, { effort: 'low' });
+
+  out = '';
+  const readCode = await runCli(['config', 'read-form'], {
+    configPath,
+    stdoutWrite: (s) => {
+      out += s;
+    },
+    stderrWrite: () => {},
+  });
+  assert.equal(readCode, 0);
+  assert.deepEqual(JSON.parse(out), {
+    codingModel: 'antigravity_2/gemini-4-neon',
+    codingLevel: 'high',
+    balancedModel: 'antigravity_2/gemini-4-hydrogen',
+    balancedLevel: 'medium',
+    fastModel: 'claude:haiku',
+    fastLevel: 'low',
+  });
+
+  out = '';
+  const modelsCode = await runCli(['models', '--format', 'options', '--include-empty'], {
+    configPath,
+    t3UserdataDir,
+    checkBinary: async (bin) => bin === 'claude',
+    stdoutWrite: (s) => {
+      out += s;
+    },
+    stderrWrite: () => {},
+  });
+  assert.equal(modelsCode, 0);
+  const modelOpts = JSON.parse(out);
+  assert.equal(modelOpts[0].value, '');
+  assert.ok(modelOpts.some((o) => o.value === 'antigravity_2/gemini-4-neon'));
+  assert.ok(modelOpts.some((o) => o.value === 'claude:haiku'));
+});
