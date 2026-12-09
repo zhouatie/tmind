@@ -9,6 +9,7 @@ import {
 } from '../param-visibility';
 import { insertTokenIntoTextWithImages } from '../image-attachments';
 import { formatToolMeta, renderCommandPreview } from '../preview';
+import { isModalSubmitShortcut } from '../shortcuts';
 import type { InstalledTool, ToolParamField, ToolParamOption } from '../types';
 import { extractReferencedInputKeys, suggestInputKey } from '../workflow-inputs';
 import { useModalEscape } from '../use-modal-escape';
@@ -24,13 +25,19 @@ export interface ParamModalProps {
   inputValues?: Record<string, unknown>;
   initialValues?: Record<string, unknown>;
   initialPauseAfter?: boolean;
-  mode?: 'create' | 'edit';
+  initialCwd?: string;
+  showStandaloneCwd?: boolean;
+  mode?: 'create' | 'edit' | 'standalone' | 'standalone-edit';
   onCancel: () => void;
-  onSave: (
+  onSave?: (
     params: Record<string, unknown>,
     pauseAfter: boolean,
     autoRun: boolean,
     newWorkflowInputs?: ToolParamField[]
+  ) => Promise<void>;
+  onRunStandalone?: (
+    params: Record<string, unknown>,
+    cwd: string
   ) => Promise<void>;
 }
 
@@ -41,18 +48,25 @@ export const ParamModal: React.FC<ParamModalProps> = ({
   inputValues,
   initialValues,
   initialPauseAfter = false,
+  initialCwd,
+  showStandaloneCwd = false,
   mode = 'create',
   onCancel,
   onSave,
+  onRunStandalone,
 }) => {
+  const isStandalone = mode === 'standalone' || mode === 'standalone-edit';
   const fields = tool.manifest.params || [];
   const [values, setValues] = useState<Record<string, unknown>>(() =>
     buildInitialParamValues(fields, initialValues)
   );
+  const [standaloneCwd, setStandaloneCwd] = useState<string>(
+    () => initialCwd ?? parentContext?.cwd ?? ''
+  );
 
   const [pauseAfter, setPauseAfter] = useState<boolean>(initialPauseAfter);
   const [advancedOpen, setAdvancedOpen] = useState<boolean>(() => {
-    if (mode !== 'edit') return false;
+    if (mode !== 'edit' && mode !== 'standalone-edit') return false;
     const initial = buildInitialParamValues(fields, initialValues);
     return fields.some(
       (f) =>
@@ -72,6 +86,16 @@ export const ParamModal: React.FC<ParamModalProps> = ({
   const [configOpen, setConfigOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const effectiveParentContext = useMemo<Record<string, string> | undefined>(() => {
+    if (!isStandalone) return parentContext;
+    const trimmedCwd = standaloneCwd.trim();
+    if (!trimmedCwd && !parentContext) return undefined;
+    return {
+      ...(parentContext || {}),
+      ...(trimmedCwd ? { cwd: trimmedCwd } : {}),
+    };
+  }, [isStandalone, parentContext, standaloneCwd]);
+
   const hasDynamicOptions = useMemo(
     () => fields.some((f) => Boolean(f.optionsCommand)),
     [fields]
@@ -82,13 +106,13 @@ export const ParamModal: React.FC<ParamModalProps> = ({
     try {
       const res = await api.getToolParamOptions(tool.manifest.id, {
         scope: 'params',
-        context: parentContext,
+        context: effectiveParentContext,
       });
       setDynamicOptionsByKey(res.optionsByKey || {});
     } catch {
       // Silently keep static fallback options
     }
-  }, [hasDynamicOptions, tool.manifest.id, parentContext]);
+  }, [hasDynamicOptions, tool.manifest.id, effectiveParentContext]);
 
   useEffect(() => {
     void loadDynamicOptions();
@@ -133,28 +157,36 @@ export const ParamModal: React.FC<ParamModalProps> = ({
   );
 
   const previewMeta = useMemo(
-    () => formatToolMeta(tool.manifest, parentContext),
-    [tool.manifest, parentContext]
+    () => formatToolMeta(tool.manifest, effectiveParentContext),
+    [tool.manifest, effectiveParentContext]
   );
 
   const commandPreview = useMemo(
     () =>
       renderCommandPreview(
         tool.manifest,
-        parentContext,
+        effectiveParentContext,
         effectiveValues,
-        allWorkflowInputs,
-        inputValues
+        isStandalone ? undefined : allWorkflowInputs,
+        isStandalone ? undefined : inputValues
       ),
-    [tool.manifest, parentContext, effectiveValues, allWorkflowInputs, inputValues]
+    [
+      tool.manifest,
+      effectiveParentContext,
+      effectiveValues,
+      isStandalone,
+      allWorkflowInputs,
+      inputValues,
+    ]
   );
 
   const usesInputTemplate = useMemo(
     () =>
+      !isStandalone &&
       Object.values(effectiveValues).some(
         (v) => typeof v === 'string' && /\{\{\s*inputs\./.test(v)
       ),
-    [effectiveValues]
+    [effectiveValues, isStandalone]
   );
 
   const preferSaveOnly = usesInputTemplate && !inputValues;
@@ -206,6 +238,21 @@ export const ParamModal: React.FC<ParamModalProps> = ({
     }
   };
 
+  const handlePickStandaloneCwd = async () => {
+    setPickingKey('__standalone_cwd__');
+    setError(null);
+    try {
+      const res = await api.pickDirectory(standaloneCwd.trim() || undefined);
+      if (!res.cancelled && res.path) {
+        setStandaloneCwd(res.path);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPickingKey(null);
+    }
+  };
+
   const validateAndSubmit = async (autoRun: boolean) => {
     if (submitting || isUploading) return;
     for (const f of visibleFields) {
@@ -224,6 +271,14 @@ export const ParamModal: React.FC<ParamModalProps> = ({
     setError(null);
     try {
       const submittedValues = collectVisibleParamValues(fields, values);
+      if (isStandalone && onRunStandalone) {
+        await onRunStandalone(submittedValues, standaloneCwd.trim());
+        return;
+      }
+      if (!onSave) {
+        setSubmitting(false);
+        return;
+      }
       const referencedKeys = new Set<string>();
       for (const v of Object.values(submittedValues)) {
         if (typeof v === 'string') {
@@ -250,6 +305,15 @@ export const ParamModal: React.FC<ParamModalProps> = ({
     void validateAndSubmit(!preferSaveOnly);
   };
 
+  const handlePanelKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (configOpen) return;
+    if (isModalSubmitShortcut(e)) {
+      e.preventDefault();
+      e.stopPropagation();
+      void validateAndSubmit(!preferSaveOnly);
+    }
+  };
+
   const renderField = (field: ToolParamField, shouldAutoFocus: boolean) => {
     if (field.type === 'boolean') {
       return (
@@ -270,10 +334,11 @@ export const ParamModal: React.FC<ParamModalProps> = ({
     }
 
     const supportsInputTemplate =
-      field.type === 'text' ||
-      field.type === 'textarea' ||
-      field.type === 'directory' ||
-      field.type === 'file';
+      !isStandalone &&
+      (field.type === 'text' ||
+        field.type === 'textarea' ||
+        field.type === 'directory' ||
+        field.type === 'file');
     const fieldValStr = String(values[field.key] ?? '');
     const alreadyUsesInput = /\{\{\s*inputs\./.test(fieldValStr);
 
@@ -380,7 +445,11 @@ export const ParamModal: React.FC<ParamModalProps> = ({
 
   return (
     <div className="modal-backdrop" onMouseDown={onCancel}>
-      <div className="modal-panel" onMouseDown={(e) => e.stopPropagation()}>
+      <div
+        className="modal-panel"
+        onMouseDown={(e) => e.stopPropagation()}
+        onKeyDown={handlePanelKeyDown}
+      >
         <div className="modal-header">
           <h2 className="modal-title">{tool.manifest.name}</h2>
           <div className="modal-header-actions">
@@ -409,18 +478,50 @@ export const ParamModal: React.FC<ParamModalProps> = ({
               )
             )}
 
-            <label className="toggle-row">
-              <span className="toggle-label">执行后暂停</span>
-              <span className="toggle-control">
-                <input
-                  type="checkbox"
-                  className="toggle-input"
-                  checked={pauseAfter}
-                  onChange={(e) => setPauseAfter(e.target.checked)}
-                />
-                <span className="toggle-track" aria-hidden="true" />
-              </span>
-            </label>
+            {isStandalone && showStandaloneCwd && (
+              <div className="field-group">
+                <div className="field-label-row">
+                  <label className="field-label" htmlFor="field-__standalone_cwd__">
+                    工作目录
+                  </label>
+                </div>
+                <div className="field-row">
+                  <input
+                    id="field-__standalone_cwd__"
+                    type="text"
+                    className="text-input"
+                    value={standaloneCwd}
+                    placeholder="/path/to/workspace"
+                    onChange={(e) => setStandaloneCwd(e.target.value)}
+                    autoFocus={primaryFields.length === 0}
+                  />
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    onClick={() => void handlePickStandaloneCwd()}
+                    disabled={pickingKey === '__standalone_cwd__'}
+                  >
+                    <Icon name="folder" />
+                    <span>选择</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {!isStandalone && (
+              <label className="toggle-row">
+                <span className="toggle-label">执行后暂停</span>
+                <span className="toggle-control">
+                  <input
+                    type="checkbox"
+                    className="toggle-input"
+                    checked={pauseAfter}
+                    onChange={(e) => setPauseAfter(e.target.checked)}
+                  />
+                  <span className="toggle-track" aria-hidden="true" />
+                </span>
+              </label>
+            )}
           </div>
 
           <div className="modal-disclosure-bar">
@@ -473,7 +574,15 @@ export const ParamModal: React.FC<ParamModalProps> = ({
             <button type="button" className="icon-btn" onClick={onCancel}>
               取消
             </button>
-            {preferSaveOnly ? (
+            {isStandalone ? (
+              <button
+                type="submit"
+                className="primary-btn"
+                disabled={submitting || isUploading}
+              >
+                {mode === 'standalone-edit' ? '重新执行' : '执行'}
+              </button>
+            ) : preferSaveOnly ? (
               <button
                 type="submit"
                 className="primary-btn"

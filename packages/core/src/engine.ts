@@ -35,6 +35,7 @@ export interface RunNodeOptions {
   runId?: string;
   inputs?: Record<string, unknown>;
   paramOverrides?: Record<string, unknown>;
+  baseContext?: Record<string, string>;
 }
 
 export interface FollowUpNodeOptions {
@@ -42,6 +43,7 @@ export interface FollowUpNodeOptions {
   inputs?: Record<string, unknown>;
   paramOverrides?: Record<string, unknown>;
   paramOverridesByNode?: Record<string, Record<string, unknown>>;
+  baseContext?: Record<string, string>;
   continueOnSuccess?: boolean;
   keepDaemons?: boolean;
 }
@@ -66,6 +68,7 @@ export interface CleanupNodesOptions {
   nodeIds?: string[];
   inputs?: Record<string, unknown>;
   paramOverridesByNode?: Record<string, Record<string, unknown>>;
+  baseContext?: Record<string, string>;
   force?: boolean;
 }
 
@@ -526,7 +529,8 @@ export class ExecutionEngine extends EventEmitter {
       toolsById,
       true,
       liveStates,
-      effectiveInputs
+      effectiveInputs,
+      options.baseContext
     );
     const parentState = node.parentId
       ? this.getNodeState(doc.id, node.parentId, runId)
@@ -603,7 +607,11 @@ export class ExecutionEngine extends EventEmitter {
   async assertCanFollowUp(
     doc: WorkflowDocument,
     nodeId: string,
-    options: { runId?: string; inputs?: Record<string, unknown> } = {}
+    options: {
+      runId?: string;
+      inputs?: Record<string, unknown>;
+      baseContext?: Record<string, string>;
+    } = {}
   ): Promise<{
     node: WorkflowNode;
     manifest: ToolManifest;
@@ -640,7 +648,8 @@ export class ExecutionEngine extends EventEmitter {
       toolsById,
       true,
       liveStates,
-      effectiveInputs
+      effectiveInputs,
+      options.baseContext
     );
 
     const requiredKeys = manifest.followUp.requiresContext || [];
@@ -670,6 +679,7 @@ export class ExecutionEngine extends EventEmitter {
     const { node, manifest, context } = await this.assertCanFollowUp(doc, nodeId, {
       runId,
       inputs: effectiveInputs,
+      baseContext: options.baseContext,
     });
 
     const prevState = this.getNodeState(doc.id, node.id, runId);
@@ -1557,9 +1567,12 @@ export class ExecutionEngine extends EventEmitter {
             toolsById,
             true,
             latestLiveStates,
-            effectiveInputs
+            effectiveInputs,
+            options.baseContext
           )
-        : {};
+        : options.baseContext
+          ? { ...options.baseContext }
+          : {};
       const mergedContext: Record<string, string> = {
         ...parentContext,
         ...ownContext,

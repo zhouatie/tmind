@@ -15,6 +15,7 @@ export interface RunsSidebarProps {
   items: GlobalRunItem[];
   activeWorkflowId: string | null;
   activeRunId: string | null;
+  activeToolRunId?: string | null;
   onSelectRun: (item: GlobalRunItem) => void;
   onStopRun: (item: GlobalRunItem) => void;
   onCleanupRun: (item: GlobalRunItem) => void;
@@ -29,6 +30,7 @@ export const RunsSidebar: React.FC<RunsSidebarProps> = ({
   items,
   activeWorkflowId,
   activeRunId,
+  activeToolRunId = null,
   onSelectRun,
   onStopRun,
   onCleanupRun,
@@ -67,6 +69,10 @@ export const RunsSidebar: React.FC<RunsSidebarProps> = ({
   };
 
   const isSelectedItem = (item: GlobalRunItem): boolean => {
+    if (item.isStandaloneTool) {
+      return activeToolRunId === item.id;
+    }
+    if (activeToolRunId) return false;
     if (item.workflowId !== activeWorkflowId) return false;
     return item.isBlueprint ? !activeRunId : activeRunId === item.id;
   };
@@ -160,7 +166,16 @@ export const RunsSidebar: React.FC<RunsSidebarProps> = ({
                           >
                             <span className="runs-sidebar-item-lead">
                               <span className={`status-dot ${item.status}`} />
-                              <span className="runs-sidebar-item-name" title={item.name}>
+                              <span
+                                className="runs-sidebar-item-name"
+                                title={
+                                  item.isStandaloneTool &&
+                                  item.toolName &&
+                                  item.toolName !== item.name
+                                    ? `${item.toolName} · ${item.name}`
+                                    : item.name
+                                }
+                              >
                                 {item.name}
                               </span>
                             </span>
@@ -264,9 +279,15 @@ export const RunsSidebar: React.FC<RunsSidebarProps> = ({
                         </span>
                         <span
                           className="runs-sidebar-item-workflow"
-                          title={item.workflowName}
+                          title={
+                            item.isStandaloneTool
+                              ? item.toolName || item.workflowName
+                              : item.workflowName
+                          }
                         >
-                          {item.workflowName}
+                          {item.isStandaloneTool
+                            ? item.toolName || item.workflowName
+                            : item.workflowName}
                         </span>
                       </span>
                     </span>
@@ -291,7 +312,7 @@ export const RunsSidebar: React.FC<RunsSidebarProps> = ({
                         <button
                           type="button"
                           className="node-action-btn danger"
-                          title="删除轮次"
+                          title={item.isStandaloneTool ? '删除记录' : '删除轮次'}
                           aria-label={`删除 ${item.name}`}
                           onClick={(e) => {
                             e.stopPropagation();

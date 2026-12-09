@@ -52,6 +52,8 @@ import type {
   NodeRuntimeState,
   TemplateDocument,
   ToolParamField,
+  ToolRun,
+  ToolRunSummary,
   WorkflowDocument,
   WorkflowNode,
   WorkflowRun,
@@ -77,12 +79,23 @@ import {
   getGlobalRunsTooltip,
   readSidebarPinnedPreference,
   removeGlobalRun,
+  removeStandaloneToolRun,
   removeWorkflowGlobalRuns,
   renameWorkflowInGlobalRuns,
   summarizeGlobalRuns,
   upsertGlobalRun,
+  upsertStandaloneToolRun,
   writeSidebarPinnedPreference,
 } from './runs-sidebar';
+import {
+  buildStandaloneDrawerNode,
+  readStandaloneCwdPreference,
+  resolveStandaloneFollowUp,
+  shouldPromptBeforeStandaloneRun,
+  shouldShowStandaloneCwd,
+  STANDALONE_WORKFLOW_ID,
+  writeStandaloneCwdPreference,
+} from './standalone-tool';
 import {
   analyzeWorkflowRequiredInputs,
   buildRootDisplayParams,
@@ -102,9 +115,11 @@ import {
   getCutShortcutLabel,
   getDeleteShortcutLabel,
   getNewRunShortcutLabel,
+  getOpenToolsShortcutLabel,
   getToggleSidebarShortcutLabel,
   isDrawerTarget,
   isEditableTarget,
+  isOpenToolsShortcut,
   isToggleSidebarShortcut,
   isTopbarOrPopoverTarget,
   NEW_RUN_ARIA_KEYSHORTCUTS,
@@ -163,6 +178,10 @@ interface EditingNodeState {
   tool: InstalledTool;
 }
 
+type StandaloneModalState =
+  | { mode: 'create'; tool: InstalledTool; initialCwd: string }
+  | { mode: 'edit'; tool: InstalledTool; run: ToolRun };
+
 const WorkspaceCanvas: React.FC = () => {
   const { getViewport, setViewport } = useReactFlow();
   const updateNodeInternals = useUpdateNodeInternals();
@@ -172,11 +191,14 @@ const WorkspaceCanvas: React.FC = () => {
   const [templates, setTemplates] = useState<TemplateDocument[]>([]);
   const [activeWorkflow, setActiveWorkflow] = useState<WorkflowDocument | null>(null);
   const [tools, setTools] = useState<InstalledTool[]>([]);
+  const [workspaceCwd, setWorkspaceCwd] = useState<string>('');
   const [blueprintStates, setBlueprintStates] = useState<Record<string, NodeRuntimeState>>({});
   const [runs, setRuns] = useState<WorkflowRunSummary[]>([]);
   const [globalRuns, setGlobalRuns] = useState<GlobalRunItem[]>([]);
   const [activeRunId, setActiveRunId] = useState<string | null>(null);
   const [activeRun, setActiveRun] = useState<WorkflowRun | null>(null);
+  const [activeToolRun, setActiveToolRun] = useState<ToolRun | null>(null);
+  const [standaloneModal, setStandaloneModal] = useState<StandaloneModalState | null>(null);
   const [sidebarPinned, setSidebarPinned] = useState<boolean>(() =>
     readSidebarPinnedPreference()
   );
@@ -317,6 +339,9 @@ const WorkspaceCanvas: React.FC = () => {
     return () => window.removeEventListener('storage', handleStorage);
   }, []);
 
+  const activeToolRunIdRef = useRef<string | null>(null);
+  activeToolRunIdRef.current = activeToolRun?.id ?? null;
+
   const clearSelection = useCallback(() => {
     setSelectedNodeIds((prev) => (prev.size === 0 ? prev : new Set()));
   }, []);
@@ -327,6 +352,8 @@ const WorkspaceCanvas: React.FC = () => {
       return;
     }
     setShowMemoDrawer(false);
+    setActiveToolRun(null);
+    activeToolRunIdRef.current = null;
     setSelectedNodeIds((prev) =>
       prev.size === 1 && prev.has(nodeId) ? prev : new Set([nodeId])
     );
@@ -500,6 +527,9 @@ const WorkspaceCanvas: React.FC = () => {
   const loadTools = useCallback(async () => {
     const res = await api.listTools(false);
     setTools(res.tools);
+    if (res.workspaceCwd) {
+      setWorkspaceCwd(res.workspaceCwd);
+    }
   }, []);
 
   const loadTemplates = useCallback(async () => {
@@ -658,6 +688,27 @@ const WorkspaceCanvas: React.FC = () => {
 
           if (msg.type === 'node:state') {
             const st = msg.payload as NodeRuntimeState;
+            if (st.workflowId === STANDALONE_WORKFLOW_ID && st.runId) {
+              if (st.runId === activeToolRunIdRef.current) {
+                setActiveToolRun((prev) => {
+                  if (!prev || prev.id !== st.runId) return prev;
+                  const nextStatus = st.status === 'idle' ? prev.status : st.status;
+                  return {
+                    ...prev,
+                    name: st.resolvedTitle?.trim() || prev.name,
+                    status: nextStatus,
+                    endedAt:
+                      nextStatus === 'success' ||
+                      nextStatus === 'failed' ||
+                      nextStatus === 'stopped'
+                        ? st.endedAt || prev.endedAt
+                        : undefined,
+                    state: st,
+                  };
+                });
+              }
+              return;
+            }
             if (!st.runId) {
               // Blueprint execution state changed across any workflow: refresh global list
               void loadGlobalRuns();
@@ -673,6 +724,33 @@ const WorkspaceCanvas: React.FC = () => {
               }
             } else {
               setBlueprintStates((prev) => ({ ...prev, [st.nodeId]: st }));
+            }
+          } else if (msg.type === 'tool-run:updated') {
+            const payload = msg.payload as { toolRun: ToolRunSummary };
+            setGlobalRuns((prev) => upsertStandaloneToolRun(prev, payload.toolRun));
+            if (payload.toolRun.id === activeToolRunIdRef.current) {
+              setActiveToolRun((prev) =>
+                prev && prev.id === payload.toolRun.id
+                  ? {
+                      ...prev,
+                      name: payload.toolRun.name,
+                      status: payload.toolRun.status,
+                      updatedAt: payload.toolRun.updatedAt,
+                      endedAt: payload.toolRun.endedAt,
+                    }
+                  : prev
+              );
+            }
+          } else if (msg.type === 'tool-runs:updated') {
+            const payload = msg.payload as { deletedRunId?: string } | undefined;
+            if (payload?.deletedRunId) {
+              setGlobalRuns((prev) => removeStandaloneToolRun(prev, payload.deletedRunId!));
+              if (payload.deletedRunId === activeToolRunIdRef.current) {
+                setActiveToolRun(null);
+                activeToolRunIdRef.current = null;
+              }
+            } else {
+              void loadGlobalRuns();
             }
           } else if (msg.type === 'run:updated') {
             const payload = msg.payload as {
@@ -1497,8 +1575,196 @@ const WorkspaceCanvas: React.FC = () => {
     });
   }, []);
 
+  const executeStandaloneCleanup = useCallback(
+    async (runId: string, force = false) => {
+      try {
+        const res = await api.cleanupToolRun(runId, { force });
+        if (activeToolRunIdRef.current === runId) {
+          const latest = res.states.tool;
+          if (latest) {
+            setActiveToolRun((prev) =>
+              prev && prev.id === runId ? { ...prev, state: latest } : prev
+            );
+          }
+        }
+        void loadGlobalRuns();
+        if (res.needsForce && !force) {
+          setCleanupConfirm({
+            title: '确认强制清理',
+            blockedNodes: res.blockedNodes,
+            failedNodes: res.failedNodes,
+            confirmLabel: '强制清理',
+            onConfirmForce: async () => {
+              await executeStandaloneCleanup(runId, true);
+            },
+          });
+          return;
+        }
+        if (res.failedNodes.length > 0 && !force) {
+          showToast(res.failedNodes[0].error || '资源清理失败');
+          return;
+        }
+        if (res.cleanedNodeIds.length > 0) {
+          showToast('已清理资源');
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [loadGlobalRuns, showToast]
+  );
+
+  const performDeleteStandaloneToolRun = useCallback(
+    async (runId: string, options: { cleanup?: boolean; force?: boolean }) => {
+      await api.deleteToolRun(runId, options);
+      setGlobalRuns((prev) => removeStandaloneToolRun(prev, runId));
+      if (activeToolRunIdRef.current === runId) {
+        setActiveToolRun(null);
+        activeToolRunIdRef.current = null;
+      }
+    },
+    []
+  );
+
+  const deleteStandaloneToolRunWithCleanup = useCallback(
+    async (runId: string) => {
+      try {
+        await performDeleteStandaloneToolRun(runId, { cleanup: true, force: false });
+      } catch (err) {
+        if (err instanceof CleanupConflictError) {
+          void loadGlobalRuns();
+          setCleanupConfirm({
+            title: err.needsForce ? '确认强制清理' : '清理失败',
+            blockedNodes: err.blockedNodes,
+            failedNodes: err.failedNodes,
+            confirmLabel: '强制清理并删除',
+            skipLabel: '仅删除记录',
+            onConfirmForce: err.needsForce
+              ? () => performDeleteStandaloneToolRun(runId, { cleanup: true, force: true })
+              : undefined,
+            onSkipCleanup: () => performDeleteStandaloneToolRun(runId, { cleanup: false }),
+          });
+          return;
+        }
+        showToast(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [loadGlobalRuns, performDeleteStandaloneToolRun, showToast]
+  );
+
+  const handleOpenStandaloneToolRun = useCallback(
+    (run: ToolRun) => {
+      setShowMemoDrawer(false);
+      setContextMenu(null);
+      setNodePicker(null);
+      setPinnedParamId(null);
+      setHoveredParamId(null);
+      clearSelection();
+      setActiveToolRun(run);
+      activeToolRunIdRef.current = run.id;
+    },
+    [clearSelection]
+  );
+
+  const handleStartStandaloneToolRun = useCallback(
+    async (tool: InstalledTool, params: Record<string, unknown>, cwd: string) => {
+      const effectiveCwd = cwd.trim();
+      if (effectiveCwd) {
+        writeStandaloneCwdPreference(effectiveCwd);
+      }
+      const res = await api.runToolStandalone(tool.manifest.id, {
+        params,
+        cwd: effectiveCwd || undefined,
+      });
+      setStandaloneModal(null);
+      setGlobalRuns((prev) =>
+        upsertStandaloneToolRun(prev, {
+          id: res.toolRun.id,
+          toolId: res.toolRun.toolId,
+          toolName: res.toolRun.toolName,
+          toolIcon: res.toolRun.toolIcon,
+          name: res.toolRun.name,
+          cwd: res.toolRun.cwd,
+          status: res.toolRun.status,
+          createdAt: res.toolRun.createdAt,
+          updatedAt: res.toolRun.updatedAt,
+          startedAt: res.toolRun.startedAt,
+          endedAt: res.toolRun.endedAt,
+        })
+      );
+      handleOpenStandaloneToolRun(res.toolRun);
+    },
+    [handleOpenStandaloneToolRun]
+  );
+
+  const handleRerunEditedStandaloneToolRun = useCallback(
+    async (runId: string, params: Record<string, unknown>, cwd: string) => {
+      const effectiveCwd = cwd.trim();
+      if (effectiveCwd) {
+        writeStandaloneCwdPreference(effectiveCwd);
+      }
+      const res = await api.rerunToolRun(runId, {
+        params,
+        cwd: effectiveCwd || undefined,
+      });
+      setStandaloneModal(null);
+      setGlobalRuns((prev) =>
+        upsertStandaloneToolRun(prev, {
+          id: res.toolRun.id,
+          toolId: res.toolRun.toolId,
+          toolName: res.toolRun.toolName,
+          toolIcon: res.toolRun.toolIcon,
+          name: res.toolRun.name,
+          cwd: res.toolRun.cwd,
+          status: res.toolRun.status,
+          createdAt: res.toolRun.createdAt,
+          updatedAt: res.toolRun.updatedAt,
+          startedAt: res.toolRun.startedAt,
+          endedAt: res.toolRun.endedAt,
+        })
+      );
+      handleOpenStandaloneToolRun(res.toolRun);
+    },
+    [handleOpenStandaloneToolRun]
+  );
+
+  const handleTriggerStandaloneTool = useCallback(
+    (tool: InstalledTool) => {
+      setShowToolsModal(false);
+      const defaultCwd = readStandaloneCwdPreference(workspaceCwd);
+      if (!shouldPromptBeforeStandaloneRun(tool.manifest)) {
+        void handleStartStandaloneToolRun(tool, {}, defaultCwd).catch((err) => {
+          showToast(err instanceof Error ? err.message : String(err));
+        });
+        return;
+      }
+      setStandaloneModal({
+        mode: 'create',
+        tool,
+        initialCwd: defaultCwd,
+      });
+    },
+    [workspaceCwd, handleStartStandaloneToolRun, showToast]
+  );
+
   const handleSelectGlobalRun = useCallback(
     async (item: GlobalRunItem) => {
+      if (item.isStandaloneTool) {
+        try {
+          const res = await api.getToolRun(item.id);
+          handleOpenStandaloneToolRun(res.toolRun);
+          if (!sidebarPinnedRef.current) {
+            setSidebarOpen(false);
+          }
+        } catch (err) {
+          showToast(err instanceof Error ? err.message : String(err));
+        }
+        return;
+      }
+
+      setActiveToolRun(null);
+      activeToolRunIdRef.current = null;
+
       if (item.workflowId === activeWorkflowIdRef.current) {
         await handleSwitchRunView(item.isBlueprint ? BLUEPRINT_VIEW_VALUE : item.id);
       } else {
@@ -1535,12 +1801,25 @@ const WorkspaceCanvas: React.FC = () => {
         setSidebarOpen(false);
       }
     },
-    [applyWorkflowLayoutDirection, clearSelection, handleSwitchRunView, loadRunDetail, scheduleSmartViewport]
+    [
+      applyWorkflowLayoutDirection,
+      clearSelection,
+      handleOpenStandaloneToolRun,
+      handleSwitchRunView,
+      loadRunDetail,
+      scheduleSmartViewport,
+      showToast,
+    ]
   );
 
   const handleStopGlobalRun = useCallback(
     async (item: GlobalRunItem) => {
-      if (item.isBlueprint) {
+      if (item.isStandaloneTool) {
+        const res = await api.stopToolRun(item.id);
+        if (activeToolRunIdRef.current === item.id) {
+          setActiveToolRun(res.toolRun);
+        }
+      } else if (item.isBlueprint) {
         await api.stopWorkflow(item.workflowId);
       } else {
         await api.stopRun(item.workflowId, item.id);
@@ -1552,17 +1831,25 @@ const WorkspaceCanvas: React.FC = () => {
 
   const handleCleanupGlobalRun = useCallback(
     async (item: GlobalRunItem) => {
+      if (item.isStandaloneTool) {
+        await executeStandaloneCleanup(item.id);
+        return;
+      }
       await executeCleanup(item.workflowId, item.isBlueprint ? null : item.id);
     },
-    [executeCleanup]
+    [executeCleanup, executeStandaloneCleanup]
   );
 
   const handleDeleteGlobalRun = useCallback(
     async (item: GlobalRunItem) => {
+      if (item.isStandaloneTool) {
+        await deleteStandaloneToolRunWithCleanup(item.id);
+        return;
+      }
       if (item.isBlueprint) return;
       await deleteRunWithCleanup(item.workflowId, item.id);
     },
-    [deleteRunWithCleanup]
+    [deleteRunWithCleanup, deleteStandaloneToolRunWithCleanup]
   );
 
   const ensureNodeVisible = useCallback(
@@ -1617,6 +1904,8 @@ const WorkspaceCanvas: React.FC = () => {
     setNodePicker(null);
     setPinnedParamId(null);
     setHoveredParamId(null);
+    setActiveToolRun(null);
+    activeToolRunIdRef.current = null;
     clearSelection();
     setShowMemoDrawer(true);
   }, [activeWorkflow, clearSelection]);
@@ -2413,6 +2702,7 @@ const WorkspaceCanvas: React.FC = () => {
           nodePicker ||
           pendingTool ||
           editingNode ||
+          standaloneModal ||
           showToolsModal ||
           showSaveModal ||
           cleanupConfirm ||
@@ -2429,6 +2719,13 @@ const WorkspaceCanvas: React.FC = () => {
       const targetEl = e.target as HTMLElement | null;
       const hasOpenDropdown = Boolean(document.querySelector('.dropdown-menu'));
       const isEditable = isEditableTarget(targetEl);
+
+      if (!isEditable && !hasOpenDropdown && isOpenToolsShortcut(e)) {
+        e.preventDefault();
+        e.stopPropagation();
+        setShowToolsModal(true);
+        return;
+      }
 
       if (!isEditable && !hasOpenDropdown && isToggleSidebarShortcut(e)) {
         e.preventDefault();
@@ -2454,6 +2751,14 @@ const WorkspaceCanvas: React.FC = () => {
         e.preventDefault();
         e.stopPropagation();
         setShowMemoDrawer(false);
+        return;
+      }
+
+      if (e.key === 'Escape' && !isEditable && !hasOpenDropdown && activeToolRun) {
+        e.preventDefault();
+        e.stopPropagation();
+        setActiveToolRun(null);
+        activeToolRunIdRef.current = null;
         return;
       }
 
@@ -2627,6 +2932,7 @@ const WorkspaceCanvas: React.FC = () => {
           nodePicker ||
           pendingTool ||
           editingNode ||
+          standaloneModal ||
           showToolsModal ||
           showSaveModal ||
           cleanupConfirm ||
@@ -2673,6 +2979,8 @@ const WorkspaceCanvas: React.FC = () => {
     nodePicker,
     pendingTool,
     editingNode,
+    standaloneModal,
+    activeToolRun,
     showToolsModal,
     showSaveModal,
     cleanupConfirm,
@@ -2798,6 +3106,7 @@ const WorkspaceCanvas: React.FC = () => {
   }, [runs]);
 
   const globalSummary = useMemo(() => summarizeGlobalRuns(globalRuns), [globalRuns]);
+  const openToolsShortcutLabel = useMemo(() => getOpenToolsShortcutLabel(), []);
   const globalRunsTooltip = useMemo(
     () => getGlobalRunsTooltip(globalSummary, toggleSidebarShortcutLabel),
     [globalSummary, toggleSidebarShortcutLabel]
@@ -2816,6 +3125,7 @@ const WorkspaceCanvas: React.FC = () => {
         items={globalRuns}
         activeWorkflowId={activeWorkflow?.id ?? null}
         activeRunId={activeRunId}
+        activeToolRunId={activeToolRun?.id ?? null}
         onSelectRun={(item) => void handleSelectGlobalRun(item)}
         onStopRun={(item) => void handleStopGlobalRun(item)}
         onCleanupRun={(item) => void handleCleanupGlobalRun(item)}
@@ -2957,6 +3267,7 @@ const WorkspaceCanvas: React.FC = () => {
           <button
             type="button"
             className="icon-btn"
+            title={`CLI 工具 (${openToolsShortcutLabel})`}
             onClick={() => setShowToolsModal(true)}
           >
             <Icon name="box" />
@@ -3281,6 +3592,26 @@ const WorkspaceCanvas: React.FC = () => {
         />
       )}
 
+      {standaloneModal && (
+        <ParamModal
+          tool={standaloneModal.tool}
+          initialValues={standaloneModal.mode === 'edit' ? standaloneModal.run.params : undefined}
+          initialCwd={
+            standaloneModal.mode === 'edit'
+              ? standaloneModal.run.cwd || workspaceCwd
+              : standaloneModal.initialCwd
+          }
+          showStandaloneCwd={shouldShowStandaloneCwd(standaloneModal.tool.manifest)}
+          mode={standaloneModal.mode === 'edit' ? 'standalone-edit' : 'standalone'}
+          onCancel={() => setStandaloneModal(null)}
+          onRunStandalone={(params, cwd) =>
+            standaloneModal.mode === 'edit'
+              ? handleRerunEditedStandaloneToolRun(standaloneModal.run.id, params, cwd)
+              : handleStartStandaloneToolRun(standaloneModal.tool, params, cwd)
+          }
+        />
+      )}
+
       {showMemoDrawer && activeWorkflow && (
         <WorkflowMemoDrawer
           workflowId={activeWorkflow.id}
@@ -3290,7 +3621,77 @@ const WorkspaceCanvas: React.FC = () => {
         />
       )}
 
-      {!showMemoDrawer && selectedNode && selectedNode.kind === 'root' && activeWorkflow && (
+      {!showMemoDrawer &&
+        activeToolRun &&
+        (() => {
+          const standaloneNode = buildStandaloneDrawerNode(activeToolRun);
+          const standaloneManifest = toolsById.get(activeToolRun.toolId);
+          const standaloneInstalled = installedById.get(activeToolRun.toolId);
+          const standaloneDisplay = resolveNodeDisplay(
+            standaloneNode,
+            standaloneManifest || { name: activeToolRun.toolName },
+            activeToolRun.state
+          );
+          const standaloneFollowUp = resolveStandaloneFollowUp(activeToolRun, standaloneManifest);
+          return (
+            <OutputDrawer
+              node={standaloneNode}
+              displayTitle={standaloneDisplay.primary}
+              displayDetail={standaloneDisplay.detail}
+              hasChildren={false}
+              runtime={activeToolRun.state}
+              canEdit={Boolean(standaloneInstalled)}
+              followUp={standaloneFollowUp.config}
+              canFollowUp={standaloneFollowUp.canFollowUp}
+              onEdit={
+                standaloneInstalled
+                  ? () =>
+                      setStandaloneModal({
+                        mode: 'edit',
+                        tool: standaloneInstalled,
+                        run: activeToolRun,
+                      })
+                  : undefined
+              }
+              onRun={() => {
+                void api
+                  .rerunToolRun(activeToolRun.id)
+                  .then((res) => {
+                    if (activeToolRunIdRef.current === res.toolRun.id) {
+                      setActiveToolRun(res.toolRun);
+                    }
+                  })
+                  .catch((err) => {
+                    showToast(err instanceof Error ? err.message : String(err));
+                  });
+              }}
+              onStop={() => {
+                void api
+                  .stopToolRun(activeToolRun.id)
+                  .then((res) => {
+                    if (activeToolRunIdRef.current === res.toolRun.id) {
+                      setActiveToolRun(res.toolRun);
+                    }
+                    void loadGlobalRuns();
+                  })
+                  .catch((err) => {
+                    showToast(err instanceof Error ? err.message : String(err));
+                  });
+              }}
+              onCleanup={() => void executeStandaloneCleanup(activeToolRun.id)}
+              onOpenExternal={handleOpenExternal}
+              onFollowUp={async (input) => {
+                await api.followUpToolRun(activeToolRun.id, input);
+              }}
+              onClose={() => {
+                setActiveToolRun(null);
+                activeToolRunIdRef.current = null;
+              }}
+            />
+          );
+        })()}
+
+      {!showMemoDrawer && !activeToolRun && selectedNode && selectedNode.kind === 'root' && activeWorkflow && (
         <WorkflowInputsDrawer
           workflow={activeWorkflow}
           toolsById={toolsById}
@@ -3316,7 +3717,7 @@ const WorkspaceCanvas: React.FC = () => {
         />
       )}
 
-      {!showMemoDrawer && selectedNode &&
+      {!showMemoDrawer && !activeToolRun && selectedNode &&
         selectedNode.kind === 'tool' &&
         (() => {
           const selectedDisplay = resolveNodeDisplay(
@@ -3395,6 +3796,7 @@ const WorkspaceCanvas: React.FC = () => {
         <ToolsModal
           onClose={() => setShowToolsModal(false)}
           onChanged={loadTools}
+          onRunTool={handleTriggerStandaloneTool}
         />
       )}
 

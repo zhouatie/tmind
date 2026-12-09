@@ -9,13 +9,19 @@ import { WebSocketServer, WebSocket } from 'ws';
 import {
   ExecutionEngine,
   RunStore,
+  STANDALONE_GROUP_NAME,
+  STANDALONE_NODE_ID,
+  STANDALONE_WORKFLOW_ID,
   TemplateStore,
   ToolRegistry,
+  ToolRunStore,
   WorkflowStore,
+  buildStandaloneWorkflowDoc,
   collectSubtreeIds,
   collectSubtreesIds,
   computeNodeTitle,
   computeRunStatus,
+  computeToolRunStatus,
   countCleanableStates,
   createId,
   ensureDir,
@@ -25,6 +31,7 @@ import {
   parseOutputJson,
   resolveNodeContext,
   toRunSummary,
+  toToolRunSummary,
   type ClipboardNodeInput,
   type GlobalRunItem,
   type NodeLogEvent,
@@ -33,6 +40,7 @@ import {
   type RunWorkflowResult,
   type TemplateOutputScope,
   type ToolParamField,
+  type ToolRun,
   type WorkflowNode,
   type WorkflowRun,
 } from '@tmind/core';
@@ -54,6 +62,7 @@ export interface RunningServer {
   store: WorkflowStore;
   templates: TemplateStore;
   runs: RunStore;
+  toolRuns: ToolRunStore;
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -167,10 +176,12 @@ function sanitizeWorkflowInputs(raw: unknown): ToolParamField[] {
 export async function startServer(options: StartServerOptions = {}): Promise<RunningServer> {
   const host = options.host || '127.0.0.1';
   const port = options.port ?? 3456;
-  const registry = new ToolRegistry(options.workspaceCwd || process.cwd());
+  const workspaceCwd = options.workspaceCwd || process.cwd();
+  const registry = new ToolRegistry(workspaceCwd);
   const store = new WorkflowStore();
   const templates = new TemplateStore();
   const runs = new RunStore();
+  const toolRuns = new ToolRunStore();
   const engine = new ExecutionEngine(registry);
 
   const app = new Hono();
@@ -187,7 +198,83 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   };
 
   const activeRuns = new Map<string, WorkflowRun>();
+  const activeToolRuns = new Map<string, ToolRun>();
   const runCacheKey = (workflowId: string, runId: string) => `${workflowId}:${runId}`;
+
+  const getOrLoadToolRun = (runId: string): ToolRun | undefined => {
+    const cached = activeToolRuns.get(runId);
+    if (cached) {
+      const liveState = engine.getNodeState(STANDALONE_WORKFLOW_ID, STANDALONE_NODE_ID, runId);
+      if (liveState) {
+        cached.state = liveState;
+      }
+      return cached;
+    }
+
+    const loaded = toolRuns.load(runId, {
+      normalizeDeadActive: !engine.getActiveRunIds(STANDALONE_WORKFLOW_ID).has(runId),
+    });
+    if (!loaded) return undefined;
+
+    engine.hydrateRunStates(STANDALONE_WORKFLOW_ID, runId, {
+      [STANDALONE_NODE_ID]: loaded.state,
+    });
+    activeToolRuns.set(runId, loaded);
+    return loaded;
+  };
+
+  const persistToolRunStateUpdate = (state: NodeRuntimeState): void => {
+    if (!state.runId) return;
+    const toolRun = getOrLoadToolRun(state.runId);
+    if (!toolRun) return;
+
+    const prevState = toolRun.state;
+    const prevStatus = toolRun.status;
+    const prevName = toolRun.name;
+    const prevCleanableCount = countCleanableStates({ [STANDALONE_NODE_ID]: prevState });
+
+    const metaChanged =
+      !prevState ||
+      prevState.status !== state.status ||
+      prevState.waitingReason !== state.waitingReason ||
+      prevState.resolvedTitle !== state.resolvedTitle ||
+      prevState.externalUrl !== state.externalUrl ||
+      prevState.error !== state.error ||
+      prevState.cleanupStatus !== state.cleanupStatus ||
+      prevState.cleanupReason !== state.cleanupReason ||
+      prevState.cleanupResourceLabel !== state.cleanupResourceLabel ||
+      prevState.cleanedAt !== state.cleanedAt ||
+      !shallowRecordEqual(prevState.resolvedContext, state.resolvedContext);
+
+    toolRun.state = state;
+    if (state.resolvedTitle?.trim()) {
+      toolRun.name = state.resolvedTitle.trim();
+    }
+
+    const nextStatus = computeToolRunStatus(state);
+    const nextCleanableCount = countCleanableStates({ [STANDALONE_NODE_ID]: state });
+    toolRun.status = nextStatus;
+    if (nextStatus === 'success' || nextStatus === 'failed' || nextStatus === 'stopped') {
+      toolRun.endedAt = state.endedAt || new Date().toISOString();
+    } else {
+      toolRun.endedAt = undefined;
+    }
+
+    if (metaChanged || nextStatus !== prevStatus || toolRun.name !== prevName) {
+      const saved = toolRuns.save(toolRun);
+      toolRun.updatedAt = saved.updatedAt;
+      if (
+        nextStatus !== prevStatus ||
+        nextCleanableCount !== prevCleanableCount ||
+        toolRun.name !== prevName
+      ) {
+        broadcast({
+          type: 'tool-run:updated',
+          payload: { toolRun: toToolRunSummary(toolRun) },
+        });
+      }
+    }
+  };
 
   const getOrLoadRun = (workflowId: string, runId: string): WorkflowRun | undefined => {
     const key = runCacheKey(workflowId, runId);
@@ -358,7 +445,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
 
   engine.on('node:state', (state: NodeRuntimeState) => {
     broadcast({ type: 'node:state', payload: state });
-    if (state.runId) {
+    if (state.workflowId === STANDALONE_WORKFLOW_ID && state.runId) {
+      persistToolRunStateUpdate(state);
+    } else if (state.runId) {
       persistRunStateUpdate(state);
     } else {
       void persistNodeRuntimeContext(state).catch(() => {});
@@ -399,7 +488,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   app.get('/api/tools', async (c) => {
     const check = c.req.query('check') === '1' || c.req.query('check') === 'true';
     const tools = await registry.listTools({ checkAvailability: check });
-    return c.json({ tools });
+    return c.json({ tools, workspaceCwd });
   });
 
   app.post('/api/tools/install', async (c) => {
@@ -506,6 +595,284 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       return c.json({ error: `Tool not found in global registry: ${id}` }, 404);
     }
     broadcast({ type: 'tools:updated' });
+    return c.json({ ok: true });
+  });
+
+  // Standalone Tool Runs API
+  app.get('/api/tool-runs', (c) => {
+    return c.json({
+      toolRuns: toolRuns.list(engine.getActiveRunIds(STANDALONE_WORKFLOW_ID)),
+    });
+  });
+
+  app.post('/api/tools/:id/runs', async (c) => {
+    const id = c.req.param('id');
+    const tool = await registry.getTool(id);
+    if (!tool) {
+      return c.json({ error: `Tool not found: ${id}` }, 404);
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      params?: Record<string, unknown>;
+      cwd?: string;
+      name?: string;
+    };
+
+    const params =
+      body.params && typeof body.params === 'object' && !Array.isArray(body.params)
+        ? body.params
+        : {};
+    const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : workspaceCwd;
+    const toolRun = toolRuns.create(tool.manifest, {
+      params,
+      cwd,
+      name: typeof body.name === 'string' ? body.name : undefined,
+    });
+    activeToolRuns.set(toolRun.id, toolRun);
+    broadcast({
+      type: 'tool-run:updated',
+      payload: { toolRun: toToolRunSummary(toolRun) },
+    });
+
+    const doc = buildStandaloneWorkflowDoc(toolRun);
+    void engine
+      .runNode(doc, STANDALONE_NODE_ID, {
+        runId: toolRun.id,
+        baseContext: toolRun.cwd ? { cwd: toolRun.cwd } : undefined,
+      })
+      .catch(() => {});
+
+    return c.json({ toolRun }, 201);
+  });
+
+  app.get('/api/tool-runs/:runId', (c) => {
+    const runId = c.req.param('runId');
+    const toolRun = getOrLoadToolRun(runId);
+    if (!toolRun) {
+      return c.json({ error: `Tool run not found: ${runId}` }, 404);
+    }
+    return c.json({ toolRun });
+  });
+
+  app.post('/api/tool-runs/:runId/rerun', async (c) => {
+    const runId = c.req.param('runId');
+    const toolRun = getOrLoadToolRun(runId);
+    if (!toolRun) {
+      return c.json({ error: `Tool run not found: ${runId}` }, 404);
+    }
+    const tool = await registry.getTool(toolRun.toolId);
+    if (!tool) {
+      return c.json({ error: `Tool not installed: ${toolRun.toolId}` }, 404);
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      params?: Record<string, unknown>;
+      cwd?: string;
+      name?: string;
+    };
+
+    if (body.params && typeof body.params === 'object' && !Array.isArray(body.params)) {
+      toolRun.params = { ...body.params };
+    }
+    if (typeof body.cwd === 'string') {
+      toolRun.cwd = body.cwd.trim() || workspaceCwd;
+    }
+    toolRun.toolName = tool.manifest.name;
+    toolRun.toolIcon = tool.manifest.icon;
+    toolRun.name = computeNodeTitle(
+      tool.manifest,
+      toolRun.params,
+      toolRun.cwd ? { cwd: toolRun.cwd } : {},
+      typeof body.name === 'string' ? body.name : undefined
+    );
+    toolRun.status = 'running';
+    toolRun.startedAt = new Date().toISOString();
+    toolRun.endedAt = undefined;
+    toolRun.state = {
+      workflowId: STANDALONE_WORKFLOW_ID,
+      runId: toolRun.id,
+      nodeId: STANDALONE_NODE_ID,
+      status: 'running',
+      output: '',
+      startedAt: toolRun.startedAt,
+      ...(toolRun.cwd ? { cwd: toolRun.cwd } : {}),
+    };
+    const saved = toolRuns.save(toolRun);
+    toolRun.updatedAt = saved.updatedAt;
+    broadcast({
+      type: 'tool-run:updated',
+      payload: { toolRun: toToolRunSummary(toolRun) },
+    });
+
+    const doc = buildStandaloneWorkflowDoc(toolRun);
+    void engine
+      .runNode(doc, STANDALONE_NODE_ID, {
+        runId: toolRun.id,
+        baseContext: toolRun.cwd ? { cwd: toolRun.cwd } : undefined,
+      })
+      .catch(() => {});
+
+    return c.json({ toolRun });
+  });
+
+  app.post('/api/tool-runs/:runId/stop', async (c) => {
+    const runId = c.req.param('runId');
+    const toolRun = getOrLoadToolRun(runId);
+    if (!toolRun) {
+      return c.json({ error: `Tool run not found: ${runId}` }, 404);
+    }
+    await engine.stopNode(STANDALONE_WORKFLOW_ID, STANDALONE_NODE_ID, runId);
+    const liveState = engine.getNodeState(STANDALONE_WORKFLOW_ID, STANDALONE_NODE_ID, runId);
+    if (liveState) {
+      toolRun.state = liveState;
+    } else if (toolRun.status === 'running' || toolRun.status === 'ready') {
+      toolRun.state = {
+        ...toolRun.state,
+        status: 'stopped',
+        endedAt: new Date().toISOString(),
+      };
+    }
+    toolRun.status = computeToolRunStatus(toolRun.state);
+    toolRun.endedAt = toolRun.state.endedAt || new Date().toISOString();
+    const saved = toolRuns.save(toolRun);
+    toolRun.updatedAt = saved.updatedAt;
+    broadcast({
+      type: 'tool-run:updated',
+      payload: { toolRun: toToolRunSummary(toolRun) },
+    });
+    return c.json({ ok: true, toolRun });
+  });
+
+  app.post('/api/tool-runs/:runId/follow-up', async (c) => {
+    const runId = c.req.param('runId');
+    const toolRun = getOrLoadToolRun(runId);
+    if (!toolRun) {
+      return c.json({ error: `Tool run not found: ${runId}` }, 404);
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as { input?: string };
+    const input = typeof body.input === 'string' ? body.input.trim() : '';
+    if (!input) {
+      return c.json({ error: 'Follow-up input is required' }, 400);
+    }
+
+    const current = engine.getNodeState(STANDALONE_WORKFLOW_ID, STANDALONE_NODE_ID, runId);
+    if (current?.status === 'running') {
+      return c.json({ error: 'Tool is currently running' }, 409);
+    }
+
+    const doc = buildStandaloneWorkflowDoc(toolRun);
+    const baseContext = toolRun.cwd ? { cwd: toolRun.cwd } : undefined;
+    try {
+      await engine.assertCanFollowUp(doc, STANDALONE_NODE_ID, {
+        runId: toolRun.id,
+        baseContext,
+      });
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : String(err) },
+        400
+      );
+    }
+
+    void engine
+      .followUpNode(doc, STANDALONE_NODE_ID, input, {
+        runId: toolRun.id,
+        baseContext,
+      })
+      .catch(() => {});
+    return c.json({ ok: true });
+  });
+
+  app.post('/api/tool-runs/:runId/cleanup', async (c) => {
+    const runId = c.req.param('runId');
+    const toolRun = getOrLoadToolRun(runId);
+    if (!toolRun) {
+      return c.json({ error: `Tool run not found: ${runId}` }, 404);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as { force?: boolean };
+    const doc = buildStandaloneWorkflowDoc(toolRun);
+    const baseContext = toolRun.cwd ? { cwd: toolRun.cwd } : undefined;
+    const result = await engine.cleanupNodes(doc, {
+      runId: toolRun.id,
+      baseContext,
+      force: Boolean(body.force),
+    });
+    if (result.states[STANDALONE_NODE_ID]) {
+      toolRun.state = result.states[STANDALONE_NODE_ID];
+      toolRun.status = computeToolRunStatus(toolRun.state);
+      const saved = toolRuns.save(toolRun);
+      toolRun.updatedAt = saved.updatedAt;
+      broadcast({
+        type: 'tool-run:updated',
+        payload: { toolRun: toToolRunSummary(toolRun) },
+      });
+    }
+    return c.json(result);
+  });
+
+  app.delete('/api/tool-runs/:runId', async (c) => {
+    const runId = c.req.param('runId');
+    const cleanup = c.req.query('cleanup') === '1' || c.req.query('cleanup') === 'true';
+    const force = c.req.query('force') === '1' || c.req.query('force') === 'true';
+
+    if (cleanup) {
+      const toolRun = getOrLoadToolRun(runId);
+      if (toolRun) {
+        const doc = buildStandaloneWorkflowDoc(toolRun);
+        const baseContext = toolRun.cwd ? { cwd: toolRun.cwd } : undefined;
+        const cleanupRes = await engine.cleanupNodes(doc, {
+          runId: toolRun.id,
+          baseContext,
+          force,
+        });
+        if (cleanupRes.states[STANDALONE_NODE_ID]) {
+          toolRun.state = cleanupRes.states[STANDALONE_NODE_ID];
+          toolRun.status = computeToolRunStatus(toolRun.state);
+          toolRuns.save(toolRun);
+          broadcast({
+            type: 'tool-run:updated',
+            payload: { toolRun: toToolRunSummary(toolRun) },
+          });
+        }
+        if (cleanupRes.needsForce && !force) {
+          return c.json(
+            {
+              error: '存在未保存改动，需要确认强制清理',
+              needsForce: true,
+              blockedNodes: cleanupRes.blockedNodes,
+              failedNodes: cleanupRes.failedNodes,
+              cleanedNodeIds: cleanupRes.cleanedNodeIds,
+            },
+            409
+          );
+        }
+        if (!cleanupRes.ok && !force && cleanupRes.failedNodes.length > 0) {
+          return c.json(
+            {
+              error: cleanupRes.failedNodes[0].error || '资源清理失败',
+              needsForce: false,
+              blockedNodes: cleanupRes.blockedNodes,
+              failedNodes: cleanupRes.failedNodes,
+              cleanedNodeIds: cleanupRes.cleanedNodeIds,
+            },
+            409
+          );
+        }
+      }
+    }
+
+    await engine.stopNode(STANDALONE_WORKFLOW_ID, STANDALONE_NODE_ID, runId);
+    engine.clearRunStates(STANDALONE_WORKFLOW_ID, runId);
+    activeToolRuns.delete(runId);
+    const removed = toolRuns.delete(runId);
+    if (!removed) {
+      return c.json({ error: `Tool run not found: ${runId}` }, 404);
+    }
+    broadcast({
+      type: 'tool-runs:updated',
+      payload: { deletedRunId: runId },
+    });
     return c.json({ ok: true });
   });
 
@@ -1166,6 +1533,27 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       }
     }
 
+    // Include standalone CLI tool runs
+    const standaloneRuns = toolRuns.list(engine.getActiveRunIds(STANDALONE_WORKFLOW_ID));
+    for (const tr of standaloneRuns) {
+      items.push({
+        id: tr.id,
+        workflowId: STANDALONE_WORKFLOW_ID,
+        workflowName: STANDALONE_GROUP_NAME,
+        name: tr.name,
+        status: tr.status,
+        isStandaloneTool: true,
+        toolId: tr.toolId,
+        toolName: tr.toolName,
+        ...(tr.toolIcon ? { toolIcon: tr.toolIcon } : {}),
+        ...(tr.cleanableCount ? { cleanableCount: tr.cleanableCount } : {}),
+        createdAt: tr.createdAt,
+        updatedAt: tr.updatedAt,
+        startedAt: tr.startedAt,
+        ...(tr.endedAt ? { endedAt: tr.endedAt } : {}),
+      });
+    }
+
     items.sort((a, b) => {
       const byUpdated = b.updatedAt.localeCompare(a.updatedAt);
       return byUpdated !== 0 ? byUpdated : b.createdAt.localeCompare(a.createdAt);
@@ -1627,6 +2015,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           store,
           templates,
           runs,
+          toolRuns,
           close: () => {
             if (closingPromise) return closingPromise;
             closingPromise = (async () => {

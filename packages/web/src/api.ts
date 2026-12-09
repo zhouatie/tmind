@@ -8,6 +8,8 @@ import type {
   TemplateDocument,
   ToolParamField,
   ToolParamOption,
+  ToolRun,
+  ToolRunSummary,
   WorkflowDocument,
   WorkflowNode,
   WorkflowRun,
@@ -60,7 +62,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  listTools(check = false): Promise<{ tools: InstalledTool[] }> {
+  listTools(check = false): Promise<{ tools: InstalledTool[]; workspaceCwd?: string }> {
     return request(`/api/tools${check ? '?check=1' : ''}`);
   },
   installToolsFromPath(path: string): Promise<{ installed: InstalledTool[] }> {
@@ -100,6 +102,72 @@ export const api = {
   },
   removeTool(id: string): Promise<{ ok: boolean }> {
     return request(`/api/tools/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  },
+
+  // Standalone Tool Runs API
+  listToolRuns(): Promise<{ toolRuns: ToolRunSummary[] }> {
+    return request('/api/tool-runs');
+  },
+  runToolStandalone(
+    toolId: string,
+    payload: {
+      params?: Record<string, unknown>;
+      cwd?: string;
+      name?: string;
+    } = {}
+  ): Promise<{ toolRun: ToolRun }> {
+    return request(`/api/tools/${encodeURIComponent(toolId)}/runs`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  getToolRun(runId: string): Promise<{ toolRun: ToolRun }> {
+    return request(`/api/tool-runs/${encodeURIComponent(runId)}`);
+  },
+  rerunToolRun(
+    runId: string,
+    payload: {
+      params?: Record<string, unknown>;
+      cwd?: string;
+      name?: string;
+    } = {}
+  ): Promise<{ toolRun: ToolRun }> {
+    return request(`/api/tool-runs/${encodeURIComponent(runId)}/rerun`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  stopToolRun(runId: string): Promise<{ ok: boolean; toolRun: ToolRun }> {
+    return request(`/api/tool-runs/${encodeURIComponent(runId)}/stop`, {
+      method: 'POST',
+    });
+  },
+  followUpToolRun(runId: string, input: string): Promise<{ ok: boolean }> {
+    return request(`/api/tool-runs/${encodeURIComponent(runId)}/follow-up`, {
+      method: 'POST',
+      body: JSON.stringify({ input }),
+    });
+  },
+  cleanupToolRun(
+    runId: string,
+    payload: { force?: boolean } = {}
+  ): Promise<CleanupResult> {
+    return request(`/api/tool-runs/${encodeURIComponent(runId)}/cleanup`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  deleteToolRun(
+    runId: string,
+    options?: { cleanup?: boolean; force?: boolean }
+  ): Promise<{ ok: boolean }> {
+    const params = new URLSearchParams();
+    if (options?.cleanup) params.set('cleanup', '1');
+    if (options?.force) params.set('force', '1');
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    return request(`/api/tool-runs/${encodeURIComponent(runId)}${qs}`, {
       method: 'DELETE',
     });
   },

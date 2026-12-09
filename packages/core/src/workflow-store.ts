@@ -185,7 +185,8 @@ export function resolveNodeContext(
   toolsById: Map<string, ToolManifest>,
   includeSelf: boolean = true,
   runtimeStates?: Record<string, NodeRuntimeState> | Map<string, NodeRuntimeState>,
-  inputs?: Record<string, unknown>
+  inputs?: Record<string, unknown>,
+  initialContext?: Record<string, string>
 ): Record<string, string> {
   const byId = new Map(doc.nodes.map((n) => [n.id, n]));
   const chain: WorkflowNode[] = [];
@@ -198,6 +199,13 @@ export function resolveNodeContext(
 
   const effectiveChain = includeSelf ? chain : chain.slice(0, -1);
   const context: Record<string, string> = {};
+  if (initialContext) {
+    for (const [k, v] of Object.entries(initialContext)) {
+      if (typeof v === 'string' && v.trim()) {
+        context[k] = v.trim();
+      }
+    }
+  }
 
   for (const node of effectiveChain) {
     if (node.kind !== 'tool' || !node.toolId) {

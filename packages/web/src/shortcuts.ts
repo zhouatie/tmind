@@ -84,6 +84,10 @@ export function getToggleSidebarShortcutLabel(isMac = isMacPlatform()): string {
   return isMac ? '⌘B' : 'Ctrl+B';
 }
 
+export function getOpenToolsShortcutLabel(isMac = isMacPlatform()): string {
+  return isMac ? '⌘K' : 'Ctrl+K';
+}
+
 export function getToggleCollapseShortcutLabel(isMac = isMacPlatform()): string {
   return isMac ? '⌘/' : 'Ctrl+/';
 }
@@ -96,6 +100,17 @@ export function isToggleSidebarShortcut(e: KeyEventLike): boolean {
     !e.shiftKey &&
     !e.altKey &&
     e.key.toLowerCase() === 'b'
+  );
+}
+
+export function isOpenToolsShortcut(e: KeyEventLike): boolean {
+  return (
+    !e.isComposing &&
+    !e.repeat &&
+    (e.metaKey || e.ctrlKey) &&
+    !e.shiftKey &&
+    !e.altKey &&
+    e.key.toLowerCase() === 'k'
   );
 }
 

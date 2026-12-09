@@ -217,6 +217,42 @@ export interface GlobalRunItem {
   name: string;
   status: RunStatus;
   isBlueprint?: boolean;
+  isStandaloneTool?: boolean;
+  toolId?: string;
+  toolName?: string;
+  toolIcon?: string;
+  cleanableCount?: number;
+  createdAt: string;
+  updatedAt: string;
+  startedAt: string;
+  endedAt?: string;
+}
+
+export interface ToolRun {
+  version: 1;
+  id: string;
+  toolId: string;
+  toolName: string;
+  toolIcon?: string;
+  name: string;
+  cwd?: string;
+  params: Record<string, unknown>;
+  status: RunStatus;
+  createdAt: string;
+  updatedAt: string;
+  startedAt: string;
+  endedAt?: string;
+  state: NodeRuntimeState;
+}
+
+export interface ToolRunSummary {
+  id: string;
+  toolId: string;
+  toolName: string;
+  toolIcon?: string;
+  name: string;
+  cwd?: string;
+  status: RunStatus;
   cleanableCount?: number;
   createdAt: string;
   updatedAt: string;

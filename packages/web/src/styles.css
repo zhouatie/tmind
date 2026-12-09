@@ -2423,11 +2423,84 @@ button {
 }
 
 /* Tools List inside Tools Modal (flat rows, spacing only, no dividers/boxes) */
+.tools-install-row {
+  margin-bottom: 16px;
+}
+
+.tools-search-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 44px;
+  padding: 0 12px;
+  border-radius: 12px;
+  background: var(--surface);
+  transition: box-shadow 140ms ease, background-color 140ms ease;
+}
+
+.tools-search-bar:focus-within {
+  box-shadow: 0 0 0 2px rgba(0, 113, 227, 0.24);
+}
+
+.tools-search-input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: none;
+  background: transparent;
+  font-family: inherit;
+  font-size: 14px;
+  font-weight: 400;
+  color: var(--text-primary);
+  outline: none;
+}
+
+.tools-search-input::placeholder {
+  color: var(--text-secondary);
+}
+
+.tools-search-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background-color 120ms ease;
+}
+
+.tools-search-clear:hover {
+  background: rgba(24, 24, 24, 0.06);
+}
+
+.tools-empty {
+  padding: 28px 0 8px;
+  text-align: center;
+  font-size: 14px;
+  color: var(--text-secondary);
+}
+
 .tool-list {
   display: flex;
   flex-direction: column;
-  gap: 8px;
-  margin-top: 20px;
+  gap: 4px;
+  margin-top: 16px;
+  max-height: 360px;
+  overflow-x: hidden;
+  overflow-y: auto;
+  margin-left: -12px;
+  margin-right: -12px;
+  padding: 0;
+  scrollbar-width: thin;
+}
+
+.modal-header-actions .node-action-btn.is-active {
+  background: rgba(0, 113, 227, 0.1);
 }
 
 .tool-row {
@@ -2435,7 +2508,20 @@ button {
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 4px 0;
+  padding: 8px 12px;
+  border-radius: 12px;
+  transition: background-color 120ms ease;
+}
+
+.tool-row.is-runnable {
+  cursor: pointer;
+}
+
+.tool-row.is-runnable:hover,
+.tool-row.is-runnable.is-active,
+.tool-row.is-runnable:focus-visible {
+  background: var(--surface);
+  outline: none;
 }
 
 .tool-row-main {
@@ -2449,18 +2535,27 @@ button {
   font-size: 14px;
   font-weight: 500;
   color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tool-row-category {
   font-size: 14px;
   color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .tool-row-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
   flex-shrink: 0;
+}
+
+.tool-row-actions .status-dot {
+  margin-left: 8px;
 }
 
 .tool-row .node-action-btn {
@@ -2469,8 +2564,13 @@ button {
 }
 
 .tool-row:hover .node-action-btn,
+.tool-row.is-active .node-action-btn,
 .tool-row:focus-within .node-action-btn {
   opacity: 1;
+}
+
+.tool-row .tool-run-btn:hover {
+  background: rgba(0, 113, 227, 0.1);
 }
 
 .error-text {

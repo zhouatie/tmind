@@ -23,7 +23,7 @@ export interface OutputDrawerProps {
   canFollowUp?: boolean;
   onEdit?: () => void;
   onRun: () => void;
-  onContinue: () => void;
+  onContinue?: () => void;
   onStop: () => void;
   onCleanup?: () => void;
   onOpenExternal?: (url: string) => void;
@@ -87,6 +87,7 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
       runtime?.cleanupStatus === 'failed');
   const isCleaning = runtime?.cleanupStatus === 'cleaning';
   const showHeaderContinue =
+    Boolean(onContinue) &&
     node.kind === 'tool' &&
     !isRunning &&
     !isWaiting &&

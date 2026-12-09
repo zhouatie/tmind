@@ -1,4 +1,5 @@
-import type { GlobalRunItem, RunStatus, WorkflowRunSummary } from './types';
+import type { GlobalRunItem, RunStatus, ToolRunSummary, WorkflowRunSummary } from './types';
+import { STANDALONE_GROUP_NAME, STANDALONE_WORKFLOW_ID } from './standalone-tool';
 
 export const RUNS_SIDEBAR_PINNED_STORAGE_KEY = 'tmind:runs-sidebar:pinned';
 export const BLUEPRINT_GLOBAL_RUN_ID = '__blueprint__';
@@ -158,6 +159,42 @@ export function removeGlobalRun(
   return items.filter(
     (item) => !(item.workflowId === workflowId && item.id === runId && !item.isBlueprint)
   );
+}
+
+export function upsertStandaloneToolRun(
+  items: GlobalRunItem[],
+  toolRun: ToolRunSummary
+): GlobalRunItem[] {
+  const nextItem: GlobalRunItem = {
+    id: toolRun.id,
+    workflowId: STANDALONE_WORKFLOW_ID,
+    workflowName: STANDALONE_GROUP_NAME,
+    name: toolRun.name,
+    status: toolRun.status,
+    isStandaloneTool: true,
+    toolId: toolRun.toolId,
+    toolName: toolRun.toolName,
+    ...(toolRun.toolIcon ? { toolIcon: toolRun.toolIcon } : {}),
+    ...(toolRun.cleanableCount ? { cleanableCount: toolRun.cleanableCount } : {}),
+    createdAt: toolRun.createdAt,
+    updatedAt: toolRun.updatedAt,
+    startedAt: toolRun.startedAt,
+    ...(toolRun.endedAt ? { endedAt: toolRun.endedAt } : {}),
+  };
+  const filtered = items.filter(
+    (item) => !(item.isStandaloneTool && item.id === toolRun.id)
+  );
+  return [nextItem, ...filtered].sort((a, b) => {
+    const byUpdated = b.updatedAt.localeCompare(a.updatedAt);
+    return byUpdated !== 0 ? byUpdated : b.createdAt.localeCompare(a.createdAt);
+  });
+}
+
+export function removeStandaloneToolRun(
+  items: GlobalRunItem[],
+  runId: string
+): GlobalRunItem[] {
+  return items.filter((item) => !(item.isStandaloneTool && item.id === runId));
 }
 
 export function removeWorkflowGlobalRuns(
