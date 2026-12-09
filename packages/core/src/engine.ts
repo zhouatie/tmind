@@ -500,6 +500,22 @@ export class ExecutionEngine extends EventEmitter {
       return missingState;
     }
 
+    if (manifest.mode === 'config') {
+      const nonExecutableState: NodeRuntimeState = {
+        workflowId: doc.id,
+        ...(publicRunId ? { runId: publicRunId } : {}),
+        nodeId: node.id,
+        status: 'failed',
+        output: '',
+        error: `Tool "${manifest.id}" is configuration-only and cannot run as a workflow node.`,
+        startedAt: new Date().toISOString(),
+        endedAt: new Date().toISOString(),
+        exitCode: 1,
+      };
+      this.emitState(nonExecutableState);
+      return nonExecutableState;
+    }
+
     // Stop any previous active run on this node in this run scope
     await this.stopNode(doc.id, node.id, runId);
 

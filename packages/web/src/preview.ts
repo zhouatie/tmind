@@ -23,7 +23,9 @@ function basenamePosix(value: string): string {
 }
 
 export function formatToolMode(mode: ToolManifest['mode']): string {
-  return mode === 'daemon' ? '后台常驻' : '单次执行';
+  if (mode === 'daemon') return '后台常驻';
+  if (mode === 'config') return '配置工具';
+  return '单次执行';
 }
 
 export function formatCwdLabel(cwd?: string): string | null {
@@ -155,7 +157,7 @@ export function renderCommandPreview(
     return { hasValue, rendered: value };
   };
 
-  return manifest.command
+  return (manifest.command || '')
     .replace(/\{\{\s*([^}]+?)\s*\}\}/g, (_match, rawExpr: string) => {
       const candidates = rawExpr.split('||');
       if (candidates.length === 1) {

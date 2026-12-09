@@ -107,6 +107,27 @@ function normalizeProfile(name, raw, fallback = {}) {
   };
 }
 
+function normalizeCallerOverride(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const backendRaw =
+    typeof raw.backend === 'string' ? raw.backend.trim().toLowerCase() : '';
+  const backend = VALID_BACKENDS.has(backendRaw) && backendRaw !== 'auto' ? backendRaw : '';
+  const provider = typeof raw.provider === 'string' ? raw.provider.trim() : '';
+  const model = typeof raw.model === 'string' ? raw.model.trim() : '';
+  const options = normalizeOptions(raw.options);
+  if (!backend && !provider && !model && Object.keys(options).length === 0) {
+    return null;
+  }
+  return {
+    ...(backend ? { backend } : {}),
+    ...(provider ? { provider } : {}),
+    ...(model ? { model } : {}),
+    ...(Object.keys(options).length > 0 ? { options } : {}),
+  };
+}
+
 export function mergeWithBuiltinConfig(rawUserConfig) {
   const user =
     rawUserConfig && typeof rawUserConfig === 'object' && !Array.isArray(rawUserConfig)
@@ -140,6 +161,22 @@ export function mergeWithBuiltinConfig(rawUserConfig) {
     }
   }
 
+  const callerOverrides = {};
+  if (
+    user.callerOverrides &&
+    typeof user.callerOverrides === 'object' &&
+    !Array.isArray(user.callerOverrides)
+  ) {
+    for (const [caller, rawOverride] of Object.entries(user.callerOverrides)) {
+      const k = String(caller || '').trim();
+      if (!k) continue;
+      const normalizedOverride = normalizeCallerOverride(rawOverride);
+      if (normalizedOverride) {
+        callerOverrides[k] = normalizedOverride;
+      }
+    }
+  }
+
   const defaultProfile =
     typeof user.defaultProfile === 'string' && user.defaultProfile.trim()
       ? user.defaultProfile.trim()
@@ -159,6 +196,7 @@ export function mergeWithBuiltinConfig(rawUserConfig) {
     ...(defaultProvider ? { defaultProvider } : {}),
     profiles,
     callerDefaults,
+    ...(Object.keys(callerOverrides).length > 0 ? { callerOverrides } : {}),
   };
 }
 
@@ -310,18 +348,18 @@ export function resolveExecutionConfig(flags = {}, configInput = null, env = pro
     ? parseModelSpec(envModelRaw, envProviderRaw, envBackend)
     : { backend: envBackend, provider: envProviderRaw, model: '' };
 
-  let backend =
-    parsedFlagSpec.backend ||
-    parsedEnvSpec.backend ||
-    resolvedProfile.backend ||
-    config.defaultBackend ||
-    'auto';
+  const rawCallerOverride =
+    caller && config.callerOverrides?.[caller] ? config.callerOverrides[caller] : null;
+  const callerOverrideApplies =
+    Boolean(rawCallerOverride) && profileSource !== 'flag' && profileSource !== 'env';
 
-  if (!VALID_BACKENDS.has(backend)) {
-    throw new Error(
-      `不支持的 backend "${backend}"（可选: ${Array.from(VALID_BACKENDS).join(', ')}）`
-    );
-  }
+  const callerOverrideBackendMatches =
+    callerOverrideApplies &&
+    (!explicitBackend ||
+      explicitBackend === 'auto' ||
+      !rawCallerOverride.backend ||
+      rawCallerOverride.backend === 'auto' ||
+      rawCallerOverride.backend === explicitBackend);
 
   // Only inherit profile's provider/model/options if the forced backend is compatible with the profile's backend
   const profileBackendMatches =
@@ -330,33 +368,81 @@ export function resolveExecutionConfig(flags = {}, configInput = null, env = pro
     resolvedProfile.backend === 'auto' ||
     resolvedProfile.backend === explicitBackend;
 
+  const callerHasOwnModel = Boolean(callerOverrideBackendMatches && rawCallerOverride.model);
+  const callerSameAsProfileModel =
+    !callerHasOwnModel ||
+    (rawCallerOverride.model === resolvedProfile.model &&
+      (!rawCallerOverride.provider || rawCallerOverride.provider === resolvedProfile.provider));
+
+  const baseBackend =
+    (callerOverrideBackendMatches && rawCallerOverride.backend) ||
+    resolvedProfile.backend ||
+    config.defaultBackend ||
+    'auto';
+
+  let backend =
+    parsedFlagSpec.backend ||
+    parsedEnvSpec.backend ||
+    baseBackend;
+
+  if (!VALID_BACKENDS.has(backend)) {
+    throw new Error(
+      `不支持的 backend "${backend}"（可选: ${Array.from(VALID_BACKENDS).join(', ')}）`
+    );
+  }
+
+  const baseModel = callerHasOwnModel
+    ? rawCallerOverride.model
+    : profileBackendMatches
+      ? resolvedProfile.model
+      : '';
+
+  const baseProvider = callerHasOwnModel
+    ? rawCallerOverride.provider || ''
+    : (callerOverrideBackendMatches && rawCallerOverride.provider) ||
+      (profileBackendMatches ? resolvedProfile.provider : '') ||
+      '';
+
+  const baseProfileOptions =
+    profileBackendMatches && callerSameAsProfileModel
+      ? normalizeOptions(resolvedProfile.options)
+      : {};
+  const baseOptions = callerOverrideBackendMatches
+    ? {
+        ...baseProfileOptions,
+        ...normalizeOptions(rawCallerOverride.options),
+      }
+    : profileBackendMatches
+      ? normalizeOptions(resolvedProfile.options)
+      : {};
+
   const modelOverridden = Boolean(parsedFlagSpec.model || parsedEnvSpec.model);
   const providerOverridden = Boolean(parsedFlagSpec.provider || parsedEnvSpec.provider);
 
   const model =
     parsedFlagSpec.model ||
     parsedEnvSpec.model ||
-    (profileBackendMatches ? resolvedProfile.model : '') ||
+    baseModel ||
     '';
 
+  const allowDefaultProvider = backend === 't3' || backend === 'auto';
   const provider =
     parsedFlagSpec.provider ||
     parsedEnvSpec.provider ||
-    (profileBackendMatches ? resolvedProfile.provider : '') ||
-    config.defaultProvider ||
+    baseProvider ||
+    (allowDefaultProvider ? config.defaultProvider : '') ||
     '';
 
   const flagOptions = normalizeOptions(flags.options);
   const hasFlagOptions = Object.keys(flagOptions).length > 0;
 
   // If the caller explicitly overrode the model to a different model without passing --option,
-  // do not carry over potentially model-specific options (e.g. effort vs reasoningEffort) from the profile.
-  const sameAsProfileModel =
+  // do not carry over potentially model-specific options (e.g. effort vs reasoningEffort) from the profile/override.
+  const sameAsBaseModel =
     !modelOverridden ||
-    (model === resolvedProfile.model && (!providerOverridden || provider === resolvedProfile.provider));
+    (model === baseModel && (!providerOverridden || provider === baseProvider));
 
-  const inheritedOptions =
-    profileBackendMatches && sameAsProfileModel ? normalizeOptions(resolvedProfile.options) : {};
+  const inheritedOptions = sameAsBaseModel ? baseOptions : {};
 
   const options = {
     ...inheritedOptions,

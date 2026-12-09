@@ -206,85 +206,51 @@
   "checkCommand": "which git-merge-cli && which git",
   "installCommand": "if [ -d ./plugins/tools/git-merge ]; then npm install -g ./plugins/tools/git-merge && (which agent-cli >/dev/null 2>&1 || [ ! -d ./plugins/tools/agent-cli ] || npm install -g ./plugins/tools/agent-cli); else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/git-merge ./plugins/tools/agent-cli' >&2; exit 1; fi",
   "configure": {
-    "title": "统一 Agent 模型配置",
-    "readCommand": "agent-cli config read-form",
-    "saveCommand": "agent-cli config write-form --coding-model {{shell:params.codingModel}} --coding-level {{shell:params.codingLevel}} --balanced-model {{shell:params.balancedModel}} --balanced-level {{shell:params.balancedLevel}} --fast-model {{shell:params.fastModel}} --fast-level {{shell:params.fastLevel}}",
+    "readCommand": "agent-cli config read-form --caller git-merge",
+    "saveCommand": "agent-cli config write-form --caller git-merge --profile {{shell:params.profile}} --model {{shell:params.model}} --level {{shell:params.level}}",
     "params": [
       {
-        "key": "codingModel",
-        "label": "强推理模型 (coding)",
+        "key": "profile",
+        "label": "默认档位",
+        "type": "select",
+        "default": "coding",
+        "options": [
+          {
+            "label": "轻量快速（fast）",
+            "value": "fast"
+          },
+          {
+            "label": "均衡（balanced）",
+            "value": "balanced"
+          },
+          {
+            "label": "强推理（coding）",
+            "value": "coding"
+          }
+        ],
+        "optionsCommand": "agent-cli profiles --format options --no-default"
+      },
+      {
+        "key": "model",
+        "label": "指定模型",
         "type": "select",
         "default": "",
         "options": [
           {
-            "label": "跟随默认模型",
+            "label": "跟随档位默认",
             "value": ""
           }
         ],
-        "optionsCommand": "agent-cli models --format options --include-empty --empty-label '跟随默认模型'"
+        "optionsCommand": "agent-cli models --format options --include-empty --empty-label '跟随档位默认'"
       },
       {
-        "key": "balancedModel",
-        "label": "均衡模型 (balanced)",
-        "type": "select",
-        "default": "",
-        "options": [
-          {
-            "label": "跟随默认模型",
-            "value": ""
-          }
-        ],
-        "optionsCommand": "agent-cli models --format options --include-empty --empty-label '跟随默认模型'"
-      },
-      {
-        "key": "fastModel",
-        "label": "轻量模型 (fast)",
-        "type": "select",
-        "default": "",
-        "options": [
-          {
-            "label": "跟随默认模型",
-            "value": ""
-          }
-        ],
-        "optionsCommand": "agent-cli models --format options --include-empty --empty-label '跟随默认模型'"
-      },
-      {
-        "key": "codingLevel",
-        "label": "coding 推理强度",
+        "key": "level",
+        "label": "推理强度",
         "type": "select",
         "default": "",
         "advanced": true,
         "options": [
-          { "label": "默认", "value": "" },
-          { "label": "low", "value": "low" },
-          { "label": "medium", "value": "medium" },
-          { "label": "high", "value": "high" },
-          { "label": "xhigh", "value": "xhigh" }
-        ]
-      },
-      {
-        "key": "balancedLevel",
-        "label": "balanced 推理强度",
-        "type": "select",
-        "default": "",
-        "advanced": true,
-        "options": [
-          { "label": "默认", "value": "" },
-          { "label": "low", "value": "low" },
-          { "label": "medium", "value": "medium" },
-          { "label": "high", "value": "high" },
-          { "label": "xhigh", "value": "xhigh" }
-        ]
-      },
-      {
-        "key": "fastLevel",
-        "label": "fast 推理强度",
-        "type": "select",
-        "default": "",
-        "advanced": true,
-        "options": [
-          { "label": "默认", "value": "" },
+          { "label": "跟随档位默认", "value": "" },
           { "label": "low", "value": "low" },
           { "label": "medium", "value": "medium" },
           { "label": "high", "value": "high" },

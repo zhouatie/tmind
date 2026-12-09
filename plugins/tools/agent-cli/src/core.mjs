@@ -102,6 +102,7 @@ export function parseArgs(argv) {
     'json',
     'force',
     'include-empty',
+    'no-default',
     'clear-options',
     'clear-model',
     'clear-provider',
@@ -1296,6 +1297,41 @@ function applyFormProfileUpdate(existing, rawModelSpec, rawLevel) {
   };
 }
 
+function applyCallerOverrideUpdate(existingOverride, targetProfile, rawModelSpec, rawLevel) {
+  const modelSpec = String(rawModelSpec ?? '').trim();
+  const level = String(rawLevel ?? '').trim().toLowerCase();
+  const hasLevel = Boolean(level && level !== 'default');
+
+  if (!modelSpec && !hasLevel) {
+    return null;
+  }
+
+  if (!modelSpec) {
+    const optKey =
+      inferOptionKeyForProfile(targetProfile?.backend, targetProfile?.provider) || 'effort';
+    return {
+      options: { [optKey]: level },
+    };
+  }
+
+  const parsed = parseModelSpec(modelSpec);
+  const nextBackend = parsed.backend || (parsed.provider ? 't3' : existingOverride?.backend || 't3');
+  const nextProvider = nextBackend === 't3' ? parsed.provider || existingOverride?.provider || '' : '';
+  const nextModel = parsed.model || '';
+  const nextOptions = {};
+  if (hasLevel) {
+    const optKey = inferOptionKeyForProfile(nextBackend, nextProvider) || 'effort';
+    nextOptions[optKey] = level;
+  }
+
+  return {
+    backend: nextBackend,
+    ...(nextProvider ? { provider: nextProvider } : {}),
+    model: nextModel,
+    ...(Object.keys(nextOptions).length > 0 ? { options: nextOptions } : {}),
+  };
+}
+
 export async function discoverLocalModels(config, deps = {}) {
   const fsImpl = deps.fs || fs;
   const env = deps.env || process.env;
@@ -1354,23 +1390,29 @@ export async function discoverLocalModels(config, deps = {}) {
     }
   }
 
-  // 2. Models already configured in agent-cli config
-  if (config?.profiles && typeof config.profiles === 'object') {
-    for (const profile of Object.values(config.profiles)) {
-      const val = formatProfileModelValue(profile);
-      if (!val) continue;
-      const disp =
-        profile.backend === 'claude'
-          ? 'Claude CLI'
-          : profile.backend === 'codex'
-            ? 'Codex CLI'
-            : getProviderDisplayName(profile.provider || '');
-      addItem({
-        value: val,
-        label: disp ? `${disp} · ${profile.model}` : val,
-        source: 'configured',
-      });
-    }
+  // 2. Models already configured in agent-cli config (profiles & per-caller overrides)
+  const configuredEntries = [
+    ...(config?.profiles && typeof config.profiles === 'object'
+      ? Object.values(config.profiles)
+      : []),
+    ...(config?.callerOverrides && typeof config.callerOverrides === 'object'
+      ? Object.values(config.callerOverrides)
+      : []),
+  ];
+  for (const entry of configuredEntries) {
+    const val = formatProfileModelValue(entry);
+    if (!val) continue;
+    const disp =
+      entry.backend === 'claude'
+        ? 'Claude CLI'
+        : entry.backend === 'codex'
+          ? 'Codex CLI'
+          : getProviderDisplayName(entry.provider || '');
+    addItem({
+      value: val,
+      label: disp ? `${disp} · ${entry.model}` : val,
+      source: 'configured',
+    });
   }
 
   // 3. Enabled T3 provider catalog models from model-manifest.json
@@ -1501,25 +1543,30 @@ function handleProfiles(parsedArgs, deps) {
   });
 
   if (flags.format === 'options') {
+    const profileOptions = items.map((item) => {
+      const level = extractProfileLevel(item);
+      const detailParts = [item.model, level].filter(Boolean);
+      const suffix = detailParts.length > 0 ? ` · ${detailParts.join(' · ')}` : '';
+      return {
+        label: `${item.label}${suffix}`,
+        value: item.name,
+      };
+    });
+
+    if (flags['no-default']) {
+      stdoutWrite(`${JSON.stringify(profileOptions, null, 2)}\n`);
+      return 0;
+    }
+
     const caller = typeof flags.caller === 'string' ? flags.caller.trim() : '';
-    const defaultProfileName =
-      (caller && config.callerDefaults?.[caller]) || config.defaultProfile || 'balanced';
-    const defaultItem = items.find((i) => i.name === defaultProfileName);
-    const defaultSummary = defaultItem?.model
-      ? `${defaultProfileName} · ${defaultItem.model}`
-      : defaultProfileName;
+    const effective = resolveExecutionConfig({ caller }, config, env);
+    const defaultSummary = effective.model
+      ? `${effective.profile} · ${effective.model}`
+      : effective.profile;
 
     const optionsList = [
       { label: `默认（${defaultSummary}）`, value: '' },
-      ...items.map((item) => {
-        const level = extractProfileLevel(item);
-        const detailParts = [item.model, level].filter(Boolean);
-        const suffix = detailParts.length > 0 ? ` · ${detailParts.join(' · ')}` : '';
-        return {
-          label: `${item.label}${suffix}`,
-          value: item.name,
-        };
-      }),
+      ...profileOptions,
     ];
     stdoutWrite(`${JSON.stringify(optionsList, null, 2)}\n`);
     return 0;
@@ -1699,6 +1746,20 @@ async function handleConfig(parsedArgs, deps) {
   }
 
   if (action === 'read-form') {
+    const caller = typeof flags.caller === 'string' ? flags.caller.trim() : '';
+    if (caller) {
+      const profileName =
+        loaded.config.callerDefaults?.[caller] || loaded.config.defaultProfile || 'balanced';
+      const override = loaded.config.callerOverrides?.[caller] || null;
+      const callerForm = {
+        profile: profileName,
+        model: formatProfileModelValue(override),
+        level: extractProfileLevel(override),
+      };
+      stdoutWrite(`${JSON.stringify(callerForm, null, 2)}\n`);
+      return 0;
+    }
+
     const formValues = {
       codingModel: formatProfileModelValue(loaded.config.profiles.coding),
       codingLevel: extractProfileLevel(loaded.config.profiles.coding),
@@ -1713,6 +1774,59 @@ async function handleConfig(parsedArgs, deps) {
 
   if (action === 'write-form') {
     const nextConfig = mergeWithBuiltinConfig(loaded.config);
+    const caller = typeof flags.caller === 'string' ? flags.caller.trim() : '';
+    if (caller) {
+      if (flags.profile !== undefined) {
+        const nextProfileName = String(flags.profile).trim();
+        if (nextProfileName) {
+          if (!nextConfig.profiles[nextProfileName]) {
+            stderrWrite(
+              `档位 "${nextProfileName}" 不存在（可用: ${Object.keys(nextConfig.profiles).join(', ')}）\n`
+            );
+            return 1;
+          }
+          nextConfig.callerDefaults[caller] = nextProfileName;
+        }
+      }
+
+      const targetProfileName =
+        nextConfig.callerDefaults?.[caller] || nextConfig.defaultProfile || 'balanced';
+      const targetProfile = nextConfig.profiles[targetProfileName];
+      const existingOverride = nextConfig.callerOverrides?.[caller] || null;
+      const nextModelSpec =
+        flags.model !== undefined ? String(flags.model) : formatProfileModelValue(existingOverride);
+      const nextLevel =
+        flags.level !== undefined ? String(flags.level) : extractProfileLevel(existingOverride);
+      const updatedOverride = applyCallerOverrideUpdate(
+        existingOverride,
+        targetProfile,
+        nextModelSpec,
+        nextLevel
+      );
+      nextConfig.callerOverrides = { ...(nextConfig.callerOverrides || {}) };
+      if (updatedOverride) {
+        nextConfig.callerOverrides[caller] = updatedOverride;
+      } else {
+        delete nextConfig.callerOverrides[caller];
+      }
+
+      const saved = saveConfig(loaded.configPath, nextConfig, fsImpl);
+      stdoutWrite(
+        `${JSON.stringify(
+          {
+            ok: true,
+            configPath: loaded.configPath,
+            caller,
+            profile: saved.callerDefaults?.[caller] || saved.defaultProfile,
+            override: saved.callerOverrides?.[caller] || null,
+          },
+          null,
+          2
+        )}\n`
+      );
+      return 0;
+    }
+
     if (flags['coding-model'] !== undefined || flags['coding-level'] !== undefined) {
       nextConfig.profiles.coding = applyFormProfileUpdate(
         nextConfig.profiles.coding,

@@ -35,7 +35,7 @@ export interface ToolParamField {
   visibleWhen?: ToolParamVisibilityCondition | ToolParamVisibilityCondition[];
 }
 
-export type ToolExecutionMode = 'oneshot' | 'daemon';
+export type ToolExecutionMode = 'oneshot' | 'daemon' | 'config';
 
 export interface ToolFollowUpConfig {
   command: string;
