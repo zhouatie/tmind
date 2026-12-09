@@ -1,7 +1,14 @@
 import { hierarchy, tree } from 'd3-hierarchy';
 import type { Edge, Node } from '@xyflow/react';
+import { summarizeHiddenSubtree } from './node-collapse';
 import { resolveNodeDisplay } from './node-display';
-import type { InstalledTool, NodeRuntimeState, WorkflowDocument, WorkflowNode } from './types';
+import type {
+  InstalledTool,
+  NodeRunStatus,
+  NodeRuntimeState,
+  WorkflowDocument,
+  WorkflowNode,
+} from './types';
 import type { RootDisplayParamItem } from './workflow-inputs';
 
 export type LayoutDirection = 'horizontal' | 'vertical';
@@ -13,6 +20,9 @@ export interface MindNodeData extends Record<string, unknown> {
   displayTitle: string;
   displayDetail?: string;
   hasChildren: boolean;
+  isCollapsed?: boolean;
+  collapsedCount?: number;
+  collapsedStatus?: NodeRunStatus;
   layoutDirection: LayoutDirection;
   estimatedWidth: number;
   estimatedHeight: number;
@@ -41,6 +51,7 @@ export interface MindNodeData extends Record<string, unknown> {
   onOpenMemo?: () => void;
   onEditInputs: () => void;
   onStartRun: () => void;
+  onToggleCollapse?: (nodeId: string) => void;
   onSelectRoot?: () => void;
   onHoverRootParam?: (paramId: string | null, expectedPrevId?: string) => void;
   onClickRootParam?: (item: RootDisplayParamItem) => void;
@@ -318,6 +329,7 @@ export function buildMindmapGraph(
     onOpenMemo?: () => void;
     onEditInputs: () => void;
     onStartRun: () => void;
+    onToggleCollapse?: (nodeId: string) => void;
     onSelectRoot?: () => void;
     onHoverRootParam?: (paramId: string | null, expectedPrevId?: string) => void;
     onClickRootParam?: (item: RootDisplayParamItem) => void;
@@ -326,9 +338,11 @@ export function buildMindmapGraph(
     rootParams?: RootDisplayParamItem[];
     isRunMode?: boolean;
     direction?: LayoutDirection;
+    collapsedNodeIds?: ReadonlySet<string>;
   } = {}
 ): { nodes: Node<MindNodeData>[]; edges: Edge[] } {
   const direction: LayoutDirection = options.direction ?? 'horizontal';
+  const collapsedNodeIds = options.collapsedNodeIds;
   const byParent = new Map<string | null, WorkflowNode[]>();
   for (const n of doc.nodes) {
     const list = byParent.get(n.parentId) || [];
@@ -353,10 +367,14 @@ export function buildMindmapGraph(
     ])
   );
 
-  const buildItem = (node: WorkflowNode): TreeItem => ({
-    node,
-    children: (byParent.get(node.id) || []).map(buildItem),
-  });
+  const buildItem = (node: WorkflowNode): TreeItem => {
+    const directChildren = byParent.get(node.id) || [];
+    const isCollapsed = directChildren.length > 0 && Boolean(collapsedNodeIds?.has(node.id));
+    return {
+      node,
+      children: isCollapsed ? [] : directChildren.map(buildItem),
+    };
+  };
 
   const rootHierarchy = hierarchy<TreeItem>(buildItem(rootNode), (d) => d.children);
   const flowNodes: Node<MindNodeData>[] = [];
@@ -438,6 +456,8 @@ export function buildMindmapGraph(
     for (const hNode of rootHierarchy.descendants()) {
       const wfNode = hNode.data.node;
       const hasChildren = (byParent.get(wfNode.id)?.length || 0) > 0;
+      const isCollapsed = hasChildren && Boolean(collapsedNodeIds?.has(wfNode.id));
+      const collapsedSummary = isCollapsed ? summarizeHiddenSubtree(doc, wfNode.id, states) : null;
       const visualW = visualWidthById.get(wfNode.id) ?? MIN_NODE_WIDTH;
       const visualH = visualHeightById.get(wfNode.id) ?? NODE_PILL_HEIGHT;
       const centerX = centerXById.get(wfNode.id) ?? 0;
@@ -455,6 +475,9 @@ export function buildMindmapGraph(
           displayTitle: display?.primary ?? wfNode.title,
           ...(display?.detail ? { displayDetail: display.detail } : {}),
           hasChildren,
+          isCollapsed,
+          collapsedCount: collapsedSummary?.count ?? 0,
+          ...(collapsedSummary?.status ? { collapsedStatus: collapsedSummary.status } : {}),
           layoutDirection: 'vertical',
           estimatedWidth: visualW,
           estimatedHeight: visualH,
@@ -542,6 +565,8 @@ export function buildMindmapGraph(
   for (const hNode of laidOut.descendants()) {
     const wfNode = hNode.data.node;
     const hasChildren = (byParent.get(wfNode.id)?.length || 0) > 0;
+    const isCollapsed = hasChildren && Boolean(collapsedNodeIds?.has(wfNode.id));
+    const collapsedSummary = isCollapsed ? summarizeHiddenSubtree(doc, wfNode.id, states) : null;
     const baseY = Math.round(hNode.x / 4) * 4;
     const display = displayById.get(wfNode.id);
     const estimatedW = nodeWidthById.get(wfNode.id) ?? MIN_NODE_WIDTH;
@@ -561,6 +586,9 @@ export function buildMindmapGraph(
         displayTitle: display?.primary ?? wfNode.title,
         ...(display?.detail ? { displayDetail: display.detail } : {}),
         hasChildren,
+        isCollapsed,
+        collapsedCount: collapsedSummary?.count ?? 0,
+        ...(collapsedSummary?.status ? { collapsedStatus: collapsedSummary.status } : {}),
         layoutDirection: 'horizontal',
         estimatedWidth: estimatedW,
         estimatedHeight: estimatedH,
@@ -708,11 +736,15 @@ export function findNextMindmapNode(
 ): string | null {
   if (doc.nodes.length === 0) return null;
 
-  const byId = new Map(doc.nodes.map((n) => [n.id, n]));
-  const rootNode = doc.nodes.find((n) => n.parentId === null) || doc.nodes[0];
+  const visibleIds = flowNodes.length > 0 ? new Set(flowNodes.map((n) => n.id)) : null;
+  const visibleNodes = visibleIds ? doc.nodes.filter((n) => visibleIds.has(n.id)) : doc.nodes;
+  if (visibleNodes.length === 0) return null;
+
+  const byId = new Map(visibleNodes.map((n) => [n.id, n]));
+  const rootNode = visibleNodes.find((n) => n.parentId === null) || visibleNodes[0];
   if (!rootNode) return null;
 
-  // When no node is selected yet, any arrow key selects the root node
+  // When no visible node is selected yet, any arrow key selects the root node
   if (!currentNodeId || !byId.has(currentNodeId)) {
     return rootNode.id;
   }
@@ -744,7 +776,7 @@ export function findNextMindmapNode(
     depthById.set(id, d);
     return d;
   };
-  for (const n of doc.nodes) {
+  for (const n of visibleNodes) {
     getDepth(n.id);
   }
 
@@ -762,7 +794,7 @@ export function findNextMindmapNode(
   }
 
   if (direction === childKey) {
-    const children = doc.nodes
+    const children = visibleNodes
       .filter((n) => n.parentId === current.id)
       .sort((a, b) => crossAxisOf(a.id) - crossAxisOf(b.id));
     if (children.length === 0) return current.id;
@@ -787,7 +819,7 @@ export function findNextMindmapNode(
 
   // Cross-axis keys: navigate siblings and same-depth cousins in visual order
   const currentDepth = getDepth(current.id);
-  const sameDepth = doc.nodes
+  const sameDepth = visibleNodes
     .filter((n) => getDepth(n.id) === currentDepth)
     .sort((a, b) => crossAxisOf(a.id) - crossAxisOf(b.id));
 

@@ -16,6 +16,7 @@ export interface TargetElementLike {
 export type CanvasShortcutAction =
   | 'new-run'
   | 'execute-selected'
+  | 'toggle-collapse'
   | 'copy'
   | 'cut'
   | 'paste'
@@ -30,6 +31,7 @@ export interface CanvasShortcutContext {
   isEditable: boolean;
   selectedNodeKind: 'root' | 'tool' | null;
   selectedCount?: number;
+  selectedHasChildren?: boolean;
   hasSelectedToolNodes?: boolean;
   hasClipboardNodes?: boolean;
   hasTextSelection?: boolean;
@@ -82,6 +84,10 @@ export function getToggleSidebarShortcutLabel(isMac = isMacPlatform()): string {
   return isMac ? '⌘B' : 'Ctrl+B';
 }
 
+export function getToggleCollapseShortcutLabel(isMac = isMacPlatform()): string {
+  return isMac ? '⌘/' : 'Ctrl+/';
+}
+
 export function isToggleSidebarShortcut(e: KeyEventLike): boolean {
   return (
     !e.isComposing &&
@@ -90,6 +96,17 @@ export function isToggleSidebarShortcut(e: KeyEventLike): boolean {
     !e.shiftKey &&
     !e.altKey &&
     e.key.toLowerCase() === 'b'
+  );
+}
+
+export function isToggleCollapseShortcut(e: KeyEventLike): boolean {
+  return (
+    !e.isComposing &&
+    !e.repeat &&
+    (e.metaKey || e.ctrlKey) &&
+    !e.shiftKey &&
+    !e.altKey &&
+    e.key === '/'
   );
 }
 
@@ -237,6 +254,14 @@ export function resolveCanvasShortcutAction(
   }
 
   if (ctx.isTopbarOrPopover) {
+    return null;
+  }
+
+  if (isToggleCollapseShortcut(e)) {
+    const selectedCount = ctx.selectedCount ?? (ctx.selectedNodeKind ? 1 : 0);
+    if (!ctx.isDrawerTarget && selectedCount === 1 && ctx.selectedHasChildren) {
+      return 'toggle-collapse';
+    }
     return null;
   }
 

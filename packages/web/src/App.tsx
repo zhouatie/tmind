@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   ReactFlow,
   ReactFlowProvider,
@@ -25,6 +25,17 @@ import {
   type NodeParamHighlightRole,
 } from './layout';
 import { resolveNodeDisplay } from './node-display';
+import {
+  computeAnchoredViewportForNode,
+  expandAncestorsOfNode,
+  expandNodeAndAncestors,
+  getDescendantNodeIds,
+  pruneCollapsedNodeIds,
+  readCollapsedNodesPreference,
+  summarizeHiddenSubtree,
+  toggleNodeCollapsed,
+  writeCollapsedNodesPreference,
+} from './node-collapse';
 import {
   computeGraphBounds,
   computeSmartViewport,
@@ -172,6 +183,7 @@ const WorkspaceCanvas: React.FC = () => {
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => readSidebarPinnedPreference());
 
   const [selectedNodeIds, setSelectedNodeIds] = useState<Set<string>>(() => new Set());
+  const [collapsedNodeIds, setCollapsedNodeIds] = useState<Set<string>>(() => new Set());
   const [hoveredParamId, setHoveredParamId] = useState<string | null>(null);
   const [pinnedParamId, setPinnedParamId] = useState<string | null>(null);
   const [hoveredToolNodeId, setHoveredToolNodeId] = useState<string | null>(null);
@@ -247,6 +259,10 @@ const WorkspaceCanvas: React.FC = () => {
   sidebarOpenRef.current = sidebarOpen;
   const selectedNodeIdsRef = useRef<Set<string>>(selectedNodeIds);
   selectedNodeIdsRef.current = selectedNodeIds;
+  const collapsedNodeIdsRef = useRef<Set<string>>(collapsedNodeIds);
+  collapsedNodeIdsRef.current = collapsedNodeIds;
+  const collapsedWorkflowIdRef = useRef<string | null>(null);
+  const pendingCollapseAnchorRef = useRef<{ nodeId: string; x: number; y: number } | null>(null);
   const clipboardRef = useRef<NodeClipboardEnvelope | null>(clipboard);
   clipboardRef.current = clipboard;
   const toastTimerRef = useRef<number | null>(null);
@@ -438,12 +454,38 @@ const WorkspaceCanvas: React.FC = () => {
     [applySmartViewport]
   );
 
-  const applyWorkflowLayoutDirection = useCallback((doc: WorkflowDocument) => {
-    const nextDir = resolveWorkflowLayoutDirection(doc);
-    measuredByIdRef.current.clear();
-    layoutDirectionRef.current = nextDir;
-    setLayoutDirection(nextDir);
+  const syncWorkflowCollapsedState = useCallback((doc: WorkflowDocument | null) => {
+    if (!doc) {
+      collapsedWorkflowIdRef.current = null;
+      collapsedNodeIdsRef.current = new Set();
+      setCollapsedNodeIds((prev) => (prev.size === 0 ? prev : new Set()));
+      return;
+    }
+    const isWorkflowSwitch = collapsedWorkflowIdRef.current !== doc.id;
+    collapsedWorkflowIdRef.current = doc.id;
+    const base = isWorkflowSwitch
+      ? readCollapsedNodesPreference(doc.id)
+      : collapsedNodeIdsRef.current;
+    const { next, changed } = pruneCollapsedNodeIds(doc, base);
+    if (isWorkflowSwitch || changed) {
+      collapsedNodeIdsRef.current = next;
+      setCollapsedNodeIds(next);
+      if (changed) {
+        writeCollapsedNodesPreference(doc.id, next);
+      }
+    }
   }, []);
+
+  const applyWorkflowLayoutDirection = useCallback(
+    (doc: WorkflowDocument) => {
+      const nextDir = resolveWorkflowLayoutDirection(doc);
+      measuredByIdRef.current.clear();
+      layoutDirectionRef.current = nextDir;
+      setLayoutDirection(nextDir);
+      syncWorkflowCollapsedState(doc);
+    },
+    [syncWorkflowCollapsedState]
+  );
 
   const toolsById = useMemo(
     () => new Map(tools.map((t) => [t.manifest.id, t.manifest])),
@@ -761,8 +803,9 @@ const WorkspaceCanvas: React.FC = () => {
     };
   }, [loadGlobalRuns, loadTools, loadWorkflowById, syncWorkflowsAfterChange]);
 
-  // Prune stale selected node IDs whenever the workflow node list updates
+  // Prune stale selected & collapsed node IDs whenever the workflow node list updates
   useEffect(() => {
+    syncWorkflowCollapsedState(activeWorkflow);
     if (!activeWorkflow) {
       setSelectedNodeIds((prev) => (prev.size === 0 ? prev : new Set()));
       return;
@@ -780,7 +823,80 @@ const WorkspaceCanvas: React.FC = () => {
       }
       return changed ? next : prev;
     });
-  }, [activeWorkflow]);
+  }, [activeWorkflow, syncWorkflowCollapsedState]);
+
+  const handleToggleCollapseNode = useCallback(
+    (nodeId: string) => {
+      if (!activeWorkflow) return;
+      const hasChild = activeWorkflow.nodes.some((n) => n.parentId === nodeId);
+      if (!hasChild) return;
+
+      const currentFlowNode = graphNodesRef.current.find((n) => n.id === nodeId);
+      if (currentFlowNode) {
+        pendingCollapseAnchorRef.current = {
+          nodeId,
+          x: currentFlowNode.position.x,
+          y: currentFlowNode.position.y,
+        };
+      }
+
+      const wasCollapsed = collapsedNodeIdsRef.current.has(nodeId);
+      const nextCollapsed = toggleNodeCollapsed(collapsedNodeIdsRef.current, nodeId);
+      collapsedNodeIdsRef.current = nextCollapsed;
+      setCollapsedNodeIds(nextCollapsed);
+      writeCollapsedNodesPreference(activeWorkflow.id, nextCollapsed);
+
+      if (!wasCollapsed) {
+        const hiddenIds = getDescendantNodeIds(activeWorkflow, nodeId);
+        if (hiddenIds.size > 0) {
+          setSelectedNodeIds((prev) => {
+            let changed = false;
+            const next = new Set<string>();
+            for (const id of prev) {
+              if (hiddenIds.has(id)) {
+                changed = true;
+              } else {
+                next.add(id);
+              }
+            }
+            return changed ? next : prev;
+          });
+          setHoveredToolNodeId((prev) => (prev && hiddenIds.has(prev) ? null : prev));
+          if (hoveredNodeIdRef.current && hiddenIds.has(hoveredNodeIdRef.current)) {
+            hoveredNodeIdRef.current = null;
+          }
+          setContextMenu((prev) => (prev && hiddenIds.has(prev.node.id) ? null : prev));
+          setNodePicker((prev) => (prev && hiddenIds.has(prev.node.id) ? null : prev));
+        }
+      }
+    },
+    [activeWorkflow]
+  );
+
+  const expandParentBranch = useCallback((doc: WorkflowDocument, parentId: string) => {
+    const { next, changed } = expandNodeAndAncestors(doc, collapsedNodeIdsRef.current, parentId);
+    if (!changed) return;
+    collapsedNodeIdsRef.current = next;
+    setCollapsedNodeIds(next);
+    writeCollapsedNodesPreference(doc.id, next);
+  }, []);
+
+  const expandAncestorsForNode = useCallback(
+    (nodeId: string): boolean => {
+      if (!activeWorkflow) return false;
+      const { next, changed } = expandAncestorsOfNode(
+        activeWorkflow,
+        collapsedNodeIdsRef.current,
+        nodeId
+      );
+      if (!changed) return false;
+      collapsedNodeIdsRef.current = next;
+      setCollapsedNodeIds(next);
+      writeCollapsedNodesPreference(activeWorkflow.id, next);
+      return true;
+    },
+    [activeWorkflow]
+  );
 
   const handleOpenMenu = useCallback(
     (node: WorkflowNode, x: number, y: number) => {
@@ -1213,13 +1329,14 @@ const WorkspaceCanvas: React.FC = () => {
         parentId: targetParentId,
         nodes: envelope.nodes,
       });
+      expandParentBranch(res.workflow, targetParentId);
       setActiveWorkflow(res.workflow);
       if (res.pastedRootIds.length > 0) {
         setSelectedNodeIds(new Set(res.pastedRootIds));
       }
       showToast(`已粘贴 ${res.pastedNodes.length} 个节点`);
     },
-    [activeWorkflow, showToast]
+    [activeWorkflow, expandParentBranch, showToast]
   );
 
   const handleTogglePauseAfter = useCallback(async (node: WorkflowNode) => {
@@ -1561,10 +1678,17 @@ const WorkspaceCanvas: React.FC = () => {
       setNodePicker(null);
       setPinnedParamId(null);
       setHoveredParamId(null);
+      const expanded = expandAncestorsForNode(nodeId);
       selectSingleNode(nodeId);
-      ensureNodeVisible(nodeId, true);
+      if (expanded) {
+        window.requestAnimationFrame(() => {
+          ensureNodeVisible(nodeId, true);
+        });
+      } else {
+        ensureNodeVisible(nodeId, true);
+      }
     },
-    [selectSingleNode, ensureNodeVisible]
+    [expandAncestorsForNode, selectSingleNode, ensureNodeVisible]
   );
 
   const handleClickRootParam = useCallback(
@@ -1607,6 +1731,7 @@ const WorkspaceCanvas: React.FC = () => {
         onOpenMemo: handleOpenMemoDrawer,
         onEditInputs: () => setShowInputsModal(true),
         onStartRun: handleTriggerNewRun,
+        onToggleCollapse: handleToggleCollapseNode,
         onSelectRoot: handleSelectRoot,
         onHoverRootParam: handleHoverRootParam,
         onClickRootParam: handleClickRootParam,
@@ -1615,6 +1740,7 @@ const WorkspaceCanvas: React.FC = () => {
         rootParams: rootDisplayParams,
         isRunMode: Boolean(activeRunId),
         direction: layoutDirection,
+        collapsedNodeIds,
       }
     );
   }, [
@@ -1625,6 +1751,7 @@ const WorkspaceCanvas: React.FC = () => {
     rootDisplayParams,
     activeRunId,
     layoutDirection,
+    collapsedNodeIds,
     handleOpenMenu,
     handleOpenPicker,
     handleRunNode,
@@ -1636,11 +1763,24 @@ const WorkspaceCanvas: React.FC = () => {
     handleOpenRenameActiveWorkflow,
     handleOpenMemoDrawer,
     handleTriggerNewRun,
+    handleToggleCollapseNode,
     handleSelectRoot,
     handleHoverRootParam,
     handleClickRootParam,
   ]);
   graphNodesRef.current = graph.nodes;
+
+  useLayoutEffect(() => {
+    const anchor = pendingCollapseAnchorRef.current;
+    if (!anchor) return;
+    pendingCollapseAnchorRef.current = null;
+    const nextNode = graph.nodes.find((n) => n.id === anchor.nodeId);
+    if (!nextNode) return;
+    if (nextNode.position.x === anchor.x && nextNode.position.y === anchor.y) return;
+    const vp = getViewport();
+    const anchored = computeAnchoredViewportForNode(vp, anchor, nextNode.position);
+    void setViewport(anchored, { duration: 0 });
+  }, [graph.nodes, getViewport, setViewport]);
 
   useEffect(() => {
     const ids = graph.nodes.map((n) => n.id);
@@ -1948,6 +2088,7 @@ const WorkspaceCanvas: React.FC = () => {
       params: {},
       autoRun: shouldAutoRun,
     });
+    expandParentBranch(res.workflow, parentNode.id);
     setActiveWorkflow(res.workflow);
     selectSingleNode(res.node.id);
   };
@@ -1970,6 +2111,7 @@ const WorkspaceCanvas: React.FC = () => {
       pauseAfter,
       autoRun: autoRun && !inRunMode,
     });
+    expandParentBranch(res.workflow, pendingTool.parentNode.id);
     setActiveWorkflow(res.workflow);
     setPendingTool(null);
     selectSingleNode(res.node.id);
@@ -2325,6 +2467,7 @@ const WorkspaceCanvas: React.FC = () => {
         isEditable,
         selectedNodeKind: selectedNode?.kind ?? null,
         selectedCount: selectedNodeIds.size,
+        selectedHasChildren: Boolean(selectedNode && hasChildrenById.has(selectedNode.id)),
         hasSelectedToolNodes: selectedToolNodeIds.length > 0,
         hasClipboardNodes: Boolean(effectiveClipboard && effectiveClipboard.nodes.length > 0),
         hasTextSelection,
@@ -2348,6 +2491,13 @@ const WorkspaceCanvas: React.FC = () => {
         } else if (st !== 'running' && st !== 'ready') {
           void handleRunNode(selectedNode.id);
         }
+        return;
+      }
+
+      if (shortcutAction === 'toggle-collapse' && selectedNode) {
+        e.preventDefault();
+        e.stopPropagation();
+        handleToggleCollapseNode(selectedNode.id);
         return;
       }
 
@@ -2375,13 +2525,13 @@ const WorkspaceCanvas: React.FC = () => {
       if (shortcutAction === 'select-all') {
         e.preventDefault();
         e.stopPropagation();
-        const toolIds = activeWorkflow.nodes
-          .filter((n) => n.kind === 'tool')
+        const visibleToolIds = graph.nodes
+          .filter((n) => n.data.node.kind === 'tool')
           .map((n) => n.id);
-        if (toolIds.length > 0) {
-          setSelectedNodeIds(new Set(toolIds));
-        } else if (activeWorkflow.nodes.length > 0) {
-          setSelectedNodeIds(new Set([activeWorkflow.nodes[0].id]));
+        if (visibleToolIds.length > 0) {
+          setSelectedNodeIds(new Set(visibleToolIds));
+        } else if (graph.nodes.length > 0) {
+          setSelectedNodeIds(new Set([graph.nodes[0].id]));
         }
         return;
       }
@@ -2542,7 +2692,9 @@ const WorkspaceCanvas: React.FC = () => {
     handleCutNodes,
     handlePasteNodes,
     handleBatchDeleteNodes,
+    handleToggleCollapseNode,
     handleToggleSidebar,
+    hasChildrenById,
     ensureNodeVisible,
   ]);
 
@@ -2945,12 +3097,21 @@ const WorkspaceCanvas: React.FC = () => {
                 className="canvas-dock-btn is-accent"
                 title="定位当前执行节点"
                 aria-label="定位当前执行节点"
-                onClick={() =>
-                  applySmartViewport('smart', {
-                    focusNodeId: primaryActiveNodeId,
-                    duration: 220,
-                  })
-                }
+                onClick={() => {
+                  const expanded = expandAncestorsForNode(primaryActiveNodeId);
+                  if (expanded) {
+                    scheduleSmartViewport('smart', {
+                      focusNodeId: primaryActiveNodeId,
+                      duration: 220,
+                      delayMs: 40,
+                    });
+                  } else {
+                    applySmartViewport('smart', {
+                      focusNodeId: primaryActiveNodeId,
+                      duration: 220,
+                    });
+                  }
+                }}
               >
                 <Icon name="focus-target" color="#0071E3" />
               </button>
@@ -3043,6 +3204,12 @@ const WorkspaceCanvas: React.FC = () => {
           targetNode={contextMenu.node}
           nodeStatus={states[contextMenu.node.id]?.status || 'idle'}
           hasChildren={hasChildrenById.has(contextMenu.node.id)}
+          isCollapsed={collapsedNodeIds.has(contextMenu.node.id)}
+          collapsedCount={
+            activeWorkflow && collapsedNodeIds.has(contextMenu.node.id)
+              ? summarizeHiddenSubtree(activeWorkflow, contextMenu.node.id, states).count
+              : 0
+          }
           externalUrl={states[contextMenu.node.id]?.externalUrl}
           isRunning={
             states[contextMenu.node.id]?.status === 'running' ||
@@ -3056,6 +3223,7 @@ const WorkspaceCanvas: React.FC = () => {
           isMultiSelect={Boolean(contextMenu.isMultiSelect)}
           multiSelectToolCount={selectedToolNodeIds.length}
           onAddChild={(node) => handleOpenPicker(node)}
+          onToggleCollapse={handleToggleCollapseNode}
           onRenameWorkflow={handleOpenRenameActiveWorkflow}
           onOpenMemo={handleOpenMemoDrawer}
           onEditNode={handleStartEditNode}

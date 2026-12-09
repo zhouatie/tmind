@@ -806,6 +806,138 @@ button {
   transform: translateY(0);
 }
 
+/* Parent Node Collapse / Expand Toggle (revealed on intent when expanded, always visible when collapsed) */
+.mind-node-collapse-wrap {
+  position: absolute;
+  left: 100%;
+  top: 50%;
+  transform: translateY(-50%);
+  z-index: 6;
+  display: inline-flex;
+  align-items: center;
+  padding-left: 8px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 140ms ease;
+}
+
+.mind-node-collapse-wrap.is-collapsed {
+  padding-left: 0;
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.mind-node.is-vertical .mind-node-collapse-wrap {
+  left: 50%;
+  top: 100%;
+  transform: translateX(-50%);
+  flex-direction: column;
+  padding-left: 0;
+  padding-top: 8px;
+}
+
+.mind-node.is-vertical .mind-node-collapse-wrap.is-collapsed {
+  padding-top: 0;
+}
+
+.mind-node:not(.is-multi-selected):hover .mind-node-collapse-wrap,
+.mind-node.is-selected:not(.is-multi-selected) .mind-node-collapse-wrap,
+.mind-node:focus-within .mind-node-collapse-wrap {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.mind-node-collapse-stub {
+  width: 8px;
+  height: 1.5px;
+  background: #d2d2d7;
+  flex-shrink: 0;
+  transition: background-color 140ms ease;
+}
+
+.mind-node.is-vertical .mind-node-collapse-stub {
+  width: 1.5px;
+  height: 8px;
+}
+
+.mind-node-collapse-wrap.is-active .mind-node-collapse-stub,
+.mind-node-collapse-wrap.is-collapsed:hover .mind-node-collapse-stub {
+  background: var(--accent);
+}
+
+.mind-node-collapse-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 24px;
+  height: 24px;
+  padding: 0;
+  border-radius: 999px;
+  background: var(--bg-canvas);
+  border: 1px solid #d2d2d7;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.mind-node-collapse-btn.is-collapsed {
+  padding: 0 8px;
+  color: var(--text-primary);
+}
+
+.mind-node-collapse-btn:hover {
+  background: var(--bg-surface);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.mind-node-collapse-wrap.is-active .mind-node-collapse-btn.is-collapsed {
+  border-color: rgba(0, 113, 227, 0.45);
+  color: var(--accent);
+}
+
+.mind-node-collapse-wrap.is-failed .mind-node-collapse-btn.is-collapsed {
+  border-color: rgba(215, 0, 21, 0.35);
+}
+
+.mind-node-collapse-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.mind-node-collapse-dot.running {
+  background: var(--accent);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.mind-node-collapse-dot.waiting {
+  background: var(--bg-canvas);
+  border: 1.5px solid var(--accent);
+  animation: pulse 1.6s ease-in-out infinite;
+}
+
+.mind-node-collapse-dot.ready {
+  background: var(--success);
+}
+
+.mind-node-collapse-dot.failed {
+  background: var(--danger);
+}
+
+.mind-node-collapse-count {
+  line-height: 1;
+}
+
 .node-action-btn {
   display: inline-flex;
   align-items: center;

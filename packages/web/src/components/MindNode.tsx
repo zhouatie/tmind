@@ -4,6 +4,7 @@ import type { MindNodeData } from '../layout';
 import {
   getCopyShortcutLabel,
   getNewRunShortcutLabel,
+  getToggleCollapseShortcutLabel,
   NEW_RUN_ARIA_KEYSHORTCUTS,
 } from '../shortcuts';
 import { Icon } from './Icon';
@@ -14,6 +15,9 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     displayTitle,
     displayDetail,
     hasChildren,
+    isCollapsed = false,
+    collapsedCount = 0,
+    collapsedStatus,
     layoutDirection,
     tool,
     runtime,
@@ -37,6 +41,7 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     onOpenMemo,
     onEditInputs,
     onStartRun,
+    onToggleCollapse,
     onSelectRoot,
     onHoverRootParam,
     onClickRootParam,
@@ -103,10 +108,18 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
           : '';
 
   const hasDetail = !isRoot && Boolean(displayDetail);
+  const collapseShortcutLabel = getToggleCollapseShortcutLabel();
+  const hasActiveCollapsedSubtree =
+    isCollapsed &&
+    (collapsedStatus === 'running' ||
+      collapsedStatus === 'waiting' ||
+      collapsedStatus === 'ready');
+  const hasFailedCollapsedSubtree = isCollapsed && collapsedStatus === 'failed';
+  const showCollapsedStatusDot = hasActiveCollapsedSubtree || hasFailedCollapsedSubtree;
 
   const nodePill = (
     <div
-      className={`mind-node ${isRoot ? 'is-root' : ''} ${isVertical ? 'is-vertical' : ''} ${hasDetail ? 'has-detail' : ''} ${selected ? 'is-selected' : ''} ${isMultiSelected ? 'is-multi-selected' : ''} ${isWaiting ? 'is-waiting' : ''} ${paramRoleClass}`}
+      className={`mind-node ${isRoot ? 'is-root' : ''} ${isVertical ? 'is-vertical' : ''} ${hasDetail ? 'has-detail' : ''} ${isCollapsed ? 'is-collapsed' : ''} ${selected ? 'is-selected' : ''} ${isMultiSelected ? 'is-multi-selected' : ''} ${isWaiting ? 'is-waiting' : ''} ${paramRoleClass}`}
       data-node-id={node.id}
       onContextMenu={handleContextMenu}
       onDoubleClick={
@@ -292,6 +305,45 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
           </button>
         )}
       </div>
+
+      {hasChildren && onToggleCollapse && (
+        <div
+          className={`mind-node-collapse-wrap ${isCollapsed ? 'is-collapsed' : ''} ${hasActiveCollapsedSubtree ? 'is-active' : ''} ${hasFailedCollapsedSubtree ? 'is-failed' : ''}`}
+          onDoubleClick={(e) => e.stopPropagation()}
+        >
+          {isCollapsed && <span className="mind-node-collapse-stub" aria-hidden="true" />}
+          <button
+            type="button"
+            className={`mind-node-collapse-btn nodrag nopan ${isCollapsed ? 'is-collapsed' : ''}`}
+            title={
+              isCollapsed
+                ? `展开 ${collapsedCount} 个子节点 (${collapseShortcutLabel})`
+                : `收起子节点 (${collapseShortcutLabel})`
+            }
+            aria-label={isCollapsed ? `展开 ${collapsedCount} 个子节点` : '收起子节点'}
+            aria-expanded={!isCollapsed}
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleCollapse(node.id);
+            }}
+          >
+            {isCollapsed ? (
+              <>
+                {showCollapsedStatusDot && collapsedStatus && (
+                  <span
+                    className={`mind-node-collapse-dot ${collapsedStatus}`}
+                    aria-hidden="true"
+                  />
+                )}
+                <span className="mind-node-collapse-count">{collapsedCount}</span>
+              </>
+            ) : (
+              <Icon name="minus" />
+            )}
+          </button>
+        </div>
+      )}
 
       <Handle type="source" position={isVertical ? Position.Bottom : Position.Right} />
     </div>

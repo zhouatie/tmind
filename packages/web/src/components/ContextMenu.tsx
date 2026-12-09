@@ -6,12 +6,14 @@ import {
   getDeleteShortcutLabel,
   getNewRunShortcutLabel,
   getPasteShortcutLabel,
+  getToggleCollapseShortcutLabel,
   NEW_RUN_ARIA_KEYSHORTCUTS,
 } from '../shortcuts';
 import { Icon } from './Icon';
 
 type MenuItem =
   | { kind: 'add-child'; id: string }
+  | { kind: 'toggle-collapse'; id: string }
   | { kind: 'rename-workflow'; id: string }
   | { kind: 'edit-memo'; id: string }
   | { kind: 'edit-inputs'; id: string }
@@ -33,6 +35,8 @@ export interface ContextMenuProps {
   targetNode: WorkflowNode;
   nodeStatus?: NodeRunStatus;
   hasChildren?: boolean;
+  isCollapsed?: boolean;
+  collapsedCount?: number;
   externalUrl?: string;
   isRunning: boolean;
   canEditNode?: boolean;
@@ -40,6 +44,7 @@ export interface ContextMenuProps {
   isMultiSelect?: boolean;
   multiSelectToolCount?: number;
   onAddChild?: (node: WorkflowNode) => void;
+  onToggleCollapse?: (nodeId: string) => void;
   onRenameWorkflow?: () => void;
   onOpenMemo?: () => void;
   onEditNode?: (node: WorkflowNode) => void;
@@ -64,6 +69,8 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   targetNode,
   nodeStatus = 'idle',
   hasChildren = false,
+  isCollapsed = false,
+  collapsedCount = 0,
   externalUrl,
   isRunning,
   canEditNode,
@@ -71,6 +78,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   isMultiSelect = false,
   multiSelectToolCount = 0,
   onAddChild,
+  onToggleCollapse,
   onRenameWorkflow,
   onOpenMemo,
   onEditNode,
@@ -104,6 +112,9 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
 
     if (onAddChild) {
       list.push({ kind: 'add-child', id: 'add-child' });
+    }
+    if (hasChildren && onToggleCollapse) {
+      list.push({ kind: 'toggle-collapse', id: 'toggle-collapse' });
     }
 
     if (targetNode.kind === 'root') {
@@ -148,6 +159,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     canPaste,
     isRunning,
     onAddChild,
+    onToggleCollapse,
     onRenameWorkflow,
     onOpenMemo,
     onEditInputs,
@@ -195,6 +207,10 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         case 'add-child':
           onClose();
           onAddChild?.(targetNode);
+          break;
+        case 'toggle-collapse':
+          onToggleCollapse?.(targetNode.id);
+          onClose();
           break;
         case 'rename-workflow':
           onRenameWorkflow?.();
@@ -265,6 +281,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       isMultiSelect,
       onClose,
       onAddChild,
+      onToggleCollapse,
       onRenameWorkflow,
       onOpenMemo,
       onEditInputs,
@@ -337,12 +354,19 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     >
       {items.map((item, idx) => {
         const isFocused = focusedIndex === idx;
-        const showSpacer = !isMultiSelect && idx === 1 && items[0]?.kind === 'add-child';
+        const showSpacer =
+          !isMultiSelect &&
+          ((items[idx - 1]?.kind === 'add-child' && item.kind !== 'toggle-collapse') ||
+            items[idx - 1]?.kind === 'toggle-collapse');
 
         const iconName =
           item.kind === 'add-child'
             ? 'add'
-            : item.kind === 'rename-workflow'
+            : item.kind === 'toggle-collapse'
+              ? isCollapsed
+                ? 'chevron-right'
+                : 'minus'
+              : item.kind === 'rename-workflow'
               ? 'edit'
               : item.kind === 'edit-memo'
                 ? 'note'
@@ -373,7 +397,13 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         const label =
           item.kind === 'add-child'
             ? '添加子节点'
-            : item.kind === 'rename-workflow'
+            : item.kind === 'toggle-collapse'
+              ? isCollapsed
+                ? collapsedCount > 0
+                  ? `展开子节点 (${collapsedCount})`
+                  : '展开子节点'
+                : '收起子节点'
+              : item.kind === 'rename-workflow'
               ? '重命名'
               : item.kind === 'edit-memo'
                 ? '备注'
@@ -418,7 +448,9 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         const itemTitle =
           item.kind === 'add-child'
             ? '添加子节点 (Tab)'
-            : item.kind === 'start-run'
+            : item.kind === 'toggle-collapse'
+              ? `${isCollapsed ? '展开子节点' : '收起子节点'} (${getToggleCollapseShortcutLabel()})`
+              : item.kind === 'start-run'
               ? `新一轮 (${getNewRunShortcutLabel()})`
               : item.kind === 'copy'
                 ? `复制 (${getCopyShortcutLabel()})`
