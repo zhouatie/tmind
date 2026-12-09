@@ -27,6 +27,7 @@ export function formatHelp() {
 用法:
   agent-cli run [options]             非交互式执行任务（供其他 CLI 插件统一调用）
   agent-cli start [options]           启动会话式开发任务（兼容 TMIND_CONTEXT_FILE 与多轮交互）
+  agent-cli create [options]          创建或关联 T3 Code 会话并立即返回（不等待开发完成）
   agent-cli send --thread <id> ...    向已有 T3 会话继续发送回复
   agent-cli profiles [--caller <id>] [--json|--format options]
                                       列出已配置的模型档位
@@ -56,6 +57,11 @@ run / start 常用选项:
   --custom-cmd <cmd>                  --backend custom 时执行的命令
   --timeout-ms <ms>                   超时毫秒数（默认 300000）
   --json                              以标准 JSON 输出结果到 stdout
+
+create 额外选项:
+  --thread <id>                       关联已有 T3 Thread ID（留空则新建会话）
+  --open                              创建或关联后在默认浏览器中打开 T3 会话链接
+  --wait-continue                     创建或关联后以退出码 2 暂停流水线，等待对话完成后手动继续
 
 config 子命令示例:
   agent-cli config path
@@ -99,6 +105,8 @@ export function parseArgs(argv) {
     'clear-options',
     'clear-model',
     'clear-provider',
+    'open',
+    'wait-continue',
     'help',
   ]);
 
@@ -380,8 +388,39 @@ export async function discoverT3Threads(cwd, deps = {}) {
   }
 }
 
+export function buildDefaultSessionPrompt(parentOutputFile, fsImpl = fs) {
+  let upstream = '';
+  if (parentOutputFile) {
+    try {
+      if (fsImpl.existsSync(parentOutputFile) && fsImpl.statSync(parentOutputFile).isFile()) {
+        upstream = fsImpl.readFileSync(parentOutputFile, 'utf-8').trim();
+      }
+    } catch {
+      // Ignore unreadable parent output file
+    }
+  }
+
+  if (upstream) {
+    return (
+      '此会话由流水线创建并关联，等待用户在 T3 Code 中直接发起对话。' +
+      '以下是上游节点的输出上下文，请先记住背景但暂不读取其他文件、不修改代码、不执行命令，' +
+      '仅简短回复「会话已就绪，请开始对话。」即可。' +
+      `\n\n---\n上游节点输出：\n${upstream}`
+    );
+  }
+
+  return (
+    '此会话由流水线创建并关联，等待用户在 T3 Code 中直接发起对话。' +
+    '请勿读取文件、修改代码或执行命令，仅简短回复「会话已就绪，请开始对话。」即可。'
+  );
+}
+
 export function buildT3StartArgs(params) {
-  const args = ['thread', 'start', '--wait', '--json'];
+  const args = ['thread', 'start'];
+  if (params.wait !== false) {
+    args.push('--wait');
+  }
+  args.push('--json');
   if (params.title) {
     args.push('--title', params.title);
   }
@@ -797,6 +836,312 @@ async function handleRunOrStart(subcommand, parsedArgs, deps) {
   }
 
   return result.exitCode;
+}
+
+async function openExternalUrl(url, deps = {}) {
+  if (!url) return false;
+  if (typeof deps.openUrl === 'function') {
+    const res = await deps.openUrl(url);
+    return res !== false;
+  }
+  const execCmd = deps.execCmd || defaultExecCmd;
+  const env = deps.env || process.env;
+  const platform = deps.platform || process.platform;
+  try {
+    if (platform === 'darwin') {
+      const res = await execCmd('open', [url], { env, forwardStderr: false, timeoutMs: 5000 });
+      return res.code === 0;
+    }
+    if (platform === 'win32') {
+      const res = await execCmd('cmd', ['/c', 'start', '', url], {
+        env,
+        forwardStderr: false,
+        timeoutMs: 5000,
+      });
+      return res.code === 0;
+    }
+    const res = await execCmd('xdg-open', [url], { env, forwardStderr: false, timeoutMs: 5000 });
+    return res.code === 0;
+  } catch {
+    return false;
+  }
+}
+
+async function handleCreate(parsedArgs, deps) {
+  const fsImpl = deps.fs || fs;
+  const env = deps.env || process.env;
+  const execCmd = deps.execCmd || defaultExecCmd;
+  const stdoutWrite = deps.stdoutWrite || ((s) => process.stdout.write(s));
+  const stderrWrite = deps.stderrWrite || ((s) => process.stderr.write(s));
+  const contextFile = deps.contextFile ?? env.TMIND_CONTEXT_FILE;
+  const { flags, options } = parsedArgs;
+  const isJsonOutput = Boolean(flags.json);
+  const waitContinue = Boolean(flags['wait-continue']);
+  const shouldOpen = Boolean(flags.open);
+
+  const emitFailure = (message, code = 1) => {
+    if (isJsonOutput) {
+      stdoutWrite(
+        `${JSON.stringify({
+          ok: false,
+          exitCode: code,
+          error: message,
+          backend: 't3',
+        })}\n`
+      );
+    } else {
+      stderrWrite(`${message}\n`);
+    }
+    return code;
+  };
+
+  const t3Available = await isBinaryAvailable('t3', deps);
+  if (!t3Available) {
+    return emitFailure('未检测到 t3 CLI，请先安装 T3 Code CLI 后重试');
+  }
+
+  const rawModelFlag = typeof flags.model === 'string' ? flags.model.trim() : '';
+  if (rawModelFlag) {
+    const parsedModelFlag = parseModelSpec(rawModelFlag);
+    if (parsedModelFlag.backend && parsedModelFlag.backend !== 't3') {
+      return emitFailure(
+        `创建 T3 会话仅支持 T3 模型，不支持 "${parsedModelFlag.backend}" 模型: ${rawModelFlag}`
+      );
+    }
+  }
+
+  const loaded = loadConfig({ fs: fsImpl, env, homeDir: deps.homeDir, configPath: deps.configPath });
+  const caller = flags.caller || 't3-session';
+
+  let execCfg;
+  try {
+    execCfg = resolveExecutionConfig(
+      {
+        caller,
+        profile: flags.profile,
+        backend: 't3',
+        provider: flags.provider,
+        model: flags.model,
+        options,
+      },
+      loaded.config,
+      env
+    );
+  } catch (err) {
+    return emitFailure(err instanceof Error ? err.message : String(err));
+  }
+
+  const cwd = path.resolve((flags.cwd || process.cwd()).trim());
+  const timeoutMs = flags['timeout-ms']
+    ? Number.parseInt(String(flags['timeout-ms']), 10)
+    : 60_000;
+  const effectiveTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 60_000;
+  const baseEnv = { ...env };
+  delete baseEnv.CLAUDECODE;
+
+  const existingThreadId = typeof flags.thread === 'string' ? flags.thread.trim() : '';
+  const explicitTitle = typeof flags.title === 'string' ? flags.title.trim() : '';
+  let action = 'created';
+  let metadata = {};
+
+  if (existingThreadId) {
+    action = 'attached';
+    let showRes;
+    try {
+      showRes = await execCmd('t3', ['thread', 'show', existingThreadId, '--messages', '1', '--json'], {
+        cwd,
+        env: baseEnv,
+        forwardStderr: false,
+        timeoutMs: effectiveTimeoutMs,
+      });
+    } catch (err) {
+      return emitFailure(err instanceof Error ? err.message : String(err));
+    }
+
+    const parsed = parseT3Json(showRes.stdout);
+    if (showRes.code !== 0) {
+      const errText =
+        extractErrorText(parsed, showRes.stderr) ||
+        `获取 T3 会话失败（threadId=${existingThreadId}，exitCode=${showRes.code}）`;
+      return emitFailure(errText, showRes.code || 1);
+    }
+
+    metadata = {
+      t3ThreadId: existingThreadId,
+      ...extractThreadMetadata(parsed),
+    };
+    if (explicitTitle && !metadata.t3ThreadTitle) {
+      metadata.t3ThreadTitle = explicitTitle;
+    }
+  } else {
+    if (execCfg.model && !execCfg.provider && !isJsonOutput) {
+      stderrWrite(
+        `[agent-cli] 提示: T3 Code 指定 --model "${execCfg.model}" 通常需要同时指定 --provider（如 provider/model 或在档位中配置 provider）\n`
+      );
+    }
+
+    await execCmd('t3', ['project', 'add', cwd], {
+      cwd,
+      env: baseEnv,
+      forwardStderr: false,
+      timeoutMs: 30_000,
+    }).catch(() => {});
+
+    let explicitPrompt = '';
+    if (flags['prompt-file']) {
+      try {
+        explicitPrompt = fsImpl.readFileSync(flags['prompt-file'], 'utf-8');
+      } catch (err) {
+        return emitFailure(
+          `读取提示词文件失败 (${flags['prompt-file']}): ${err instanceof Error ? err.message : String(err)}`
+        );
+      }
+    } else if (typeof flags.prompt === 'string') {
+      explicitPrompt = flags.prompt;
+    }
+
+    const message = explicitPrompt.trim()
+      ? composeMessage(explicitPrompt, flags['parent-output-file'], fsImpl)
+      : buildDefaultSessionPrompt(flags['parent-output-file'], fsImpl);
+
+    const threadTitle = explicitTitle || path.basename(cwd);
+    const startArgs = buildT3StartArgs({
+      cwd,
+      wait: false,
+      title: threadTitle,
+      worktree: flags.worktree ? String(flags.worktree).trim() : '',
+      branch: flags.branch ? String(flags.branch).trim() : '',
+      provider: execCfg.provider,
+      model: execCfg.model,
+      options: execCfg.options,
+    });
+
+    let startRes;
+    try {
+      startRes = await execCmd('t3', startArgs, {
+        cwd,
+        env: baseEnv,
+        stdinText: message,
+        forwardStderr: !isJsonOutput,
+        timeoutMs: effectiveTimeoutMs,
+        stderrWrite,
+      });
+    } catch (err) {
+      return emitFailure(err instanceof Error ? err.message : String(err));
+    }
+
+    const parsed = parseT3Json(startRes.stdout);
+    if (startRes.code !== 0) {
+      const errText =
+        extractErrorText(parsed, startRes.stderr) ||
+        `创建 T3 会话失败（exitCode=${startRes.code}）`;
+      return emitFailure(errText, startRes.code || 1);
+    }
+
+    metadata = extractThreadMetadata(parsed);
+    if (!metadata.t3ThreadId) {
+      const firstLine = (startRes.stdout || '').trim().split(/\r?\n/)[0]?.trim();
+      if (firstLine && !firstLine.includes(' ') && !firstLine.startsWith('{')) {
+        metadata.t3ThreadId = firstLine;
+      }
+    }
+
+    if (metadata.t3ThreadId && (!metadata.t3ThreadLink || !metadata.t3ThreadTitle)) {
+      const fallback = await fetchLatestT3ReplyFallback(metadata.t3ThreadId, execCmd, baseEnv);
+      if (!metadata.t3ThreadLink && fallback.metadata.t3ThreadLink) {
+        metadata.t3ThreadLink = fallback.metadata.t3ThreadLink;
+      }
+      if (!metadata.t3ThreadTitle && fallback.metadata.t3ThreadTitle) {
+        metadata.t3ThreadTitle = fallback.metadata.t3ThreadTitle;
+      }
+      if (!metadata.t3WorktreePath && fallback.metadata.t3WorktreePath) {
+        metadata.t3WorktreePath = fallback.metadata.t3WorktreePath;
+      }
+      if (!metadata.providerInstanceId && fallback.metadata.providerInstanceId) {
+        metadata.providerInstanceId = fallback.metadata.providerInstanceId;
+      }
+      if (!metadata.model && fallback.metadata.model) {
+        metadata.model = fallback.metadata.model;
+      }
+    }
+
+    if (!metadata.t3ThreadTitle && threadTitle) {
+      metadata.t3ThreadTitle = threadTitle;
+    }
+
+    if (!metadata.t3ThreadId) {
+      return emitFailure('T3 会话创建后未返回有效的 threadId');
+    }
+  }
+
+  const resolvedProvider = metadata.providerInstanceId || execCfg.provider || '';
+  const resolvedModel = metadata.model || execCfg.model || '';
+  const resolvedTitle = metadata.t3ThreadTitle || explicitTitle || path.basename(cwd);
+
+  const contextMeta = {};
+  if (metadata.t3ThreadId) contextMeta.t3ThreadId = metadata.t3ThreadId;
+  if (metadata.t3ThreadLink) contextMeta.t3ThreadLink = metadata.t3ThreadLink;
+  if (resolvedTitle) contextMeta.t3ThreadTitle = resolvedTitle;
+  if (metadata.t3WorktreePath) contextMeta.t3WorktreePath = metadata.t3WorktreePath;
+  if (execCfg.profile) contextMeta.agentProfile = execCfg.profile;
+  if (resolvedModel) contextMeta.agentModel = resolvedModel;
+  if (resolvedProvider) contextMeta.agentProvider = resolvedProvider;
+  writeContextFile(contextFile, contextMeta, fsImpl);
+
+  let opened = false;
+  if (shouldOpen && metadata.t3ThreadLink) {
+    opened = await openExternalUrl(metadata.t3ThreadLink, deps);
+    if (!opened && !isJsonOutput) {
+      stderrWrite(`[agent-cli] 提示: 未能自动打开浏览器，请手动访问: ${metadata.t3ThreadLink}\n`);
+    }
+  }
+
+  const exitCode = waitContinue ? 2 : 0;
+  const payload = {
+    ok: true,
+    action,
+    waitingForInput: waitContinue,
+    exitCode,
+    cwd,
+    title: resolvedTitle,
+    threadId: metadata.t3ThreadId || '',
+    threadLink: metadata.t3ThreadLink || '',
+    worktreePath: metadata.t3WorktreePath || '',
+    opened,
+    backend: 't3',
+    profile: execCfg.profile,
+    provider: resolvedProvider,
+    model: resolvedModel,
+  };
+
+  if (isJsonOutput) {
+    stdoutWrite(`${JSON.stringify(payload)}\n`);
+    return exitCode;
+  }
+
+  const lines = [
+    action === 'attached' ? '已关联已有 T3 会话' : '已创建并关联 T3 会话',
+    `标题: ${resolvedTitle}`,
+    `目录: ${cwd}`,
+  ];
+  if (metadata.t3WorktreePath) {
+    lines.push(`Worktree: ${metadata.t3WorktreePath}`);
+  }
+  lines.push(`Thread ID: ${metadata.t3ThreadId}`);
+  if (metadata.t3ThreadLink) {
+    lines.push(`链接: ${metadata.t3ThreadLink}`);
+  }
+  if (resolvedModel) {
+    lines.push(`模型: ${resolvedProvider ? `${resolvedProvider}/` : ''}${resolvedModel}`);
+  }
+  lines.push('');
+  lines.push(
+    waitContinue
+      ? '点击「外部打开」或上方链接进入 T3 Code 进行对话，完成后点击「继续下游」或「标记完成」。'
+      : '点击「外部打开」或上方链接即可进入 T3 Code 进行对话。'
+  );
+  stdoutWrite(`${lines.join('\n')}\n`);
+  return exitCode;
 }
 
 async function handleSend(parsedArgs, deps) {
@@ -1488,6 +1833,10 @@ export async function runCli(argv, deps = {}) {
 
   if (parsedArgs.subcommand === 'run' || parsedArgs.subcommand === 'start') {
     return await handleRunOrStart(parsedArgs.subcommand, parsedArgs, deps);
+  }
+
+  if (parsedArgs.subcommand === 'create') {
+    return await handleCreate(parsedArgs, deps);
   }
 
   if (parsedArgs.subcommand === 'send') {

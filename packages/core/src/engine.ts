@@ -1334,51 +1334,87 @@ export class ExecutionEngine extends EventEmitter {
     for (const node of doc.nodes) {
       if (node.kind !== 'tool' || !node.toolId) continue;
       const manifest = toolsById.get(node.toolId);
-      if (!manifest?.cleanup?.command) continue;
+      if (!manifest) continue;
 
       const existing = states[node.id];
-      if (existing) {
-        if (
-          !existing.cleanupStatus &&
-          isNodeContextCleanable(manifest, existing.resolvedContext)
-        ) {
-          const parentContext = node.parentId
+      const effectiveResolvedContext = existing?.resolvedContext || node.resolvedContext;
+      const isCleanable =
+        Boolean(manifest.cleanup?.command) &&
+        isNodeContextCleanable(manifest, effectiveResolvedContext);
+
+      let parentContext: Record<string, string> | undefined;
+      const getParentContext = () => {
+        if (!parentContext) {
+          parentContext = node.parentId
             ? resolveNodeContext(doc, node.parentId, toolsById, true, states)
             : {};
+        }
+        return parentContext;
+      };
+
+      const persistedExternalUrl =
+        !existing?.externalUrl && effectiveResolvedContext
+          ? extractExternalUrl(
+              manifest,
+              node,
+              node.params,
+              getParentContext(),
+              '',
+              undefined,
+              undefined,
+              effectiveResolvedContext
+            )
+          : undefined;
+
+      if (existing) {
+        let next = existing;
+        if (!existing.cleanupStatus && isCleanable) {
           const label = computeCleanupResourceLabel(
             manifest,
             node,
             node.params,
-            { ...parentContext, ...(existing.resolvedContext || {}) }
+            { ...getParentContext(), ...(existing.resolvedContext || {}) }
           );
-          const next: NodeRuntimeState = {
-            ...existing,
+          next = {
+            ...next,
             cleanupStatus: 'pending',
             ...(label ? { cleanupResourceLabel: label } : {}),
           };
+        }
+        if (persistedExternalUrl && !next.externalUrl) {
+          next = {
+            ...next,
+            externalUrl: persistedExternalUrl,
+          };
+        }
+        if (next !== existing) {
           states[node.id] = next;
         }
         continue;
       }
 
-      if (isNodeContextCleanable(manifest, node.resolvedContext)) {
-        const parentContext = node.parentId
-          ? resolveNodeContext(doc, node.parentId, toolsById, true, states)
-          : {};
-        const label = computeCleanupResourceLabel(
-          manifest,
-          node,
-          node.params,
-          { ...parentContext, ...(node.resolvedContext || {}) }
-        );
+      if (isCleanable || persistedExternalUrl) {
+        const label = isCleanable
+          ? computeCleanupResourceLabel(
+              manifest,
+              node,
+              node.params,
+              { ...getParentContext(), ...(node.resolvedContext || {}) }
+            )
+          : undefined;
         states[node.id] = {
           workflowId: doc.id,
           nodeId: node.id,
-          status: 'success',
+          status: isCleanable ? 'success' : 'idle',
           output: '',
-          resolvedContext: { ...node.resolvedContext },
-          cleanupStatus: 'pending',
-          ...(label ? { cleanupResourceLabel: label } : {}),
+          resolvedContext: { ...(node.resolvedContext || {}) },
+          ...(persistedExternalUrl ? { externalUrl: persistedExternalUrl } : {}),
+          ...(isCleanable
+            ? {
+                cleanupStatus: 'pending',
+                ...(label ? { cleanupResourceLabel: label } : {}),
+              }
+            : {}),
         };
       }
     }

@@ -110,7 +110,7 @@ node packages/cli/dist/index.js
 
 ### 内置插件
 
-仓库根目录 `plugins/` 提供 8 个通用内置插件（与核心解耦，用 `tmind tool install ./plugins` 安装）：
+仓库根目录 `plugins/` 提供 9 个通用内置插件（与核心解耦，用 `tmind tool install ./plugins` 安装）：
 
 | 插件 | 分类 | 模式 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -122,6 +122,7 @@ node packages/cli/dist/index.js
 | `shell-command` | 开发 | oneshot | 执行任意 Shell 命令 |
 | `node-service` | 开发 | daemon | 在 `cwd` 中启动 Node 服务 |
 | `t3-thread` | AI | oneshot | 在 `cwd` 中启动 t3 开发任务 |
+| `t3-session` | AI | oneshot | 创建并关联 T3 Code 对话线程（支持暂停流水线，打开 T3 进行人工对话开发后再继续下游） |
 
 所有插件均为普通 JSON 清单；其余业务或自定义插件可维护在独立插件仓库中，通过 `tmind tool install <path>` 安装使用。
 

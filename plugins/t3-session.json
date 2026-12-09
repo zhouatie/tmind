@@ -1,0 +1,212 @@
+{
+  "id": "t3-session",
+  "name": "T3 对话会话",
+  "description": "创建并关联 T3 Code 对话线程，打开 T3 进行人工对话操作，完成后继续流水线",
+  "category": "AI",
+  "icon": "chat",
+  "mode": "oneshot",
+  "applicableParents": ["capability:cwd", "*"],
+  "provides": {
+    "t3ThreadId": "{{output.context.t3ThreadId}}",
+    "t3ThreadLink": "{{output.context.t3ThreadLink}}",
+    "t3ThreadTitle": "{{output.context.t3ThreadTitle}}",
+    "t3WorktreePath": "{{output.context.t3WorktreePath}}",
+    "agentProfile": "{{output.context.agentProfile}}",
+    "agentModel": "{{output.context.agentModel}}"
+  },
+  "externalUrl": "{{context.t3ThreadLink}}",
+  "titleTemplate": "{{output.context.t3ThreadTitle || params.title || context.branch || basename:context.cwd}}",
+  "params": [
+    {
+      "key": "title",
+      "label": "会话标题",
+      "type": "text",
+      "required": false,
+      "placeholder": "留空默认使用分支名或目录名"
+    },
+    {
+      "key": "prompt",
+      "label": "初始背景",
+      "type": "textarea",
+      "required": false,
+      "placeholder": "可选：附带给 T3 的背景说明；留空则仅创建空会话等待你在 T3 中对话"
+    },
+    {
+      "key": "pauseForChat",
+      "label": "暂停等待对话完成",
+      "type": "boolean",
+      "required": false,
+      "default": true
+    },
+    {
+      "key": "autoOpen",
+      "label": "创建后自动打开 T3",
+      "type": "boolean",
+      "required": false,
+      "default": false
+    },
+    {
+      "key": "worktree",
+      "label": "Worktree 基准分支",
+      "type": "text",
+      "required": false,
+      "placeholder": "留空则在当前目录会话，如 main",
+      "advanced": true
+    },
+    {
+      "key": "threadId",
+      "label": "关联已有 Thread ID",
+      "type": "text",
+      "required": false,
+      "placeholder": "留空自动新建；填已有 Thread ID 则直接关联",
+      "advanced": true
+    },
+    {
+      "key": "includeParentOutput",
+      "label": "附带上游节点输出",
+      "type": "boolean",
+      "required": false,
+      "default": true,
+      "advanced": true
+    },
+    {
+      "key": "aiProfile",
+      "label": "模型档位",
+      "type": "select",
+      "required": false,
+      "default": "",
+      "advanced": true,
+      "optionsCommand": "agent-cli profiles --format options --caller t3-session",
+      "options": [
+        {
+          "label": "默认（coding）",
+          "value": ""
+        },
+        {
+          "label": "强推理（coding）",
+          "value": "coding"
+        },
+        {
+          "label": "均衡（balanced）",
+          "value": "balanced"
+        },
+        {
+          "label": "轻量快速（fast）",
+          "value": "fast"
+        }
+      ]
+    },
+    {
+      "key": "aiModel",
+      "label": "指定模型",
+      "type": "select",
+      "required": false,
+      "default": "",
+      "advanced": true,
+      "optionsCommand": "agent-cli models --format options --include-empty",
+      "options": [
+        {
+          "label": "跟随档位默认",
+          "value": ""
+        }
+      ]
+    }
+  ],
+  "command": "TARGET_DIR={{shell:context.cwd}}; [ -n \"$TARGET_DIR\" ] || TARGET_DIR=\"$PWD\"; set -- create --caller t3-session --cwd \"$TARGET_DIR\"; if [ -n {{shell:params.threadId}} ]; then set -- \"$@\" --thread {{shell:params.threadId}}; fi; if [ -n {{shell:params.title || shell:context.branch}} ]; then set -- \"$@\" --title {{shell:params.title || shell:context.branch}}; fi; if [ -n {{shell:params.prompt}} ]; then set -- \"$@\" --prompt {{shell:params.prompt}}; fi; if [ -n {{shell:params.worktree}} ]; then set -- \"$@\" --worktree {{shell:params.worktree}}; fi; if [ -n {{shell:params.aiProfile}} ]; then set -- \"$@\" --profile {{shell:params.aiProfile}}; fi; if [ -n {{shell:params.aiModel}} ]; then set -- \"$@\" --model {{shell:params.aiModel}}; fi; if [ {{shell:params.includeParentOutput}} != \"false\" ] && [ -s {{shell:parent.outputFile}} ]; then set -- \"$@\" --parent-output-file {{shell:parent.outputFile}}; fi; if [ {{shell:params.autoOpen}} = \"true\" ]; then set -- \"$@\" --open; fi; if [ {{shell:params.pauseForChat}} != \"false\" ]; then set -- \"$@\" --wait-continue; fi; agent-cli \"$@\"",
+  "awaitInputExitCodes": [2],
+  "followUp": {
+    "placeholder": "也可在此直接向该 T3 会话发消息…",
+    "requiresContext": ["t3ThreadId"],
+    "command": "agent-cli send --thread {{shell:context.t3ThreadId}} --message {{shell:input}}"
+  },
+  "checkCommand": "which agent-cli && which t3",
+  "installCommand": "if [ -d ./plugins/tools/agent-cli ]; then npm install -g ./plugins/tools/agent-cli; else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/agent-cli' >&2; exit 1; fi",
+  "configure": {
+    "title": "统一 Agent 模型配置",
+    "readCommand": "agent-cli config read-form",
+    "saveCommand": "agent-cli config write-form --coding-model {{shell:params.codingModel}} --coding-level {{shell:params.codingLevel}} --balanced-model {{shell:params.balancedModel}} --balanced-level {{shell:params.balancedLevel}} --fast-model {{shell:params.fastModel}} --fast-level {{shell:params.fastLevel}}",
+    "params": [
+      {
+        "key": "codingModel",
+        "label": "强推理模型 (coding)",
+        "type": "select",
+        "default": "",
+        "options": [
+          {
+            "label": "跟随默认模型",
+            "value": ""
+          }
+        ],
+        "optionsCommand": "agent-cli models --format options --include-empty --empty-label '跟随默认模型'"
+      },
+      {
+        "key": "balancedModel",
+        "label": "均衡模型 (balanced)",
+        "type": "select",
+        "default": "",
+        "options": [
+          {
+            "label": "跟随默认模型",
+            "value": ""
+          }
+        ],
+        "optionsCommand": "agent-cli models --format options --include-empty --empty-label '跟随默认模型'"
+      },
+      {
+        "key": "fastModel",
+        "label": "轻量模型 (fast)",
+        "type": "select",
+        "default": "",
+        "options": [
+          {
+            "label": "跟随默认模型",
+            "value": ""
+          }
+        ],
+        "optionsCommand": "agent-cli models --format options --include-empty --empty-label '跟随默认模型'"
+      },
+      {
+        "key": "codingLevel",
+        "label": "coding 推理强度",
+        "type": "select",
+        "default": "",
+        "advanced": true,
+        "options": [
+          { "label": "默认", "value": "" },
+          { "label": "low", "value": "low" },
+          { "label": "medium", "value": "medium" },
+          { "label": "high", "value": "high" },
+          { "label": "xhigh", "value": "xhigh" }
+        ]
+      },
+      {
+        "key": "balancedLevel",
+        "label": "balanced 推理强度",
+        "type": "select",
+        "default": "",
+        "advanced": true,
+        "options": [
+          { "label": "默认", "value": "" },
+          { "label": "low", "value": "low" },
+          { "label": "medium", "value": "medium" },
+          { "label": "high", "value": "high" },
+          { "label": "xhigh", "value": "xhigh" }
+        ]
+      },
+      {
+        "key": "fastLevel",
+        "label": "fast 推理强度",
+        "type": "select",
+        "default": "",
+        "advanced": true,
+        "options": [
+          { "label": "默认", "value": "" },
+          { "label": "low", "value": "low" },
+          { "label": "medium", "value": "medium" },
+          { "label": "high", "value": "high" },
+          { "label": "xhigh", "value": "xhigh" }
+        ]
+      }
+    ]
+  }
+}

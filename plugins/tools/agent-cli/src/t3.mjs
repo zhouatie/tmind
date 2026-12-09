@@ -56,6 +56,7 @@ export function extractThreadMetadata(data) {
 
   const threadId = pickNonEmptyString(data.threadId, data.id, thread?.threadId, thread?.id);
   const threadLink = pickNonEmptyString(data.link, thread?.link);
+  const threadTitle = pickNonEmptyString(data.title, thread?.title);
   const worktreePath = pickNonEmptyString(data.worktreePath, thread?.worktreePath);
   const providerInstanceId = pickNonEmptyString(
     data.providerInstanceId,
@@ -66,6 +67,7 @@ export function extractThreadMetadata(data) {
   const metadata = {};
   if (threadId) metadata.t3ThreadId = threadId;
   if (threadLink) metadata.t3ThreadLink = threadLink;
+  if (threadTitle) metadata.t3ThreadTitle = threadTitle;
   if (worktreePath) metadata.t3WorktreePath = worktreePath;
   if (providerInstanceId) metadata.providerInstanceId = providerInstanceId;
   if (model) metadata.model = model;
