@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
+import { copyTextToClipboard } from '../clipboard';
 import {
   ACCEPTED_IMAGE_INPUT,
   composeTextWithImages,
@@ -53,6 +54,7 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
   const mountedRef = useRef(true);
+  const copyTimerRef = useRef<number | null>(null);
   const [draft, setDraft] = useState('');
   const [attachments, setAttachments] = useState<ImageAttachment[]>([]);
   const [uploadingCount, setUploadingCount] = useState(0);
@@ -60,6 +62,7 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [brokenImages, setBrokenImages] = useState<Record<string, true>>({});
+  const [copied, setCopied] = useState(false);
 
   const outputText = runtime?.output || '';
   const outputImages = useMemo(() => extractOutputImages(outputText), [outputText]);
@@ -95,6 +98,10 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
     };
   }, []);
 
@@ -106,6 +113,11 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
     dragDepthRef.current = 0;
     setSendError(null);
     setBrokenImages({});
+    setCopied(false);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
   }, [node.id, runtime?.runId]);
 
   useEffect(() => {
@@ -264,6 +276,22 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
     }
   };
 
+  const handleCopyOutput = async () => {
+    if (!outputText) return;
+    const ok = await copyTextToClipboard(outputText);
+    if (!mountedRef.current || !ok) return;
+    setCopied(true);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      if (mountedRef.current) {
+        setCopied(false);
+      }
+    }, 1800);
+  };
+
   return (
     <aside className="output-drawer">
       <div className="drawer-header">
@@ -360,23 +388,34 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
       )}
 
       {outputText ? (
-        <pre ref={outputRef} className="drawer-output">
-          {outputTokens.map((token, idx) =>
-            token.type === 'url' ? (
-              <a
-                key={idx}
-                href={token.value}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="drawer-output-link"
-              >
-                {token.value}
-              </a>
-            ) : (
-              <React.Fragment key={idx}>{token.value}</React.Fragment>
-            )
-          )}
-        </pre>
+        <div className="drawer-output-wrap">
+          <pre ref={outputRef} className="drawer-output">
+            {outputTokens.map((token, idx) =>
+              token.type === 'url' ? (
+                <a
+                  key={idx}
+                  href={token.value}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="drawer-output-link"
+                >
+                  {token.value}
+                </a>
+              ) : (
+                <React.Fragment key={idx}>{token.value}</React.Fragment>
+              )
+            )}
+          </pre>
+          <button
+            type="button"
+            className={`node-action-btn drawer-output-copy-btn${copied ? ' is-copied' : ''}`}
+            title={copied ? '已复制' : '复制日志'}
+            aria-label={copied ? '已复制' : '复制日志'}
+            onClick={() => void handleCopyOutput()}
+          >
+            <Icon name={copied ? 'check' : 'copy'} color={copied ? '#248a3d' : undefined} />
+          </button>
+        </div>
       ) : runtime?.error ? (
         <div className="drawer-body">
           <div className="error-text">{runtime.error}</div>

@@ -171,3 +171,102 @@ test('resolvePasteTargetParentId selects single node, root when empty, or common
   // Multiple nodes across different parents -> fallback to root
   assert.equal(mod.resolvePasteTargetParentId(doc, ['n_a1', 'n_b1']), 'root');
 });
+
+test('copyTextToClipboard uses navigator.clipboard.writeText and falls back to execCommand when unavailable', async () => {
+  const mod = await loadClipboardModule();
+  const prevNavigator = globalThis.navigator;
+  const prevDocument = globalThis.document;
+
+  try {
+    // Empty text does nothing
+    assert.equal(await mod.copyTextToClipboard(''), false);
+
+    // Primary path: navigator.clipboard.writeText
+    const written = [];
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        clipboard: {
+          writeText: async (text) => {
+            written.push(text);
+          },
+        },
+      },
+    });
+    assert.equal(await mod.copyTextToClipboard('line 1\nline 2'), true);
+    assert.deepEqual(written, ['line 1\nline 2']);
+
+    // Fallback path when navigator.clipboard.writeText rejects
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: {
+        clipboard: {
+          writeText: async () => {
+            throw new Error('NotAllowedError');
+          },
+        },
+      },
+    });
+
+    const appended = [];
+    let removed = false;
+    let selectedRange = null;
+    let execCalledWith = null;
+    let focusRestored = false;
+    const prevFocus = {
+      focus: () => {
+        focusRestored = true;
+      },
+    };
+    const fakeTextarea = {
+      value: '',
+      style: {},
+      attributes: {},
+      setAttribute(k, v) {
+        this.attributes[k] = v;
+      },
+      select() {},
+      setSelectionRange(start, end) {
+        selectedRange = [start, end];
+      },
+    };
+
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: {
+        activeElement: prevFocus,
+        body: {
+          appendChild: (el) => appended.push(el),
+          removeChild: (el) => {
+            if (el === fakeTextarea) removed = true;
+          },
+        },
+        createElement: (tag) => {
+          assert.equal(tag, 'textarea');
+          return fakeTextarea;
+        },
+        execCommand: (cmd) => {
+          execCalledWith = cmd;
+          return true;
+        },
+      },
+    });
+
+    assert.equal(await mod.copyTextToClipboard('fallback log'), true);
+    assert.equal(appended[0], fakeTextarea);
+    assert.equal(fakeTextarea.value, 'fallback log');
+    assert.deepEqual(selectedRange, [0, 'fallback log'.length]);
+    assert.equal(execCalledWith, 'copy');
+    assert.equal(removed, true);
+    assert.equal(focusRestored, true);
+  } finally {
+    Object.defineProperty(globalThis, 'navigator', {
+      configurable: true,
+      value: prevNavigator,
+    });
+    Object.defineProperty(globalThis, 'document', {
+      configurable: true,
+      value: prevDocument,
+    });
+  }
+});
