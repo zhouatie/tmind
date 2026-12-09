@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { ToolRegistry, validateToolManifest } from '../dist/index.js';
+import {
+  ToolRegistry,
+  isToolApplicableToParent,
+  validateToolManifest,
+} from '../dist/index.js';
 
 test('validateToolManifest validates optional configure section', () => {
   const valid = validateToolManifest({
@@ -129,4 +133,42 @@ test('readToolConfig and saveToolConfig read/write generic tool config via shell
   const after = await registry.readToolConfig(manifest);
   assert.deepEqual(after.values, { tier: 'pro' });
   fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test('validateToolManifest supports mode "config" without command and hides it from node applicability', () => {
+  const manifest = validateToolManifest({
+    id: 'shared-config',
+    name: 'Shared Config',
+    category: 'AI',
+    mode: 'config',
+    configure: {
+      params: [{ key: 'model', label: 'Model', type: 'text' }],
+      saveCommand: 'echo {{shell:params.model}}',
+    },
+  });
+
+  assert.equal(manifest.mode, 'config');
+  assert.equal(manifest.command, '');
+  assert.deepEqual(manifest.applicableParents, []);
+
+  const rootNode = {
+    id: 'root',
+    parentId: null,
+    kind: 'root',
+    title: 'Root',
+    params: {},
+    createdAt: new Date().toISOString(),
+  };
+  assert.equal(isToolApplicableToParent(manifest, rootNode, {}), false);
+
+  assert.throws(
+    () =>
+      validateToolManifest({
+        id: 'bad-config',
+        name: 'Bad Config',
+        category: 'AI',
+        mode: 'config',
+      }),
+    /configure/
+  );
 });

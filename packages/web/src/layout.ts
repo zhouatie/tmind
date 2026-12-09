@@ -774,6 +774,7 @@ export function isToolApplicableClient(
   parentContext: Record<string, string>,
   parentCapabilities?: Set<string>
 ): boolean {
+  if (manifest.mode === 'config') return false;
   const rules = manifest.applicableParents;
   if (!rules || rules.length === 0) return true;
   for (const rule of rules) {

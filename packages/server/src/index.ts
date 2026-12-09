@@ -1100,6 +1100,12 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     if (!installed) {
       return c.json({ error: `Tool not installed: ${body.toolId}` }, 404);
     }
+    if (installed.manifest.mode === 'config') {
+      return c.json(
+        { error: `Tool "${installed.manifest.id}" is configuration-only and cannot be added as a node` },
+        400
+      );
+    }
 
     const allTools = await registry.listTools();
     const toolsById = new Map(allTools.map((t) => [t.manifest.id, t.manifest]));

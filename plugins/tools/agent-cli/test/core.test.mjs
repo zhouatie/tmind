@@ -647,3 +647,231 @@ test('runCli create --thread attaches existing thread and rejects non-t3 explici
   assert.equal(invalidModelCode, 1);
   assert.ok(errOut.includes('仅支持 T3 模型'));
 });
+
+test('resolveExecutionConfig applies callerOverrides on default calls without overriding explicit flags', () => {
+  const userConfig = {
+    defaultProfile: 'balanced',
+    profiles: {
+      fast: {
+        backend: 't3',
+        provider: 'antigravity_2',
+        model: 'gemini-3-flash',
+        options: { thought_level: 'low' },
+      },
+      coding: {
+        backend: 't3',
+        provider: 'antigravity_2',
+        model: 'gemini-4-neon',
+        options: { thought_level: 'high' },
+      },
+    },
+    callerDefaults: {
+      'git-commit': 'fast',
+    },
+    callerOverrides: {
+      'git-commit': {
+        backend: 'claude',
+        model: 'haiku',
+        options: { effort: 'low' },
+      },
+      't3-thread': {
+        options: { thought_level: 'xhigh' },
+      },
+    },
+  };
+
+  // Cross-backend caller override applies cleanly without leaking profile provider/options
+  const commitCfg = resolveExecutionConfig({ caller: 'git-commit' }, userConfig, {});
+  assert.equal(commitCfg.profile, 'fast');
+  assert.equal(commitCfg.backend, 'claude');
+  assert.equal(commitCfg.provider, '');
+  assert.equal(commitCfg.model, 'haiku');
+  assert.deepEqual(commitCfg.options, { effort: 'low' });
+
+  // Explicit --profile bypasses callerOverride
+  const explicitProfileCfg = resolveExecutionConfig(
+    { caller: 'git-commit', profile: 'coding' },
+    userConfig,
+    {}
+  );
+  assert.equal(explicitProfileCfg.profile, 'coding');
+  assert.equal(explicitProfileCfg.backend, 't3');
+  assert.equal(explicitProfileCfg.provider, 'antigravity_2');
+  assert.equal(explicitProfileCfg.model, 'gemini-4-neon');
+  assert.deepEqual(explicitProfileCfg.options, { thought_level: 'high' });
+
+  // Explicit --model overrides callerOverride without leaking callerOverride options
+  const explicitModelCfg = resolveExecutionConfig(
+    { caller: 'git-commit', model: 'codex/gpt-5-mini' },
+    userConfig,
+    {}
+  );
+  assert.equal(explicitModelCfg.provider, 'codex');
+  assert.equal(explicitModelCfg.model, 'gpt-5-mini');
+  assert.deepEqual(explicitModelCfg.options, {});
+
+  // Level-only callerOverride inherits profile model/provider and overrides options
+  const levelOnlyCfg = resolveExecutionConfig({ caller: 't3-thread' }, userConfig, {});
+  assert.equal(levelOnlyCfg.profile, 'coding');
+  assert.equal(levelOnlyCfg.backend, 't3');
+  assert.equal(levelOnlyCfg.provider, 'antigravity_2');
+  assert.equal(levelOnlyCfg.model, 'gemini-4-neon');
+  assert.deepEqual(levelOnlyCfg.options, { thought_level: 'xhigh' });
+});
+
+test('config read-form / write-form --caller and profiles --no-default round-trip cleanly', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-cli-caller-form-'));
+  const configPath = path.join(tmpDir, 'config.json');
+  saveConfig(configPath, {
+    profiles: {
+      fast: {
+        backend: 't3',
+        provider: 'antigravity_2',
+        model: 'gemini-4-hydrogen',
+        options: { thought_level: 'low' },
+      },
+      balanced: {
+        backend: 't3',
+        provider: 'antigravity_2',
+        model: 'gemini-4-hydrogen',
+        options: {},
+      },
+      coding: {
+        backend: 't3',
+        provider: 'antigravity_2',
+        model: 'gemini-4-neon',
+        options: { thought_level: 'high' },
+      },
+    },
+  });
+
+  // Initial read-form for git-commit reflects built-in callerDefault (fast) and empty overrides
+  let out = '';
+  let code = await runCli(['config', 'read-form', '--caller', 'git-commit'], {
+    configPath,
+    stdoutWrite: (s) => {
+      out += s;
+    },
+    stderrWrite: () => {},
+  });
+  assert.equal(code, 0);
+  assert.deepEqual(JSON.parse(out), {
+    profile: 'fast',
+    model: '',
+    level: '',
+  });
+
+  // profiles --no-default omits the synthetic default ("") option
+  out = '';
+  code = await runCli(['profiles', '--format', 'options', '--no-default'], {
+    configPath,
+    stdoutWrite: (s) => {
+      out += s;
+    },
+    stderrWrite: () => {},
+  });
+  assert.equal(code, 0);
+  const noDefaultOpts = JSON.parse(out);
+  assert.equal(noDefaultOpts.some((o) => o.value === ''), false);
+  assert.ok(noDefaultOpts.some((o) => o.value === 'coding' && o.label.includes('gemini-4-neon')));
+
+  // Save caller profile + model + level override
+  out = '';
+  code = await runCli(
+    [
+      'config',
+      'write-form',
+      '--caller',
+      'git-commit',
+      '--profile',
+      'balanced',
+      '--model',
+      'claude:haiku',
+      '--level',
+      'low',
+    ],
+    {
+      configPath,
+      stdoutWrite: (s) => {
+        out += s;
+      },
+      stderrWrite: () => {},
+    }
+  );
+  assert.equal(code, 0);
+
+  // Read back caller form
+  out = '';
+  code = await runCli(['config', 'read-form', '--caller', 'git-commit'], {
+    configPath,
+    stdoutWrite: (s) => {
+      out += s;
+    },
+    stderrWrite: () => {},
+  });
+  assert.equal(code, 0);
+  assert.deepEqual(JSON.parse(out), {
+    profile: 'balanced',
+    model: 'claude:haiku',
+    level: 'low',
+  });
+
+  // profiles --caller reflects effective override model in the default option label
+  out = '';
+  code = await runCli(['profiles', '--format', 'options', '--caller', 'git-commit'], {
+    configPath,
+    stdoutWrite: (s) => {
+      out += s;
+    },
+    stderrWrite: () => {},
+  });
+  assert.equal(code, 0);
+  const callerProfileOpts = JSON.parse(out);
+  assert.equal(callerProfileOpts[0].value, '');
+  assert.ok(callerProfileOpts[0].label.includes('balanced · haiku'));
+
+  // Clearing model and level deletes callerOverrides[caller] cleanly
+  out = '';
+  code = await runCli(
+    [
+      'config',
+      'write-form',
+      '--caller',
+      'git-commit',
+      '--profile',
+      'fast',
+      '--model',
+      '',
+      '--level',
+      '',
+    ],
+    {
+      configPath,
+      stdoutWrite: (s) => {
+        out += s;
+      },
+      stderrWrite: () => {},
+    }
+  );
+  assert.equal(code, 0);
+  const loadedAfterClear = loadConfig({ configPath });
+  assert.equal(loadedAfterClear.config.callerDefaults['git-commit'], 'fast');
+  assert.equal(loadedAfterClear.config.callerOverrides, undefined);
+
+  // Unknown profile name fails with exit code 1
+  let errMsg = '';
+  code = await runCli(
+    ['config', 'write-form', '--caller', 'git-commit', '--profile', 'nonexistent'],
+    {
+      configPath,
+      stdoutWrite: () => {},
+      stderrWrite: (s) => {
+        errMsg += s;
+      },
+    }
+  );
+  assert.equal(code, 1);
+  assert.ok(errMsg.includes('nonexistent'));
+
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});

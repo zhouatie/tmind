@@ -87,6 +87,53 @@ test('server supports POST /api/tools/:id/options and GET/POST /api/tools/:id/co
     assert.equal(cfgGet2.status, 200);
     const cfg2 = await cfgGet2.json();
     assert.deepEqual(cfg2.values, { active: 'beta' });
+
+    // Install a config-only tool (mode: "config") and verify it can be configured but not added as a node
+    const cfgOnlyInstall = await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'cfg-only',
+          name: 'Cfg Only',
+          category: 'Test',
+          mode: 'config',
+          configure: {
+            params: [{ key: 'k', label: 'K', type: 'text' }],
+            readCommand: 'echo \'{"k":"v1"}\'',
+            saveCommand: 'echo {{shell:params.k}}',
+          },
+        },
+      }),
+    });
+    assert.equal(cfgOnlyInstall.status, 200);
+
+    const cfgOnlyGet = await fetch(`${base}/api/tools/cfg-only/config`);
+    assert.equal(cfgOnlyGet.status, 200);
+    const cfgOnlyJson = await cfgOnlyGet.json();
+    assert.deepEqual(cfgOnlyJson.values, { k: 'v1' });
+
+    const wfRes = await fetch(`${base}/api/workflows`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Config Tool Rejection Test' }),
+    });
+    assert.equal(wfRes.status, 201);
+    const wfPayload = await wfRes.json();
+    const wf = wfPayload.workflow || wfPayload;
+    const rootNode = wf.nodes.find((n) => n.kind === 'root');
+
+    const addNodeRes = await fetch(`${base}/api/workflows/${wf.id}/nodes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        parentId: rootNode.id,
+        toolId: 'cfg-only',
+        params: {},
+        autoRun: false,
+      }),
+    });
+    assert.equal(addNodeRes.status, 400);
   } finally {
     if (server) await server.close();
     if (prevHome === undefined) delete process.env.TMIND_HOME;

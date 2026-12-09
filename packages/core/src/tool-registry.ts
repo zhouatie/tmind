@@ -31,10 +31,11 @@ export function validateToolManifest(raw: unknown): ToolManifest {
   if (typeof obj.category !== 'string' || !obj.category.trim()) {
     throw new Error(`Tool "${obj.id}" requires a non-empty "category"`);
   }
-  if (obj.mode !== 'oneshot' && obj.mode !== 'daemon') {
-    throw new Error(`Tool "${obj.id}" requires "mode" to be "oneshot" or "daemon"`);
+  if (obj.mode !== 'oneshot' && obj.mode !== 'daemon' && obj.mode !== 'config') {
+    throw new Error(`Tool "${obj.id}" requires "mode" to be "oneshot", "daemon", or "config"`);
   }
-  if (typeof obj.command !== 'string' || !obj.command.trim()) {
+  const isConfigOnly = obj.mode === 'config';
+  if (!isConfigOnly && (typeof obj.command !== 'string' || !obj.command.trim())) {
     throw new Error(`Tool "${obj.id}" requires a non-empty "command"`);
   }
 
@@ -134,6 +135,9 @@ export function validateToolManifest(raw: unknown): ToolManifest {
       saveCommand: rawCfg.saveCommand,
     };
   }
+  if (isConfigOnly && !configure) {
+    throw new Error(`Tool "${obj.id}" with mode "config" requires a "configure" section`);
+  }
 
   return {
     id: obj.id.trim(),
@@ -145,9 +149,11 @@ export function validateToolManifest(raw: unknown): ToolManifest {
     category: obj.category.trim(),
     icon: typeof obj.icon === 'string' ? obj.icon.trim() : undefined,
     mode: obj.mode,
-    applicableParents: Array.isArray(obj.applicableParents)
-      ? obj.applicableParents.filter((x): x is string => typeof x === 'string')
-      : ['*'],
+    applicableParents: isConfigOnly
+      ? []
+      : Array.isArray(obj.applicableParents)
+        ? obj.applicableParents.filter((x): x is string => typeof x === 'string')
+        : ['*'],
     provides:
       obj.provides && typeof obj.provides === 'object' && !Array.isArray(obj.provides)
         ? Object.fromEntries(
@@ -160,7 +166,7 @@ export function validateToolManifest(raw: unknown): ToolManifest {
         : undefined,
     titleTemplate: typeof obj.titleTemplate === 'string' ? obj.titleTemplate : undefined,
     params: Array.isArray(obj.params) ? (obj.params as ToolManifest['params']) : [],
-    command: obj.command,
+    command: typeof obj.command === 'string' ? obj.command : '',
     awaitInputExitCodes:
       awaitInputExitCodes && awaitInputExitCodes.length > 0 ? awaitInputExitCodes : undefined,
     followUp,
@@ -554,6 +560,9 @@ export function isToolApplicableToParent(
   parentContext: Record<string, string>,
   parentCapabilities?: Set<string>
 ): boolean {
+  if (manifest.mode === 'config') {
+    return false;
+  }
   const rules = manifest.applicableParents;
   if (!rules || rules.length === 0) {
     return true;

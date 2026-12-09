@@ -63,7 +63,7 @@ export interface ToolManifest {
   description?: string;
   category: string;
   icon?: string;
-  mode: 'oneshot' | 'daemon';
+  mode: 'oneshot' | 'daemon' | 'config';
   applicableParents?: string[];
   provides?: Record<string, string>;
   externalUrl?: string;
