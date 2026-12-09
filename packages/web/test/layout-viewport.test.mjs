@@ -353,3 +353,92 @@ test('layout direction preferences persist per workflow ID', async () => {
   assert.equal(vp.readLayoutDirectionPreference('wf_a', mockStorage), 'vertical');
   assert.equal(vp.readLayoutDirectionPreference('wf_b', mockStorage), 'horizontal');
 });
+
+function getNodeBounds(flowNode) {
+  const originX = flowNode.origin?.[0] ?? 0;
+  const originY = flowNode.origin?.[1] ?? 0;
+  const width = flowNode.data.estimatedWidth;
+  const height = flowNode.data.estimatedHeight;
+  const left = flowNode.position.x - width * originX;
+  const top = flowNode.position.y - height * originY;
+  return { left, right: left + width, top, bottom: top + height };
+}
+
+function assertNoNodeOverlap(flowNodes, label) {
+  for (let i = 0; i < flowNodes.length; i++) {
+    for (let j = i + 1; j < flowNodes.length; j++) {
+      const a = flowNodes[i];
+      const b = flowNodes[j];
+      const ba = getNodeBounds(a);
+      const bb = getNodeBounds(b);
+      const overlapsX = ba.left < bb.right && bb.left < ba.right;
+      const overlapsY = ba.top < bb.bottom && bb.top < ba.bottom;
+      assert.ok(
+        !(overlapsX && overlapsY),
+        `${label}: nodes ${a.id} (${JSON.stringify(ba)}) and ${b.id} (${JSON.stringify(bb)}) overlap`
+      );
+    }
+  }
+}
+
+test('buildMindmapGraph never overlaps wide sibling leaves with deeper branches in horizontal or vertical mode', async () => {
+  const layout = await loadModule('src/layout.ts');
+  const toolsById = new Map([
+    ['t3-task', { id: 't3-task', name: 'T3 开发任务', category: '开发', icon: 'sparkle', mode: 'oneshot', command: 't3' }],
+    ['rn-start', { id: 'rn-start', name: 'RN 启动', category: '开发', icon: 'play', mode: 'daemon', command: 'rn' }],
+    ['worktree', { id: 'worktree', name: '工作区', category: '开发', icon: 'git', mode: 'oneshot', command: 'wt' }],
+  ]);
+
+  // Asymmetric tree where a wide leaf ('t3') sits next to a narrow sibling ('branch') with multiple children
+  const doc = makeWorkflow([
+    { id: 'root', parentId: null, kind: 'root', title: '需求开发', params: {} },
+    {
+      id: 't3',
+      parentId: 'root',
+      kind: 'tool',
+      toolId: 't3-task',
+      title: '搜索结果页 - 综合tab，笔记item样式与交互优化实现',
+      params: {},
+    },
+    { id: 'branch', parentId: 'root', kind: 'tool', toolId: 'worktree', title: '工作区', params: {} },
+    { id: 'rn', parentId: 'branch', kind: 'tool', toolId: 'rn-start', title: 'RN · node 14', params: {} },
+    { id: 'b2', parentId: 'branch', kind: 'tool', title: '构建校验', params: {} },
+    { id: 'b3', parentId: 'branch', kind: 'tool', title: '发布预览', params: {} },
+    { id: 'b3a', parentId: 'b3', kind: 'tool', title: '通知', params: {} },
+    { id: 'b3b', parentId: 'b3', kind: 'tool', title: '归档', params: {} },
+  ]);
+
+  for (const direction of ['horizontal', 'vertical']) {
+    const graph = layout.buildMindmapGraph(doc, toolsById, {}, noopCallbacks, { direction });
+    assertNoNodeOverlap(graph.nodes, direction);
+  }
+
+  // In horizontal mode, 't3' and 'rn' must sit in disjoint vertical bands (no shared row)
+  const horiz = layout.buildMindmapGraph(doc, toolsById, {}, noopCallbacks, { direction: 'horizontal' });
+  const t3Bounds = getNodeBounds(horiz.nodes.find((n) => n.id === 't3'));
+  const rnBounds = getNodeBounds(horiz.nodes.find((n) => n.id === 'rn'));
+  assert.ok(
+    rnBounds.top >= t3Bounds.bottom + 20,
+    `expected vertical clearance between t3 (${t3Bounds.bottom}) and rn (${rnBounds.top})`
+  );
+});
+
+test('estimateNodeWidth accounts for pauseAfter together with displayDetail without underestimating CSS width', async () => {
+  const layout = await loadModule('src/layout.ts');
+  const baseNode = { id: 'n1', parentId: 'root', kind: 'tool', toolId: 't', title: 't', params: {} };
+  const pausedNode = { ...baseNode, pauseAfter: true };
+  const longTitle = '这是一个较长的工具节点名称测试';
+  const shortDetail = '分支 A';
+
+  const wNormal = layout.estimateNodeWidth(baseNode, longTitle, shortDetail, 'horizontal');
+  const wPaused = layout.estimateNodeWidth(pausedNode, longTitle, shortDetail, 'horizontal');
+  assert.equal(wPaused - wNormal, 32, 'pauseAfter should add full 32px chrome width when under detail max-width');
+
+  const wCapped = layout.estimateNodeWidth(
+    pausedNode,
+    longTitle + longTitle,
+    '这是一段非常非常非常非常非常长的详情说明文本用来触发最大宽度上限',
+    'horizontal'
+  );
+  assert.ok(wCapped <= 448, `expected horizontal detail node width <= 448, got ${wCapped}`);
+});

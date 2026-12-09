@@ -1,4 +1,4 @@
-import { hierarchy, tree } from 'd3-hierarchy';
+import { hierarchy, type HierarchyNode } from 'd3-hierarchy';
 import type { Edge, Node } from '@xyflow/react';
 import { summarizeHiddenSubtree } from './node-collapse';
 import { resolveNodeDisplay } from './node-display';
@@ -63,6 +63,8 @@ interface TreeItem {
 }
 
 const HORIZONTAL_GAP = 64;
+const HORIZONTAL_SIBLING_GAP = 22;
+const HORIZONTAL_BRANCH_GAP = 34;
 const VERTICAL_LEVEL_GAP = 52;
 const VERTICAL_SIBLING_GAP = 32;
 const MIN_NODE_WIDTH = 128;
@@ -71,7 +73,14 @@ const MAX_NODE_WIDTH_HORIZONTAL = 240;
 const MAX_ROOT_WIDTH_HORIZONTAL = 280;
 const MAX_NODE_WIDTH_VERTICAL = 320;
 const MAX_ROOT_WIDTH_VERTICAL = 340;
+const MAX_DETAIL_NODE_WIDTH_HORIZONTAL = 448;
+const MAX_DETAIL_NODE_WIDTH_VERTICAL = 528;
 const NODE_PILL_HEIGHT = 42;
+
+function snapSymmetricGrid(value: number): number {
+  if (value === 0) return 0;
+  return Math.sign(value) * Math.round(Math.abs(value) / 4) * 4;
+}
 
 let measureCtx: CanvasRenderingContext2D | null | undefined;
 
@@ -195,11 +204,22 @@ export function estimateNodeWidth(
       : isRoot
         ? MAX_ROOT_WIDTH_HORIZONTAL
         : MAX_NODE_WIDTH_HORIZONTAL;
-  const maxTitleTextWidth = Math.max(0, maxBaseWidth - chromeWidth);
-  let textWidth = Math.min(maxTitleTextWidth, measureTitleWidth(displayTitle, isRoot));
   if (!isRoot && displayDetail) {
-    textWidth += 8 + Math.min(NODE_DETAIL_MAX_WIDTH, measureDetailWidth(displayDetail));
+    // Matches CSS .mind-node.has-detail (.mind-node-title max-width: 166px / 246px, pill max-width: 448px / 528px)
+    const maxTitleWithDetail = maxBaseWidth - 74;
+    const maxDetailNodeWidth =
+      direction === 'vertical'
+        ? MAX_DETAIL_NODE_WIDTH_VERTICAL
+        : MAX_DETAIL_NODE_WIDTH_HORIZONTAL;
+    const titleWidth = Math.min(maxTitleWithDetail, measureTitleWidth(displayTitle, false));
+    const detailWidth = Math.min(NODE_DETAIL_MAX_WIDTH, measureDetailWidth(displayDetail));
+    return Math.max(
+      MIN_NODE_WIDTH,
+      Math.min(maxDetailNodeWidth, chromeWidth + titleWidth + 8 + detailWidth)
+    );
   }
+  const maxTitleTextWidth = Math.max(0, maxBaseWidth - chromeWidth);
+  const textWidth = Math.min(maxTitleTextWidth, measureTitleWidth(displayTitle, isRoot));
   return Math.max(MIN_NODE_WIDTH, chromeWidth + textWidth);
 }
 
@@ -448,11 +468,6 @@ export function buildMindmapGraph(
       }
     });
 
-    const snapSymmetricGrid = (value: number): number => {
-      if (value === 0) return 0;
-      return Math.sign(value) * Math.round(Math.abs(value) / 4) * 4;
-    };
-
     for (const hNode of rootHierarchy.descendants()) {
       const wfNode = hNode.data.node;
       const hasChildren = (byParent.get(wfNode.id)?.length || 0) > 0;
@@ -518,19 +533,42 @@ export function buildMindmapGraph(
     return { nodes: flowNodes, edges: flowEdges };
   }
 
-  // Horizontal mindmap layout: x = vertical slot; horizontal x is computed from measured node widths
-  const layout = tree<TreeItem>()
-    .nodeSize([64, 240])
-    .separation((a, b) => (a.parent === b.parent ? 1 : 1.2));
+  // Horizontal mindmap layout:
+  // Each subtree owns an exclusive vertical band (mirroring vertical layout) so variable-width
+  // nodes at shallower depths never collide horizontally with descendants of narrower sibling branches.
+  const horizontalSiblingGap = (
+    prev: HierarchyNode<TreeItem>,
+    next: HierarchyNode<TreeItem>
+  ): number =>
+    (prev.children?.length || 0) > 0 || (next.children?.length || 0) > 0
+      ? HORIZONTAL_BRANCH_GAP
+      : HORIZONTAL_SIBLING_GAP;
 
-  const laidOut = layout(rootHierarchy);
+  const subtreeHeightById = new Map<string, number>();
+  rootHierarchy.eachAfter((hNode) => {
+    const wfNode = hNode.data.node;
+    const children = hNode.children || [];
+    if (children.length === 0) {
+      subtreeHeightById.set(wfNode.id, NODE_PILL_HEIGHT);
+      return;
+    }
+    let span = 0;
+    for (let i = 0; i < children.length; i++) {
+      if (i > 0) {
+        span += horizontalSiblingGap(children[i - 1], children[i]);
+      }
+      span += subtreeHeightById.get(children[i].data.node.id) ?? NODE_PILL_HEIGHT;
+    }
+    subtreeHeightById.set(wfNode.id, Math.max(NODE_PILL_HEIGHT, span));
+  });
 
   const rootInputsWidth = estimateRootInputsWidth(options.rootParams, options.isRunMode);
   const roundedRootInputsWidth = Math.ceil(rootInputsWidth / 4) * 4;
   const nodeX = new Map<string, number>();
   const nodeWidthById = new Map<string, number>();
+  const bandTopById = new Map<string, number>();
 
-  laidOut.eachBefore((hNode) => {
+  rootHierarchy.eachBefore((hNode) => {
     const wfNode = hNode.data.node;
     const display = displayById.get(wfNode.id);
     const width =
@@ -544,14 +582,42 @@ export function buildMindmapGraph(
 
     if (!hNode.parent) {
       nodeX.set(wfNode.id, -roundedRootInputsWidth);
+      bandTopById.set(wfNode.id, 0);
+    } else {
+      const parentNode = hNode.parent.data.node;
+      const parentX = nodeX.get(parentNode.id) ?? 0;
+      const parentWidth = nodeWidthById.get(parentNode.id) ?? MIN_NODE_WIDTH;
+      const rawX = parentX + parentWidth + HORIZONTAL_GAP;
+      nodeX.set(wfNode.id, Math.ceil(rawX / 4) * 4);
+    }
+
+    const children = hNode.children || [];
+    if (children.length === 0) return;
+
+    let cursorY = bandTopById.get(wfNode.id) ?? 0;
+    for (let i = 0; i < children.length; i++) {
+      if (i > 0) {
+        cursorY += horizontalSiblingGap(children[i - 1], children[i]);
+      }
+      const childId = children[i].data.node.id;
+      bandTopById.set(childId, cursorY);
+      cursorY += subtreeHeightById.get(childId) ?? NODE_PILL_HEIGHT;
+    }
+  });
+
+  const rawCenterYById = new Map<string, number>();
+  rootHierarchy.eachAfter((hNode) => {
+    const wfNode = hNode.data.node;
+    const children = hNode.children || [];
+    if (children.length === 0) {
+      rawCenterYById.set(wfNode.id, (bandTopById.get(wfNode.id) ?? 0) + NODE_PILL_HEIGHT / 2);
       return;
     }
-    const parentNode = hNode.parent.data.node;
-    const parentX = nodeX.get(parentNode.id) ?? 0;
-    const parentWidth = nodeWidthById.get(parentNode.id) ?? MIN_NODE_WIDTH;
-    const rawX = parentX + parentWidth + HORIZONTAL_GAP;
-    nodeX.set(wfNode.id, Math.ceil(rawX / 4) * 4);
+    const firstY = rawCenterYById.get(children[0].data.node.id) ?? 0;
+    const lastY = rawCenterYById.get(children[children.length - 1].data.node.id) ?? firstY;
+    rawCenterYById.set(wfNode.id, (firstY + lastY) / 2);
   });
+  const rootRawY = rawCenterYById.get(rootNode.id) ?? 0;
 
   const visibleRootParamCount =
     options.rootParams && options.rootParams.length > 0
@@ -562,12 +628,12 @@ export function buildMindmapGraph(
       ? visibleRootParamCount * 28 + Math.max(0, visibleRootParamCount - 1) * 4
       : 0;
 
-  for (const hNode of laidOut.descendants()) {
+  for (const hNode of rootHierarchy.descendants()) {
     const wfNode = hNode.data.node;
     const hasChildren = (byParent.get(wfNode.id)?.length || 0) > 0;
     const isCollapsed = hasChildren && Boolean(collapsedNodeIds?.has(wfNode.id));
     const collapsedSummary = isCollapsed ? summarizeHiddenSubtree(doc, wfNode.id, states) : null;
-    const baseY = Math.round(hNode.x / 4) * 4;
+    const baseY = snapSymmetricGrid((rawCenterYById.get(wfNode.id) ?? 0) - rootRawY);
     const display = displayById.get(wfNode.id);
     const estimatedW = nodeWidthById.get(wfNode.id) ?? MIN_NODE_WIDTH;
     const estimatedH =
@@ -606,7 +672,7 @@ export function buildMindmapGraph(
     });
   }
 
-  for (const link of laidOut.links()) {
+  for (const link of rootHierarchy.links()) {
     const targetRuntime = states[link.target.data.node.id];
     const isActive =
       targetRuntime?.status === 'running' ||
