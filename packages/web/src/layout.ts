@@ -63,19 +63,19 @@ interface TreeItem {
 }
 
 const HORIZONTAL_GAP = 64;
-const HORIZONTAL_SIBLING_GAP = 22;
-const HORIZONTAL_BRANCH_GAP = 34;
-const VERTICAL_LEVEL_GAP = 52;
-const VERTICAL_SIBLING_GAP = 32;
-const MIN_NODE_WIDTH = 128;
-export const NODE_DETAIL_MAX_WIDTH = 200;
-const MAX_NODE_WIDTH_HORIZONTAL = 240;
-const MAX_ROOT_WIDTH_HORIZONTAL = 280;
-const MAX_NODE_WIDTH_VERTICAL = 320;
-const MAX_ROOT_WIDTH_VERTICAL = 340;
-const MAX_DETAIL_NODE_WIDTH_HORIZONTAL = 448;
-const MAX_DETAIL_NODE_WIDTH_VERTICAL = 528;
-const NODE_PILL_HEIGHT = 42;
+const HORIZONTAL_SIBLING_GAP = 18;
+const HORIZONTAL_BRANCH_GAP = 28;
+const VERTICAL_LEVEL_GAP = 44;
+const VERTICAL_SIBLING_GAP = 28;
+const MIN_NODE_WIDTH = 116;
+export const NODE_DETAIL_MAX_WIDTH = 188;
+const MAX_NODE_WIDTH_HORIZONTAL = 224;
+const MAX_ROOT_WIDTH_HORIZONTAL = 264;
+const MAX_NODE_WIDTH_VERTICAL = 304;
+const MAX_ROOT_WIDTH_VERTICAL = 320;
+const MAX_DETAIL_NODE_WIDTH_HORIZONTAL = 420;
+const MAX_DETAIL_NODE_WIDTH_VERTICAL = 500;
+const NODE_PILL_HEIGHT = 34;
 
 function snapSymmetricGrid(value: number): number {
   if (value === 0) return 0;
@@ -104,15 +104,15 @@ function measureTextWidth(text: string, font: string, cjkPx: number, latinPx: nu
 
 function measureTitleWidth(title: string, isRoot: boolean): number {
   const font = isRoot
-    ? "600 15px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif"
-    : "500 14px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif";
-  return measureTextWidth(title, font, 15, 8.5);
+    ? "600 14px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif"
+    : "500 13px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif";
+  return measureTextWidth(title, font, 14, 8);
 }
 
 function measureDetailWidth(detail: string): number {
   const font =
-    "400 14px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif";
-  return measureTextWidth(detail, font, 14, 8);
+    "400 13px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif";
+  return measureTextWidth(detail, font, 13, 7.5);
 }
 
 const ROOT_INPUT_MAX_WIDTH = 220;
@@ -180,7 +180,7 @@ function estimateRootInputsVerticalBox(
     }
   }
   maxRowW = Math.max(maxRowW, currentRowW);
-  const pillsHeight = rows * 28 + Math.max(0, rows - 1) * ROOT_INPUT_ROW_GAP;
+  const pillsHeight = rows * 24 + Math.max(0, rows - 1) * ROOT_INPUT_ROW_GAP;
   return {
     width: Math.ceil(maxRowW / 4) * 4,
     height: pillsHeight + ROOT_INPUT_CONNECTOR_WIDTH,
@@ -194,8 +194,8 @@ export function estimateNodeWidth(
   direction: LayoutDirection = 'horizontal'
 ): number {
   const isRoot = node.kind === 'root';
-  // padding (24) + border (2) + icon (24) + gap (8) + reserved status-dot space (16 for non-root) + optional pause icon (32)
-  const chromeWidth = isRoot ? 58 : 74 + (node.pauseAfter ? 32 : 0);
+  // padding (24) + border (2) + icon (20) + gap (8) + reserved status-dot space (14 for non-root) + optional pause icon (28)
+  const chromeWidth = isRoot ? 54 : 68 + (node.pauseAfter ? 28 : 0);
   const maxBaseWidth =
     direction === 'vertical'
       ? isRoot

@@ -144,6 +144,15 @@ export const api = {
       method: 'POST',
     });
   },
+  archiveToolRun(
+    runId: string,
+    archived = true
+  ): Promise<{ ok: boolean; toolRun: ToolRun }> {
+    return request(`/api/tool-runs/${encodeURIComponent(runId)}/archive`, {
+      method: 'POST',
+      body: JSON.stringify({ archived }),
+    });
+  },
   followUpToolRun(runId: string, input: string): Promise<{ ok: boolean }> {
     return request(`/api/tool-runs/${encodeURIComponent(runId)}/follow-up`, {
       method: 'POST',
@@ -387,6 +396,8 @@ export const api = {
       running: number;
       waiting: number;
       ready: number;
+      unarchived?: number;
+      archived?: number;
       total: number;
     };
   }> {
@@ -435,6 +446,19 @@ export const api = {
     return request(
       `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/stop`,
       { method: 'POST' }
+    );
+  },
+  archiveRun(
+    workflowId: string,
+    runId: string,
+    archived = true
+  ): Promise<{ ok: boolean; run: WorkflowRun }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/archive`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ archived }),
+      }
     );
   },
   cleanupRun(

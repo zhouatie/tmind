@@ -1,58 +1,78 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import type { GlobalRunItem } from '../types';
 import {
+  filterGlobalRuns,
   formatRelativeTime,
-  getFinishedRuns,
+  getArchivedRuns,
   getRunStatusLabel,
+  getWorkflowMonogram,
   groupActiveRunsByWorkflow,
-  summarizeGlobalRuns,
+  shouldShowRunStatusLabel,
 } from '../runs-sidebar';
+import { STANDALONE_WORKFLOW_ID } from '../standalone-tool';
 import { Icon } from './Icon';
+import { Logo } from './Logo';
 
 export interface RunsSidebarProps {
   open: boolean;
-  pinned: boolean;
   items: GlobalRunItem[];
   activeWorkflowId: string | null;
   activeRunId: string | null;
   activeToolRunId?: string | null;
+  openToolsShortcutLabel?: string;
+  onBrandClick: () => void;
+  onCreateWorkflow: () => void;
+  onOpenTools: () => void;
   onSelectRun: (item: GlobalRunItem) => void;
   onStopRun: (item: GlobalRunItem) => void;
   onCleanupRun: (item: GlobalRunItem) => void;
+  onArchiveRun: (item: GlobalRunItem) => void;
+  onUnarchiveRun: (item: GlobalRunItem) => void;
   onDeleteRun: (item: GlobalRunItem) => void;
-  onTogglePin: () => void;
   onClose: () => void;
 }
 
 export const RunsSidebar: React.FC<RunsSidebarProps> = ({
   open,
-  pinned,
   items,
   activeWorkflowId,
   activeRunId,
   activeToolRunId = null,
+  openToolsShortcutLabel,
+  onBrandClick,
+  onCreateWorkflow,
+  onOpenTools,
   onSelectRun,
   onStopRun,
   onCleanupRun,
+  onArchiveRun,
+  onUnarchiveRun,
   onDeleteRun,
-  onTogglePin,
   onClose,
 }) => {
   const [collapsedWorkflowIds, setCollapsedWorkflowIds] = useState<Set<string>>(() => new Set());
-  const [historyExpanded, setHistoryExpanded] = useState(false);
+  const [archivedExpanded, setArchivedExpanded] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
 
-  const summary = useMemo(() => summarizeGlobalRuns(items), [items]);
-  const activeGroups = useMemo(() => groupActiveRunsByWorkflow(items), [items]);
-  const finishedRuns = useMemo(() => getFinishedRuns(items), [items]);
+  const filteredItems = useMemo(
+    () => filterGlobalRuns(items, searchQuery),
+    [items, searchQuery]
+  );
+  const activeGroups = useMemo(
+    () => groupActiveRunsByWorkflow(filteredItems),
+    [filteredItems]
+  );
+  const archivedRuns = useMemo(() => getArchivedRuns(filteredItems), [filteredItems]);
+  const totalArchivedCount = useMemo(() => getArchivedRuns(items).length, [items]);
 
-  // Keep relative timestamps fresh while history is visible
+  // Keep relative timestamps fresh while sidebar is open
   useEffect(() => {
-    if (!open || !historyExpanded) return;
+    if (!open) return;
     setNowMs(Date.now());
     const timer = window.setInterval(() => setNowMs(Date.now()), 30_000);
     return () => window.clearInterval(timer);
-  }, [open, historyExpanded]);
+  }, [open]);
 
   if (!open) return null;
 
@@ -77,49 +97,88 @@ export const RunsSidebar: React.FC<RunsSidebarProps> = ({
     return item.isBlueprint ? !activeRunId : activeRunId === item.id;
   };
 
+  const hasSearch = searchQuery.trim().length > 0;
+
   return (
-    <aside
-      className={`runs-sidebar ${pinned ? 'is-pinned' : 'is-floating'}`}
-      aria-label="执行列表"
-    >
+    <aside className="runs-sidebar is-pinned" aria-label="任务侧边栏">
       <div className="runs-sidebar-header">
         <div className="runs-sidebar-heading">
-          <h2 className="runs-sidebar-title">执行</h2>
-          {summary.activeCount > 0 && (
-            <span className="runs-sidebar-badge">{summary.activeCount}</span>
+          <button
+            type="button"
+            className="node-action-btn"
+            title="收起侧边栏"
+            aria-label="收起侧边栏"
+            onClick={onClose}
+          >
+            <Icon name="sidebar-collapse" />
+          </button>
+          <button
+            type="button"
+            className="runs-sidebar-brand"
+            title="tmind"
+            aria-label="tmind"
+            onClick={onBrandClick}
+          >
+            <Logo size={16} />
+            <span className="runs-sidebar-brand-name">tmind</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="runs-sidebar-search-row">
+        <div className="runs-sidebar-search">
+          <Icon name="search" color="#6A6A6A" />
+          <input
+            type="text"
+            className="runs-sidebar-search-input"
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            placeholder="搜索"
+            aria-label="搜索任务"
+          />
+          {hasSearch && (
+            <button
+              type="button"
+              className="node-action-btn runs-sidebar-search-clear"
+              title="清空搜索"
+              aria-label="清空搜索"
+              onClick={() => setSearchQuery('')}
+            >
+              <Icon name="close" color="#6A6A6A" />
+            </button>
           )}
         </div>
 
-        <div className="runs-sidebar-controls">
+        <div className="runs-sidebar-quick-actions">
           <button
             type="button"
-            className={`node-action-btn runs-sidebar-pin-btn ${pinned ? 'is-active' : ''}`}
-            title={pinned ? '取消钉住' : '钉住侧边栏'}
-            aria-label={pinned ? '取消钉住' : '钉住侧边栏'}
-            aria-pressed={pinned}
-            onClick={onTogglePin}
+            className="node-action-btn"
+            title="新建工作流"
+            aria-label="新建工作流"
+            onClick={onCreateWorkflow}
           >
-            <Icon name="pin" color={pinned ? '#0071E3' : undefined} />
+            <Icon name="add" />
           </button>
           <button
             type="button"
             className="node-action-btn"
-            title="收起"
-            aria-label="收起侧边栏"
-            onClick={onClose}
+            title={openToolsShortcutLabel ? `CLI 工具 (${openToolsShortcutLabel})` : 'CLI 工具'}
+            aria-label="CLI 工具"
+            onClick={onOpenTools}
           >
-            <Icon name="close" />
+            <Icon name="box" />
           </button>
         </div>
       </div>
 
       <div className="runs-sidebar-body">
         {activeGroups.length === 0 ? (
-          <div className="runs-sidebar-empty">暂无执行中</div>
+          <div className="runs-sidebar-empty">{hasSearch ? '无匹配任务' : '暂无任务'}</div>
         ) : (
           <div className="runs-sidebar-groups">
             {activeGroups.map((group) => {
-              const collapsed = collapsedWorkflowIds.has(group.workflowId);
+              const collapsed = !hasSearch && collapsedWorkflowIds.has(group.workflowId);
+              const isStandaloneGroup = group.workflowId === STANDALONE_WORKFLOW_ID;
               return (
                 <section key={group.workflowId} className="runs-sidebar-group">
                   <button
@@ -128,9 +187,18 @@ export const RunsSidebar: React.FC<RunsSidebarProps> = ({
                     aria-expanded={!collapsed}
                     onClick={() => toggleGroup(group.workflowId)}
                   >
-                    <span className="runs-sidebar-group-name">{group.workflowName}</span>
+                    <span className="runs-sidebar-group-badge" aria-hidden="true">
+                      {isStandaloneGroup ? (
+                        <Icon name="terminal" color="#181818" />
+                      ) : (
+                        getWorkflowMonogram(group.workflowName)
+                      )}
+                    </span>
+                    <span className="runs-sidebar-group-name" title={group.workflowName}>
+                      {group.workflowName}
+                    </span>
                     <span className="runs-sidebar-group-meta">
-                      {group.runs.length > 1 && (
+                      {collapsed && group.runs.length > 0 && (
                         <span className="runs-sidebar-group-count">{group.runs.length}</span>
                       )}
                       <span
@@ -147,7 +215,20 @@ export const RunsSidebar: React.FC<RunsSidebarProps> = ({
                         const selected = isSelectedItem(item);
                         const canStop = item.status === 'running' || item.status === 'ready';
                         const canCleanup = (item.cleanableCount || 0) > 0;
-                        const hasActions = canStop || canCleanup;
+                        const canArchive = !item.isBlueprint;
+                        const hasActions = canStop || canCleanup || canArchive;
+                        const showStatusText = shouldShowRunStatusLabel(item.status);
+                        const statusLabel = getRunStatusLabel(item.status);
+                        const relTime = formatRelativeTime(
+                          item.updatedAt || item.endedAt || item.createdAt,
+                          nowMs
+                        );
+                        const titleText =
+                          item.isStandaloneTool &&
+                          item.toolName &&
+                          item.toolName !== item.name
+                            ? `${item.toolName} · ${item.name}`
+                            : item.name;
                         return (
                           <div
                             key={`${item.workflowId}:${item.id}`}
@@ -164,28 +245,33 @@ export const RunsSidebar: React.FC<RunsSidebarProps> = ({
                               }
                             }}
                           >
+                            <span
+                              className={`status-dot runs-sidebar-item-dot ${item.status}`}
+                              title={statusLabel}
+                              aria-hidden="true"
+                            />
                             <span className="runs-sidebar-item-lead">
-                              <span className={`status-dot ${item.status}`} />
-                              <span
-                                className="runs-sidebar-item-name"
-                                title={
-                                  item.isStandaloneTool &&
-                                  item.toolName &&
-                                  item.toolName !== item.name
-                                    ? `${item.toolName} · ${item.name}`
-                                    : item.name
-                                }
-                              >
+                              <span className="runs-sidebar-item-name" title={titleText}>
                                 {item.name}
                               </span>
                             </span>
 
                             <span className="runs-sidebar-item-trailing">
-                              <span
-                                className={`runs-sidebar-item-status is-${item.status}`}
-                              >
-                                {getRunStatusLabel(item.status)}
-                              </span>
+                              {showStatusText ? (
+                                <span
+                                  className={`runs-sidebar-item-status is-${item.status}`}
+                                  title={`${statusLabel}${relTime ? ` · ${relTime}` : ''}`}
+                                >
+                                  {statusLabel}
+                                </span>
+                              ) : (
+                                <span
+                                  className="runs-sidebar-item-time"
+                                  title={`${statusLabel}${relTime ? ` · ${relTime}` : ''}`}
+                                >
+                                  {relTime || statusLabel}
+                                </span>
+                              )}
                               {hasActions && (
                                 <span className="runs-sidebar-item-actions">
                                   {canCleanup && (
@@ -216,6 +302,20 @@ export const RunsSidebar: React.FC<RunsSidebarProps> = ({
                                       <Icon name="stop" />
                                     </button>
                                   )}
+                                  {canArchive && (
+                                    <button
+                                      type="button"
+                                      className="node-action-btn"
+                                      title="归档"
+                                      aria-label={`归档 ${item.name}`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onArchiveRun(item);
+                                      }}
+                                    >
+                                      <Icon name="check" />
+                                    </button>
+                                  )}
                                 </span>
                               )}
                             </span>
@@ -231,30 +331,37 @@ export const RunsSidebar: React.FC<RunsSidebarProps> = ({
         )}
       </div>
 
-      {finishedRuns.length > 0 && (
+      {totalArchivedCount > 0 && (
         <div className="runs-sidebar-footer">
           <button
             type="button"
             className="runs-sidebar-history-toggle"
-            aria-expanded={historyExpanded}
-            onClick={() => setHistoryExpanded((v) => !v)}
+            aria-expanded={archivedExpanded || (hasSearch && archivedRuns.length > 0)}
+            onClick={() => setArchivedExpanded((v) => !v)}
           >
-            <span className="runs-sidebar-history-label">已结束</span>
+            <span className="runs-sidebar-history-label">已归档</span>
             <span className="runs-sidebar-history-meta">
-              <span className="runs-sidebar-history-count">{finishedRuns.length}</span>
+              <span className="runs-sidebar-history-count">
+                {hasSearch ? archivedRuns.length : totalArchivedCount}
+              </span>
               <span
-                className={`runs-sidebar-history-chevron ${historyExpanded ? 'is-open' : ''}`}
+                className={`runs-sidebar-history-chevron ${
+                  archivedExpanded || (hasSearch && archivedRuns.length > 0) ? 'is-open' : ''
+                }`}
               >
                 <Icon name="chevron-right" color="#6A6A6A" />
               </span>
             </span>
           </button>
 
-          {historyExpanded && (
+          {(archivedExpanded || (hasSearch && archivedRuns.length > 0)) && (
             <div className="runs-sidebar-history-list">
-              {finishedRuns.map((item) => {
+              {archivedRuns.map((item) => {
                 const selected = isSelectedItem(item);
-                const relTime = formatRelativeTime(item.endedAt || item.updatedAt, nowMs);
+                const relTime = formatRelativeTime(
+                  item.archivedAt || item.endedAt || item.updatedAt,
+                  nowMs
+                );
                 return (
                   <div
                     key={`${item.workflowId}:${item.id}`}
@@ -271,8 +378,11 @@ export const RunsSidebar: React.FC<RunsSidebarProps> = ({
                       }
                     }}
                   >
+                    <span
+                      className={`status-dot runs-sidebar-item-dot ${item.status}`}
+                      aria-hidden="true"
+                    />
                     <span className="runs-sidebar-item-lead">
-                      <span className={`status-dot ${item.status}`} />
                       <span className="runs-sidebar-item-text">
                         <span className="runs-sidebar-item-name" title={item.name}>
                           {item.name}
@@ -309,6 +419,18 @@ export const RunsSidebar: React.FC<RunsSidebarProps> = ({
                             <Icon name="cleanup" />
                           </button>
                         )}
+                        <button
+                          type="button"
+                          className="node-action-btn"
+                          title="取消归档"
+                          aria-label={`取消归档 ${item.name}`}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onUnarchiveRun(item);
+                          }}
+                        >
+                          <Icon name="undo" />
+                        </button>
                         <button
                           type="button"
                           className="node-action-btn danger"

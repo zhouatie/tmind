@@ -180,6 +180,7 @@ export interface WorkflowRun {
   updatedAt: string;
   startedAt: string;
   endedAt?: string;
+  archivedAt?: string;
   states: Record<string, NodeRuntimeState>;
 }
 
@@ -195,6 +196,7 @@ export interface WorkflowRunSummary {
   updatedAt: string;
   startedAt: string;
   endedAt?: string;
+  archivedAt?: string;
 }
 
 export interface GlobalRunItem {
@@ -213,6 +215,7 @@ export interface GlobalRunItem {
   updatedAt: string;
   startedAt: string;
   endedAt?: string;
+  archivedAt?: string;
 }
 
 export interface ToolRun {
@@ -229,6 +232,7 @@ export interface ToolRun {
   updatedAt: string;
   startedAt: string;
   endedAt?: string;
+  archivedAt?: string;
   state: NodeRuntimeState;
 }
 
@@ -245,6 +249,7 @@ export interface ToolRunSummary {
   updatedAt: string;
   startedAt: string;
   endedAt?: string;
+  archivedAt?: string;
 }
 
 export interface CleanupBlockedNode {

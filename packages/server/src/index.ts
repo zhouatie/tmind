@@ -688,6 +688,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     toolRun.status = 'running';
     toolRun.startedAt = new Date().toISOString();
     toolRun.endedAt = undefined;
+    toolRun.archivedAt = undefined;
     toolRun.state = {
       workflowId: STANDALONE_WORKFLOW_ID,
       runId: toolRun.id,
@@ -743,6 +744,49 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     return c.json({ ok: true, toolRun });
   });
 
+  app.post('/api/tool-runs/:runId/archive', async (c) => {
+    const runId = c.req.param('runId');
+    const toolRun = getOrLoadToolRun(runId);
+    if (!toolRun) {
+      return c.json({ error: `Tool run not found: ${runId}` }, 404);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as { archived?: boolean };
+    const archived = body.archived !== false;
+
+    if (archived) {
+      const isLive =
+        engine.getActiveRunIds(STANDALONE_WORKFLOW_ID).has(runId) ||
+        toolRun.status === 'running' ||
+        toolRun.status === 'ready';
+      if (isLive) {
+        await engine.stopNode(STANDALONE_WORKFLOW_ID, STANDALONE_NODE_ID, runId);
+        const liveState = engine.getNodeState(STANDALONE_WORKFLOW_ID, STANDALONE_NODE_ID, runId);
+        if (liveState) {
+          toolRun.state = liveState;
+        } else if (toolRun.status === 'running' || toolRun.status === 'ready') {
+          toolRun.state = {
+            ...toolRun.state,
+            status: 'stopped',
+            endedAt: new Date().toISOString(),
+          };
+        }
+        toolRun.status = computeToolRunStatus(toolRun.state);
+        toolRun.endedAt = toolRun.state.endedAt || toolRun.endedAt || new Date().toISOString();
+      }
+      toolRun.archivedAt = toolRun.archivedAt || new Date().toISOString();
+    } else {
+      toolRun.archivedAt = undefined;
+    }
+
+    const saved = toolRuns.save(toolRun);
+    toolRun.updatedAt = saved.updatedAt;
+    broadcast({
+      type: 'tool-run:updated',
+      payload: { toolRun: toToolRunSummary(toolRun) },
+    });
+    return c.json({ ok: true, toolRun });
+  });
+
   app.post('/api/tool-runs/:runId/follow-up', async (c) => {
     const runId = c.req.param('runId');
     const toolRun = getOrLoadToolRun(runId);
@@ -773,6 +817,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         { error: err instanceof Error ? err.message : String(err) },
         400
       );
+    }
+
+    if (toolRun.archivedAt) {
+      toolRun.archivedAt = undefined;
+      const saved = toolRuns.save(toolRun);
+      toolRun.updatedAt = saved.updatedAt;
+      broadcast({
+        type: 'tool-run:updated',
+        payload: { toolRun: toToolRunSummary(toolRun) },
+      });
     }
 
     void engine
@@ -1502,6 +1556,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           updatedAt: r.updatedAt,
           startedAt: r.startedAt,
           ...(r.endedAt ? { endedAt: r.endedAt } : {}),
+          ...(r.archivedAt ? { archivedAt: r.archivedAt } : {}),
         });
       }
 
@@ -1557,6 +1612,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         updatedAt: tr.updatedAt,
         startedAt: tr.startedAt,
         ...(tr.endedAt ? { endedAt: tr.endedAt } : {}),
+        ...(tr.archivedAt ? { archivedAt: tr.archivedAt } : {}),
       });
     }
 
@@ -1565,9 +1621,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       return byUpdated !== 0 ? byUpdated : b.createdAt.localeCompare(a.createdAt);
     });
 
-    const runningCount = items.filter((i) => i.status === 'running').length;
-    const waitingCount = items.filter((i) => i.status === 'waiting').length;
-    const readyCount = items.filter((i) => i.status === 'ready').length;
+    const unarchivedItems = items.filter((i) => !i.archivedAt);
+    const archivedCount = items.filter((i) => Boolean(i.archivedAt) && !i.isBlueprint).length;
+    const runningCount = unarchivedItems.filter((i) => i.status === 'running').length;
+    const waitingCount = unarchivedItems.filter((i) => i.status === 'waiting').length;
+    const readyCount = unarchivedItems.filter((i) => i.status === 'ready').length;
 
     return c.json({
       runs: items,
@@ -1576,6 +1634,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         running: runningCount,
         waiting: waitingCount,
         ready: readyCount,
+        unarchived: unarchivedItems.length,
+        archived: archivedCount,
         total: items.length,
       },
     });
@@ -1761,6 +1821,42 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     return c.json({ ok: true });
   });
 
+  app.post('/api/workflows/:id/runs/:runId/archive', async (c) => {
+    const workflowId = c.req.param('id');
+    const runId = c.req.param('runId');
+    const run = getOrLoadRun(workflowId, runId);
+    if (!run) {
+      return c.json({ error: `Run not found: ${runId}` }, 404);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as { archived?: boolean };
+    const archived = body.archived !== false;
+
+    if (archived) {
+      const isLive =
+        engine.getActiveRunIds(workflowId).has(runId) ||
+        run.status === 'running' ||
+        run.status === 'ready';
+      if (isLive) {
+        await engine.stopRun(workflowId, runId);
+        const liveStates = engine.getWorkflowStates(workflowId, runId);
+        run.states = { ...run.states, ...liveStates };
+        run.status = computeRunStatus(store.load(workflowId), run.states);
+        run.endedAt = run.endedAt || new Date().toISOString();
+      }
+      run.archivedAt = run.archivedAt || new Date().toISOString();
+    } else {
+      run.archivedAt = undefined;
+    }
+
+    const saved = runs.save(run);
+    run.updatedAt = saved.updatedAt;
+    broadcast({
+      type: 'run:updated',
+      payload: { workflowId, run: toRunSummary(run) },
+    });
+    return c.json({ ok: true, run });
+  });
+
   app.post('/api/workflows/:id/runs/:runId/nodes/:nodeId/run', (c) => {
     const workflowId = c.req.param('id');
     const runId = c.req.param('runId');
@@ -1772,6 +1868,15 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     const run = getOrLoadRun(workflowId, runId);
     if (!run) {
       return c.json({ error: `Run not found: ${runId}` }, 404);
+    }
+    if (run.archivedAt) {
+      run.archivedAt = undefined;
+      const saved = runs.save(run);
+      run.updatedAt = saved.updatedAt;
+      broadcast({
+        type: 'run:updated',
+        payload: { workflowId, run: toRunSummary(run) },
+      });
     }
     void engine
       .runNode(doc, nodeId, {
@@ -1798,6 +1903,15 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     const current = engine.getNodeState(workflowId, nodeId, run.id);
     if (current?.status === 'running') {
       return c.json({ error: 'Node is currently running' }, 409);
+    }
+    if (run.archivedAt) {
+      run.archivedAt = undefined;
+      const saved = runs.save(run);
+      run.updatedAt = saved.updatedAt;
+      broadcast({
+        type: 'run:updated',
+        payload: { workflowId, run: toRunSummary(run) },
+      });
     }
     void engine
       .continueFromNode(doc, nodeId, {
@@ -1852,6 +1966,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         { error: err instanceof Error ? err.message : String(err) },
         400
       );
+    }
+
+    if (run.archivedAt) {
+      run.archivedAt = undefined;
+      const saved = runs.save(run);
+      run.updatedAt = saved.updatedAt;
+      broadcast({
+        type: 'run:updated',
+        payload: { workflowId, run: toRunSummary(run) },
+      });
     }
 
     void engine

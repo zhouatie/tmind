@@ -445,12 +445,43 @@ test('GET /api/runs aggregates active and completed runs across all workflows', 
     assert.equal(betaItem?.workflowName, 'Workflow Beta');
     assert.equal(betaItem?.status, 'running');
 
-    // Stop Workflow 2 run -> active drops to 1
+    // Stop Workflow 2 run -> active drops to 1, still unarchived until explicitly archived
     await fetch(`${base}/api/workflows/${wf2.id}/runs/${wf2Run.id}/stop`, { method: 'POST' });
     const afterStop = await (await fetch(`${base}/api/runs`)).json();
     assert.equal(afterStop.counts.active, 1);
     assert.equal(afterStop.counts.running, 0);
     assert.equal(afterStop.counts.waiting, 1);
+    assert.equal(afterStop.counts.unarchived, 2);
+    assert.equal(afterStop.counts.archived, 0);
+
+    // Explicitly archive Workflow 2 run
+    const archiveRes = await fetch(`${base}/api/workflows/${wf2.id}/runs/${wf2Run.id}/archive`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ archived: true }),
+    });
+    assert.equal(archiveRes.status, 200);
+    const archiveData = await archiveRes.json();
+    assert.ok(archiveData.run.archivedAt);
+
+    const afterArchive = await (await fetch(`${base}/api/runs`)).json();
+    assert.equal(afterArchive.counts.unarchived, 1);
+    assert.equal(afterArchive.counts.archived, 1);
+    assert.ok(afterArchive.runs.find((r) => r.id === wf2Run.id)?.archivedAt);
+
+    // Unarchive Workflow 2 run
+    const unarchiveRes = await fetch(`${base}/api/workflows/${wf2.id}/runs/${wf2Run.id}/archive`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ archived: false }),
+    });
+    assert.equal(unarchiveRes.status, 200);
+    const unarchiveData = await unarchiveRes.json();
+    assert.equal(unarchiveData.run.archivedAt, undefined);
+
+    const afterUnarchive = await (await fetch(`${base}/api/runs`)).json();
+    assert.equal(afterUnarchive.counts.unarchived, 2);
+    assert.equal(afterUnarchive.counts.archived, 0);
   } finally {
     if (server) {
       await server.close();

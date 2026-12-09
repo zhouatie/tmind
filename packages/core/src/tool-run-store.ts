@@ -57,6 +57,7 @@ export function toToolRunSummary(run: ToolRun): ToolRunSummary {
     updatedAt: run.updatedAt,
     startedAt: run.startedAt,
     ...(run.endedAt ? { endedAt: run.endedAt } : {}),
+    ...(run.archivedAt ? { archivedAt: run.archivedAt } : {}),
   };
 }
 
@@ -289,6 +290,16 @@ export class ToolRunStore {
       'utf-8'
     );
     return updated;
+  }
+
+  setArchived(runId: string, archived: boolean): ToolRun | undefined {
+    const loaded = this.load(runId);
+    if (!loaded) return undefined;
+    const next: ToolRun = {
+      ...loaded,
+      archivedAt: archived ? loaded.archivedAt || new Date().toISOString() : undefined,
+    };
+    return this.save(next);
   }
 
   delete(runId: string): boolean {

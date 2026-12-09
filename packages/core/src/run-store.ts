@@ -143,6 +143,7 @@ export function toRunSummary(run: WorkflowRun): WorkflowRunSummary {
     updatedAt: run.updatedAt,
     startedAt: run.startedAt,
     ...(run.endedAt ? { endedAt: run.endedAt } : {}),
+    ...(run.archivedAt ? { archivedAt: run.archivedAt } : {}),
   };
 }
 
@@ -337,6 +338,21 @@ export class RunStore {
       'utf-8'
     );
     return updated;
+  }
+
+  setArchived(
+    workflowId: string,
+    runId: string,
+    archived: boolean,
+    options?: { doc?: WorkflowDocument }
+  ): WorkflowRun | undefined {
+    const loaded = this.load(workflowId, runId, { doc: options?.doc });
+    if (!loaded) return undefined;
+    const next: WorkflowRun = {
+      ...loaded,
+      archivedAt: archived ? loaded.archivedAt || new Date().toISOString() : undefined,
+    };
+    return this.save(next);
   }
 
   delete(workflowId: string, runId: string): boolean {

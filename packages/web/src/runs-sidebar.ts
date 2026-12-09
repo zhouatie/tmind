@@ -1,6 +1,7 @@
 import type { GlobalRunItem, RunStatus, ToolRunSummary, WorkflowRunSummary } from './types';
 import { STANDALONE_GROUP_NAME, STANDALONE_WORKFLOW_ID } from './standalone-tool';
 
+export const RUNS_SIDEBAR_OPEN_STORAGE_KEY = 'tmind:runs-sidebar:open';
 export const RUNS_SIDEBAR_PINNED_STORAGE_KEY = 'tmind:runs-sidebar:pinned';
 export const BLUEPRINT_GLOBAL_RUN_ID = '__blueprint__';
 
@@ -9,6 +10,8 @@ export interface GlobalRunsSummary {
   runningCount: number;
   waitingCount: number;
   readyCount: number;
+  unarchivedCount: number;
+  archivedCount: number;
   finishedCount: number;
   totalCount: number;
 }
@@ -27,6 +30,51 @@ export function isActiveRunStatus(status: RunStatus): boolean {
   return status === 'running' || status === 'waiting' || status === 'ready';
 }
 
+export function isArchivedRun(item: Pick<GlobalRunItem, 'archivedAt'>): boolean {
+  return Boolean(item.archivedAt);
+}
+
+export function shouldShowRunStatusLabel(status: RunStatus): boolean {
+  return (
+    status === 'running' ||
+    status === 'waiting' ||
+    status === 'ready' ||
+    status === 'failed'
+  );
+}
+
+export function getWorkflowMonogram(name: string): string {
+  const cleaned = name.trim();
+  if (!cleaned) return 'T';
+  const firstChar = Array.from(cleaned)[0] || 'T';
+  if (/[\u3400-\u9FFF\uF900-\uFAFF\u3040-\u30FF\uAC00-\uD7AF]/.test(firstChar)) {
+    return firstChar;
+  }
+  const words = cleaned
+    .split(/[\s/_-]+/)
+    .map((w) => w.replace(/^[^A-Za-z0-9]+/, ''))
+    .filter(Boolean);
+  if (words.length >= 2) {
+    return `${words[0][0]}${words[1][0]}`.toUpperCase();
+  }
+  const alnum = cleaned.replace(/[^A-Za-z0-9]/g, '');
+  if (alnum.length >= 2) {
+    return alnum.slice(0, 2).toUpperCase();
+  }
+  return firstChar.toUpperCase();
+}
+
+export function filterGlobalRuns(items: GlobalRunItem[], query: string): GlobalRunItem[] {
+  const normalized = query.trim().toLowerCase();
+  if (!normalized) return items;
+  return items.filter((item) => {
+    if (item.name.toLowerCase().includes(normalized)) return true;
+    if (item.workflowName.toLowerCase().includes(normalized)) return true;
+    if (item.toolName && item.toolName.toLowerCase().includes(normalized)) return true;
+    return false;
+  });
+}
+
 function getActiveStatusRank(status: RunStatus): number {
   if (status === 'running') return 0;
   if (status === 'waiting') return 1;
@@ -38,17 +86,24 @@ export function summarizeGlobalRuns(items: GlobalRunItem[]): GlobalRunsSummary {
   let runningCount = 0;
   let waitingCount = 0;
   let readyCount = 0;
-  let finishedCount = 0;
+  let unarchivedCount = 0;
+  let archivedCount = 0;
 
   for (const item of items) {
+    if (isArchivedRun(item)) {
+      if (!item.isBlueprint) {
+        archivedCount += 1;
+      }
+      continue;
+    }
+
+    unarchivedCount += 1;
     if (item.status === 'running') {
       runningCount += 1;
     } else if (item.status === 'waiting') {
       waitingCount += 1;
     } else if (item.status === 'ready') {
       readyCount += 1;
-    } else if (!item.isBlueprint) {
-      finishedCount += 1;
     }
   }
 
@@ -57,7 +112,9 @@ export function summarizeGlobalRuns(items: GlobalRunItem[]): GlobalRunsSummary {
     runningCount,
     waitingCount,
     readyCount,
-    finishedCount,
+    unarchivedCount,
+    archivedCount,
+    finishedCount: archivedCount,
     totalCount: items.length,
   };
 }
@@ -66,7 +123,7 @@ export function groupActiveRunsByWorkflow(items: GlobalRunItem[]): WorkflowRunGr
   const byWorkflow = new Map<string, WorkflowRunGroup>();
 
   for (const item of items) {
-    if (!isActiveRunStatus(item.status)) continue;
+    if (isArchivedRun(item)) continue;
     let group = byWorkflow.get(item.workflowId);
     if (!group) {
       group = {
@@ -114,15 +171,17 @@ export function groupActiveRunsByWorkflow(items: GlobalRunItem[]): WorkflowRunGr
   return groups;
 }
 
-export function getFinishedRuns(items: GlobalRunItem[]): GlobalRunItem[] {
+export function getArchivedRuns(items: GlobalRunItem[]): GlobalRunItem[] {
   return items
-    .filter((item) => !isActiveRunStatus(item.status) && !item.isBlueprint)
+    .filter((item) => isArchivedRun(item) && !item.isBlueprint)
     .sort((a, b) => {
-      const tsA = a.endedAt || a.updatedAt || a.createdAt;
-      const tsB = b.endedAt || b.updatedAt || b.createdAt;
+      const tsA = a.archivedAt || a.endedAt || a.updatedAt || a.createdAt;
+      const tsB = b.archivedAt || b.endedAt || b.updatedAt || b.createdAt;
       return tsB.localeCompare(tsA);
     });
 }
+
+export const getFinishedRuns = getArchivedRuns;
 
 export function upsertGlobalRun(
   items: GlobalRunItem[],
@@ -141,6 +200,7 @@ export function upsertGlobalRun(
     updatedAt: run.updatedAt,
     startedAt: run.startedAt,
     ...(run.endedAt ? { endedAt: run.endedAt } : {}),
+    ...(run.archivedAt ? { archivedAt: run.archivedAt } : {}),
   };
   const filtered = items.filter(
     (item) => !(item.workflowId === workflowId && item.id === run.id && !item.isBlueprint)
@@ -180,6 +240,7 @@ export function upsertStandaloneToolRun(
     updatedAt: toolRun.updatedAt,
     startedAt: toolRun.startedAt,
     ...(toolRun.endedAt ? { endedAt: toolRun.endedAt } : {}),
+    ...(toolRun.archivedAt ? { archivedAt: toolRun.archivedAt } : {}),
   };
   const filtered = items.filter(
     (item) => !(item.isStandaloneTool && item.id === toolRun.id)
@@ -264,24 +325,31 @@ export function formatRelativeTime(iso?: string, nowMs: number = Date.now()): st
   return `${diffMonth} 个月`;
 }
 
-export function readSidebarPinnedPreference(): boolean {
+export function readSidebarOpenPreference(): boolean {
   try {
-    if (typeof window === 'undefined' || !window.localStorage) return false;
-    return window.localStorage.getItem(RUNS_SIDEBAR_PINNED_STORAGE_KEY) === '1';
+    if (typeof window === 'undefined' || !window.localStorage) return true;
+    const saved = window.localStorage.getItem(RUNS_SIDEBAR_OPEN_STORAGE_KEY);
+    if (saved === '0') return false;
+    if (saved === '1') return true;
+    return window.localStorage.getItem(RUNS_SIDEBAR_PINNED_STORAGE_KEY) !== '0';
   } catch {
-    return false;
+    return true;
   }
 }
 
-export function writeSidebarPinnedPreference(pinned: boolean): void {
+export function writeSidebarOpenPreference(open: boolean): void {
   try {
     if (typeof window === 'undefined' || !window.localStorage) return;
-    if (pinned) {
-      window.localStorage.setItem(RUNS_SIDEBAR_PINNED_STORAGE_KEY, '1');
-    } else {
-      window.localStorage.removeItem(RUNS_SIDEBAR_PINNED_STORAGE_KEY);
-    }
+    window.localStorage.setItem(RUNS_SIDEBAR_OPEN_STORAGE_KEY, open ? '1' : '0');
   } catch {
     // ignore storage errors
   }
+}
+
+export function readSidebarPinnedPreference(): boolean {
+  return readSidebarOpenPreference();
+}
+
+export function writeSidebarPinnedPreference(pinned: boolean): void {
+  writeSidebarOpenPreference(pinned);
 }

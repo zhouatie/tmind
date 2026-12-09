@@ -203,6 +203,28 @@ test('server standalone tool run APIs support run, cwd, rerun, follow-up, daemon
     });
     assert.equal(fs.existsSync(artifactPath), true);
 
+    // Archive and unarchive standalone tool run manually
+    const archiveToolRes = await fetch(`${base}/api/tool-runs/${cleanableRun.id}/archive`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ archived: true }),
+    });
+    assert.equal(archiveToolRes.status, 200);
+    const archiveToolBody = await archiveToolRes.json();
+    assert.ok(archiveToolBody.toolRun.archivedAt);
+
+    const globalAfterArchive = await (await fetch(`${base}/api/runs`)).json();
+    assert.ok(globalAfterArchive.runs.find((r) => r.id === cleanableRun.id)?.archivedAt);
+
+    const unarchiveToolRes = await fetch(`${base}/api/tool-runs/${cleanableRun.id}/archive`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ archived: false }),
+    });
+    assert.equal(unarchiveToolRes.status, 200);
+    const unarchiveToolBody = await unarchiveToolRes.json();
+    assert.equal(unarchiveToolBody.toolRun.archivedAt, undefined);
+
     const blockedDel = await fetch(`${base}/api/tool-runs/${cleanableRun.id}?cleanup=1`, {
       method: 'DELETE',
     });

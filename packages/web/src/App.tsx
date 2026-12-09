@@ -77,7 +77,7 @@ import { Icon } from './components/Icon';
 import { Logo } from './components/Logo';
 import {
   getGlobalRunsTooltip,
-  readSidebarPinnedPreference,
+  readSidebarOpenPreference,
   removeGlobalRun,
   removeStandaloneToolRun,
   removeWorkflowGlobalRuns,
@@ -85,7 +85,7 @@ import {
   summarizeGlobalRuns,
   upsertGlobalRun,
   upsertStandaloneToolRun,
-  writeSidebarPinnedPreference,
+  writeSidebarOpenPreference,
 } from './runs-sidebar';
 import {
   buildStandaloneDrawerNode,
@@ -199,10 +199,7 @@ const WorkspaceCanvas: React.FC = () => {
   const [activeRun, setActiveRun] = useState<WorkflowRun | null>(null);
   const [activeToolRun, setActiveToolRun] = useState<ToolRun | null>(null);
   const [standaloneModal, setStandaloneModal] = useState<StandaloneModalState | null>(null);
-  const [sidebarPinned, setSidebarPinned] = useState<boolean>(() =>
-    readSidebarPinnedPreference()
-  );
-  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => readSidebarPinnedPreference());
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(() => readSidebarOpenPreference());
 
   const [selectedNodeIds, setSelectedNodeIds] = useState<Set<string>>(() => new Set());
   const [collapsedNodeIds, setCollapsedNodeIds] = useState<Set<string>>(() => new Set());
@@ -275,8 +272,6 @@ const WorkspaceCanvas: React.FC = () => {
   workflowsRef.current = workflows;
   const activeRunIdRef = useRef<string | null>(null);
   activeRunIdRef.current = activeRunId;
-  const sidebarPinnedRef = useRef<boolean>(sidebarPinned);
-  sidebarPinnedRef.current = sidebarPinned;
   const sidebarOpenRef = useRef<boolean>(sidebarOpen);
   sidebarOpenRef.current = sidebarOpen;
   const selectedNodeIdsRef = useRef<Set<string>>(selectedNodeIds);
@@ -573,7 +568,7 @@ const WorkspaceCanvas: React.FC = () => {
 
       if (options.autoSelectActiveRun) {
         const inProgress = res.runs.find(
-          (r) => r.status === 'waiting' || r.status === 'running'
+          (r) => !r.archivedAt && (r.status === 'waiting' || r.status === 'running')
         );
         if (inProgress) {
           setActiveRunId(inProgress.id);
@@ -737,6 +732,7 @@ const WorkspaceCanvas: React.FC = () => {
                       status: payload.toolRun.status,
                       updatedAt: payload.toolRun.updatedAt,
                       endedAt: payload.toolRun.endedAt,
+                      archivedAt: payload.toolRun.archivedAt,
                     }
                   : prev
               );
@@ -781,6 +777,7 @@ const WorkspaceCanvas: React.FC = () => {
                       name: payload.run.name,
                       updatedAt: payload.run.updatedAt,
                       endedAt: payload.run.endedAt,
+                      archivedAt: payload.run.archivedAt,
                     }
                   : prev
               );
@@ -1564,15 +1561,16 @@ const WorkspaceCanvas: React.FC = () => {
   );
 
   const handleToggleSidebar = useCallback(() => {
-    setSidebarOpen((prev) => !prev);
-  }, []);
-
-  const handleToggleSidebarPin = useCallback(() => {
-    setSidebarPinned((prev) => {
+    setSidebarOpen((prev) => {
       const next = !prev;
-      writeSidebarPinnedPreference(next);
+      writeSidebarOpenPreference(next);
       return next;
     });
+  }, []);
+
+  const handleCloseSidebar = useCallback(() => {
+    setSidebarOpen(false);
+    writeSidebarOpenPreference(false);
   }, []);
 
   const executeStandaloneCleanup = useCallback(
@@ -1753,9 +1751,6 @@ const WorkspaceCanvas: React.FC = () => {
         try {
           const res = await api.getToolRun(item.id);
           handleOpenStandaloneToolRun(res.toolRun);
-          if (!sidebarPinnedRef.current) {
-            setSidebarOpen(false);
-          }
         } catch (err) {
           showToast(err instanceof Error ? err.message : String(err));
         }
@@ -1795,10 +1790,6 @@ const WorkspaceCanvas: React.FC = () => {
           await loadRunDetail(item.workflowId, item.id);
         }
         scheduleSmartViewport('smart', { duration: 200 });
-      }
-
-      if (!sidebarPinnedRef.current) {
-        setSidebarOpen(false);
       }
     },
     [
@@ -1840,6 +1831,80 @@ const WorkspaceCanvas: React.FC = () => {
     [executeCleanup, executeStandaloneCleanup]
   );
 
+  const handleSetGlobalRunArchived = useCallback(
+    async (item: GlobalRunItem, archived: boolean) => {
+      try {
+        if (item.isStandaloneTool) {
+          const res = await api.archiveToolRun(item.id, archived);
+          if (activeToolRunIdRef.current === item.id) {
+            setActiveToolRun(res.toolRun);
+          }
+        } else if (!item.isBlueprint) {
+          const res = await api.archiveRun(item.workflowId, item.id, archived);
+          if (
+            activeWorkflowIdRef.current === item.workflowId &&
+            activeRunIdRef.current === item.id
+          ) {
+            setActiveRun(res.run);
+          }
+          if (activeWorkflowIdRef.current === item.workflowId) {
+            setRuns((prev) =>
+              prev.map((r) =>
+                r.id === item.id
+                  ? {
+                      ...r,
+                      status: res.run.status,
+                      updatedAt: res.run.updatedAt,
+                      endedAt: res.run.endedAt,
+                      archivedAt: res.run.archivedAt,
+                    }
+                  : r
+              )
+            );
+          }
+        }
+        void loadGlobalRuns();
+        showToast(archived ? '已归档' : '已取消归档');
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : '操作失败');
+      }
+    },
+    [loadGlobalRuns, showToast]
+  );
+
+  const handleToggleActiveRunArchive = useCallback(async () => {
+    const workflowId = activeWorkflowIdRef.current;
+    const runId = activeRunIdRef.current;
+    if (!workflowId || !runId) return;
+    const currentRunSummary = runs.find((r) => r.id === runId);
+    const archived = !Boolean(activeRun?.archivedAt || currentRunSummary?.archivedAt);
+    try {
+      const res = await api.archiveRun(workflowId, runId, archived);
+      if (activeWorkflowIdRef.current === workflowId && activeRunIdRef.current === runId) {
+        setActiveRun(res.run);
+      }
+      if (activeWorkflowIdRef.current === workflowId) {
+        setRuns((prev) =>
+          prev.map((r) =>
+            r.id === runId
+              ? {
+                  ...r,
+                  status: res.run.status,
+                  updatedAt: res.run.updatedAt,
+                  endedAt: res.run.endedAt,
+                  archivedAt: res.run.archivedAt,
+                }
+              : r
+          )
+        );
+      }
+      void loadGlobalRuns();
+      showToast(archived ? '已归档' : '已取消归档');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : '操作失败');
+    }
+  }, [activeRun?.archivedAt, loadGlobalRuns, runs, showToast]);
+
   const handleDeleteGlobalRun = useCallback(
     async (item: GlobalRunItem) => {
       if (item.isStandaloneTool) {
@@ -1859,10 +1924,10 @@ const WorkspaceCanvas: React.FC = () => {
       );
       if (!nodeEl) return;
       const rect = nodeEl.getBoundingClientRect();
-      const padLeft = sidebarOpenRef.current && sidebarPinnedRef.current ? 296 : 24;
-      const padTop = 76;
-      const padRight = willShowDrawer ? 412 : 24;
-      const padBottom = 72;
+      const padLeft = sidebarOpenRef.current ? 256 : 20;
+      const padTop = 56;
+      const padRight = willShowDrawer ? 364 : 20;
+      const padBottom = 56;
 
       let dx = 0;
       let dy = 0;
@@ -2342,9 +2407,6 @@ const WorkspaceCanvas: React.FC = () => {
     setNodePicker(null);
     setPinnedParamId(null);
     setShowMemoDrawer(false);
-    if (sidebarOpenRef.current && !sidebarPinnedRef.current) {
-      setSidebarOpen(false);
-    }
     clearSelection();
   };
 
@@ -2734,19 +2796,6 @@ const WorkspaceCanvas: React.FC = () => {
         return;
       }
 
-      if (
-        e.key === 'Escape' &&
-        !isEditable &&
-        !hasOpenDropdown &&
-        sidebarOpenRef.current &&
-        !sidebarPinnedRef.current
-      ) {
-        e.preventDefault();
-        e.stopPropagation();
-        setSidebarOpen(false);
-        return;
-      }
-
       if (e.key === 'Escape' && !isEditable && !hasOpenDropdown && showMemoDrawer) {
         e.preventDefault();
         e.stopPropagation();
@@ -3095,6 +3144,7 @@ const WorkspaceCanvas: React.FC = () => {
       { value: BLUEPRINT_VIEW_VALUE, label: '编排', deletable: false },
     ];
     for (const r of runs) {
+      if (r.archivedAt && r.id !== activeRunId) continue;
       opts.push({
         value: r.id,
         label: r.name,
@@ -3103,7 +3153,15 @@ const WorkspaceCanvas: React.FC = () => {
       });
     }
     return opts;
-  }, [runs]);
+  }, [runs, activeRunId]);
+
+  const isActiveRunArchived = useMemo(() => {
+    if (!activeRunId) return false;
+    if (activeRun && activeRun.id === activeRunId) {
+      return Boolean(activeRun.archivedAt);
+    }
+    return Boolean(runs.find((r) => r.id === activeRunId)?.archivedAt);
+  }, [activeRun, activeRunId, runs]);
 
   const globalSummary = useMemo(() => summarizeGlobalRuns(globalRuns), [globalRuns]);
   const openToolsShortcutLabel = useMemo(() => getOpenToolsShortcutLabel(), []);
@@ -3111,69 +3169,80 @@ const WorkspaceCanvas: React.FC = () => {
     () => getGlobalRunsTooltip(globalSummary, toggleSidebarShortcutLabel),
     [globalSummary, toggleSidebarShortcutLabel]
   );
-  const isSidebarDocked = sidebarOpen && sidebarPinned;
 
   const hasWaiting = waitingNodeIds.length > 0;
   const runActionLabel =
     runs.length > 0 || requiredInputs.totalCount > 0 ? '新一轮' : '执行';
 
   return (
-    <div className={`app-shell ${isSidebarDocked ? 'is-sidebar-docked' : ''}`}>
+    <div className={`app-shell ${sidebarOpen ? 'is-sidebar-docked' : ''}`}>
       <RunsSidebar
         open={sidebarOpen}
-        pinned={sidebarPinned}
         items={globalRuns}
         activeWorkflowId={activeWorkflow?.id ?? null}
         activeRunId={activeRunId}
         activeToolRunId={activeToolRun?.id ?? null}
+        openToolsShortcutLabel={openToolsShortcutLabel}
+        onBrandClick={() => applySmartViewport('smart', { duration: 200 })}
+        onCreateWorkflow={() => {
+          setSelectedTemplateId('');
+          setNewWorkflowName('');
+          setShowNewWorkflowModal(true);
+        }}
+        onOpenTools={() => setShowToolsModal(true)}
         onSelectRun={(item) => void handleSelectGlobalRun(item)}
         onStopRun={(item) => void handleStopGlobalRun(item)}
         onCleanupRun={(item) => void handleCleanupGlobalRun(item)}
+        onArchiveRun={(item) => void handleSetGlobalRunArchived(item, true)}
+        onUnarchiveRun={(item) => void handleSetGlobalRunArchived(item, false)}
         onDeleteRun={(item) => void handleDeleteGlobalRun(item)}
-        onTogglePin={handleToggleSidebarPin}
-        onClose={() => setSidebarOpen(false)}
+        onClose={handleCloseSidebar}
       />
 
       <header className="topbar">
         <div className="topbar-group">
-          <button
-            type="button"
-            className="brand-mark-btn"
-            title="tmind"
-            aria-label="tmind"
-            onClick={() => applySmartViewport('smart', { duration: 200 })}
-          >
-            <Logo size={36} />
-          </button>
+          {!sidebarOpen && (
+            <>
+              <button
+                type="button"
+                className={`icon-btn icon-btn--ghost runs-trigger-btn ${
+                  globalSummary.activeCount > 0 ? 'has-active' : 'icon-btn-square'
+                }`}
+                title={globalRunsTooltip}
+                aria-label={globalRunsTooltip}
+                aria-expanded={false}
+                onClick={handleToggleSidebar}
+              >
+                <Icon name="sidebar-expand" />
+                {globalSummary.activeCount > 0 && (
+                  <>
+                    <span
+                      className={`status-dot ${
+                        globalSummary.runningCount > 0
+                          ? 'running'
+                          : globalSummary.waitingCount > 0
+                            ? 'waiting'
+                            : 'ready'
+                      }`}
+                    />
+                    <span className="runs-trigger-label">
+                      {globalSummary.activeCount} 执行中
+                    </span>
+                  </>
+                )}
+              </button>
 
-          <button
-            type="button"
-            className={`icon-btn runs-trigger-btn ${
-              globalSummary.activeCount > 0 ? 'has-active' : 'icon-btn-square'
-            } ${sidebarOpen ? 'is-open' : ''}`}
-            title={globalRunsTooltip}
-            aria-label={globalRunsTooltip}
-            aria-expanded={sidebarOpen}
-            onClick={handleToggleSidebar}
-          >
-            <Icon name="sidebar-left" color={sidebarOpen ? '#0071E3' : undefined} />
-            {globalSummary.activeCount > 0 && (
-              <>
-                <span
-                  className={`status-dot ${
-                    globalSummary.runningCount > 0
-                      ? 'running'
-                      : globalSummary.waitingCount > 0
-                        ? 'waiting'
-                        : 'ready'
-                  }`}
-                />
-                <span className="runs-trigger-label">
-                  {globalSummary.activeCount} 执行中
-                </span>
-              </>
-            )}
-          </button>
+              <button
+                type="button"
+                className="brand-mark-btn"
+                title="tmind"
+                aria-label="tmind"
+                onClick={() => applySmartViewport('smart', { duration: 200 })}
+              >
+                <Logo size={18} />
+              </button>
+            </>
+          )}
 
           {activeWorkflow && (
             <Dropdown
@@ -3195,55 +3264,66 @@ const WorkspaceCanvas: React.FC = () => {
             />
           )}
 
-          <button
-            type="button"
-            className="icon-btn icon-btn-square"
-            title="新建工作流"
-            onClick={() => {
-              setSelectedTemplateId('');
-              setNewWorkflowName('');
-              setShowNewWorkflowModal(true);
-            }}
-          >
-            <Icon name="add" />
-          </button>
-
-          {activeWorkflow && runs.length > 0 && (
-            <Dropdown
-              value={activeRunId || BLUEPRINT_VIEW_VALUE}
-              options={runOptions}
-              placeholder="编排"
-              onChange={(val) => void handleSwitchRunView(val)}
-              onDeleteOption={(opt) => void handleDeleteRunOption(opt)}
-              deleteOptionTitle="删除轮次"
-              ariaLabel="切换执行轮次"
-              variant="topbar"
-            />
-          )}
-
-          {activeWorkflow && (
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={() => setShowSaveModal(true)}
-            >
-              <Icon name="save" />
-              <span>保存</span>
-            </button>
+          {activeWorkflow && runOptions.length > 1 && (
+            <>
+              <span className="topbar-breadcrumb-sep" aria-hidden="true">
+                /
+              </span>
+              <Dropdown
+                value={activeRunId || BLUEPRINT_VIEW_VALUE}
+                options={runOptions}
+                placeholder="编排"
+                onChange={(val) => void handleSwitchRunView(val)}
+                onDeleteOption={(opt) => void handleDeleteRunOption(opt)}
+                deleteOptionTitle="删除轮次"
+                ariaLabel="切换执行轮次"
+                variant="topbar"
+              />
+            </>
           )}
         </div>
 
         <div className="topbar-group">
+          {!sidebarOpen && (
+            <>
+              <button
+                type="button"
+                className="icon-btn icon-btn--ghost icon-btn-square"
+                title="新建工作流"
+                aria-label="新建工作流"
+                onClick={() => {
+                  setSelectedTemplateId('');
+                  setNewWorkflowName('');
+                  setShowNewWorkflowModal(true);
+                }}
+              >
+                <Icon name="add" />
+              </button>
+
+              <button
+                type="button"
+                className="icon-btn icon-btn--ghost icon-btn-square"
+                title={`CLI 工具 (${openToolsShortcutLabel})`}
+                aria-label="CLI 工具"
+                onClick={() => setShowToolsModal(true)}
+              >
+                <Icon name="box" />
+              </button>
+            </>
+          )}
+
           {activeWorkflow && (
             <button
               type="button"
-              className={`icon-btn ${showMemoDrawer ? 'is-active' : ''}`}
+              className={`icon-btn icon-btn--ghost ${
+                hasWorkflowMemo(activeWorkflow.note) ? '' : 'icon-btn-square'
+              } ${showMemoDrawer ? 'is-active' : ''}`}
               title="流水线备注"
+              aria-label="流水线备注"
               aria-pressed={showMemoDrawer}
               onClick={handleToggleMemoDrawer}
             >
               <Icon name="note" color={showMemoDrawer ? '#0071E3' : undefined} />
-              <span>备注</span>
               {hasWorkflowMemo(activeWorkflow.note) && (
                 <span className="topbar-note-dot" aria-hidden="true" />
               )}
@@ -3253,31 +3333,36 @@ const WorkspaceCanvas: React.FC = () => {
           {activeWorkflow && (
             <button
               type="button"
-              className="icon-btn"
+              className={`icon-btn icon-btn--ghost ${
+                requiredInputs.totalCount > 0 ? '' : 'icon-btn-square'
+              }`}
+              title="流水线输入"
+              aria-label="流水线输入"
               onClick={() => setShowInputsModal(true)}
             >
               <Icon name="settings" />
-              <span>输入</span>
               {requiredInputs.totalCount > 0 && (
                 <span className="topbar-count">{requiredInputs.totalCount}</span>
               )}
             </button>
           )}
 
-          <button
-            type="button"
-            className="icon-btn"
-            title={`CLI 工具 (${openToolsShortcutLabel})`}
-            onClick={() => setShowToolsModal(true)}
-          >
-            <Icon name="box" />
-            <span>工具</span>
-          </button>
+          {activeWorkflow && (
+            <button
+              type="button"
+              className="icon-btn icon-btn--ghost icon-btn-square"
+              title="另存为 / 存为模板"
+              aria-label="另存为或存为模板"
+              onClick={() => setShowSaveModal(true)}
+            >
+              <Icon name="save" />
+            </button>
+          )}
 
           {anyRunning && activeWorkflow && (
             <button
               type="button"
-              className="icon-btn"
+              className="icon-btn icon-btn--ghost"
               onClick={() => void handleStopActive()}
             >
               <Icon name="stop" />
@@ -3288,7 +3373,7 @@ const WorkspaceCanvas: React.FC = () => {
           {(cleanableCount > 0 || anyCleaning) && activeWorkflow && (
             <button
               type="button"
-              className="icon-btn"
+              className="icon-btn icon-btn--ghost"
               disabled={anyCleaning}
               onClick={() => void handleCleanupActive()}
             >
@@ -3297,10 +3382,22 @@ const WorkspaceCanvas: React.FC = () => {
             </button>
           )}
 
+          {activeWorkflow && activeRunId && (
+            <button
+              type="button"
+              className="icon-btn icon-btn--ghost"
+              title={isActiveRunArchived ? '取消归档' : '归档此轮'}
+              onClick={() => void handleToggleActiveRunArchive()}
+            >
+              <Icon name={isActiveRunArchived ? 'undo' : 'check'} />
+              <span>{isActiveRunArchived ? '取消归档' : '归档'}</span>
+            </button>
+          )}
+
           {activeWorkflow && hasWaiting && (
             <button
               type="button"
-              className="icon-btn"
+              className="icon-btn icon-btn--ghost"
               title={`${runActionLabel} (${newRunShortcutLabel})`}
               aria-keyshortcuts={NEW_RUN_ARIA_KEYSHORTCUTS}
               onClick={handleTriggerNewRun}

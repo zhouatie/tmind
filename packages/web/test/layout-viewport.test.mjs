@@ -432,7 +432,7 @@ test('estimateNodeWidth accounts for pauseAfter together with displayDetail with
 
   const wNormal = layout.estimateNodeWidth(baseNode, longTitle, shortDetail, 'horizontal');
   const wPaused = layout.estimateNodeWidth(pausedNode, longTitle, shortDetail, 'horizontal');
-  assert.equal(wPaused - wNormal, 32, 'pauseAfter should add full 32px chrome width when under detail max-width');
+  assert.equal(wPaused - wNormal, 28, 'pauseAfter should add full 28px chrome width when under detail max-width');
 
   const wCapped = layout.estimateNodeWidth(
     pausedNode,

@@ -37,7 +37,7 @@ function makeItem(overrides) {
   };
 }
 
-test('summarizeGlobalRuns counts running, waiting, ready, and finished runs accurately', async () => {
+test('summarizeGlobalRuns distinguishes live active, unarchived, and archived runs', async () => {
   const mod = await loadRunsSidebarModule();
 
   const items = [
@@ -47,7 +47,8 @@ test('summarizeGlobalRuns counts running, waiting, ready, and finished runs accu
     makeItem({ id: '__blueprint__', isBlueprint: true, status: 'running' }),
     makeItem({ id: 'r4', status: 'success' }),
     makeItem({ id: 'r5', status: 'failed' }),
-    makeItem({ id: 'r6', status: 'stopped' }),
+    makeItem({ id: 'r6', status: 'stopped', archivedAt: '2026-12-08T10:10:00.000Z' }),
+    makeItem({ id: 'r7', status: 'success', archivedAt: '2026-12-08T10:12:00.000Z' }),
   ];
 
   const summary = mod.summarizeGlobalRuns(items);
@@ -55,8 +56,10 @@ test('summarizeGlobalRuns counts running, waiting, ready, and finished runs accu
   assert.equal(summary.waitingCount, 1);
   assert.equal(summary.readyCount, 1);
   assert.equal(summary.activeCount, 4);
-  assert.equal(summary.finishedCount, 3);
-  assert.equal(summary.totalCount, 7);
+  assert.equal(summary.unarchivedCount, 6);
+  assert.equal(summary.archivedCount, 2);
+  assert.equal(summary.finishedCount, 2);
+  assert.equal(summary.totalCount, 8);
 
   assert.equal(
     mod.getGlobalRunsTooltip(summary, '⌘B'),
@@ -68,7 +71,7 @@ test('summarizeGlobalRuns counts running, waiting, ready, and finished runs accu
   );
 });
 
-test('groupActiveRunsByWorkflow groups by workflow and prioritizes running > waiting > ready', async () => {
+test('groupActiveRunsByWorkflow keeps all unarchived runs (including failed/success/stopped) and separates archived runs', async () => {
   const mod = await loadRunsSidebarModule();
 
   const items = [
@@ -94,11 +97,26 @@ test('groupActiveRunsByWorkflow groups by workflow and prioritizes running > wai
       updatedAt: '2026-12-08T10:04:00.000Z',
     }),
     makeItem({
-      id: 'r_done',
+      id: 'r_failed_unarchived',
+      workflowId: 'wf_deploy',
+      workflowName: 'Deploy',
+      status: 'failed',
+      updatedAt: '2026-12-08T10:25:00.000Z',
+    }),
+    makeItem({
+      id: 'r_done_unarchived',
       workflowId: 'wf_deploy',
       workflowName: 'Deploy',
       status: 'success',
       updatedAt: '2026-12-08T10:20:00.000Z',
+    }),
+    makeItem({
+      id: 'r_archived',
+      workflowId: 'wf_deploy',
+      workflowName: 'Deploy',
+      status: 'success',
+      updatedAt: '2026-12-08T10:30:00.000Z',
+      archivedAt: '2026-12-08T10:31:00.000Z',
     }),
   ];
 
@@ -107,7 +125,7 @@ test('groupActiveRunsByWorkflow groups by workflow and prioritizes running > wai
   assert.equal(groups[0].workflowId, 'wf_deploy');
   assert.deepEqual(
     groups[0].runs.map((r) => r.id),
-    ['r_run', 'r_wait']
+    ['r_run', 'r_wait', 'r_failed_unarchived', 'r_done_unarchived']
   );
   assert.equal(groups[1].workflowId, 'wf_service');
   assert.deepEqual(
@@ -115,10 +133,10 @@ test('groupActiveRunsByWorkflow groups by workflow and prioritizes running > wai
     ['r_ready']
   );
 
-  const finished = mod.getFinishedRuns(items);
+  const archived = mod.getArchivedRuns(items);
   assert.deepEqual(
-    finished.map((r) => r.id),
-    ['r_done']
+    archived.map((r) => r.id),
+    ['r_archived']
   );
 });
 
@@ -163,4 +181,46 @@ test('formatRelativeTime produces concise Chinese relative labels', async () => 
   assert.equal(mod.formatRelativeTime('2026-12-08T09:00:00.000Z', now), '3 小时');
   assert.equal(mod.formatRelativeTime('2026-12-06T12:00:00.000Z', now), '2 天');
   assert.equal(mod.formatRelativeTime(undefined, now), '');
+});
+
+test('getWorkflowMonogram, filterGlobalRuns, and shouldShowRunStatusLabel support T3-style sidebar', async () => {
+  const mod = await loadRunsSidebarModule();
+
+  assert.equal(mod.getWorkflowMonogram('搜索结果页间距优化'), '搜');
+  assert.equal(mod.getWorkflowMonogram('raven workspace 开发'), 'RW');
+  assert.equal(mod.getWorkflowMonogram('cloudmusic-frontend/febase'), 'CF');
+  assert.equal(mod.getWorkflowMonogram('tmind'), 'TM');
+  assert.equal(mod.getWorkflowMonogram(''), 'T');
+
+  assert.equal(mod.shouldShowRunStatusLabel('running'), true);
+  assert.equal(mod.shouldShowRunStatusLabel('waiting'), true);
+  assert.equal(mod.shouldShowRunStatusLabel('ready'), true);
+  assert.equal(mod.shouldShowRunStatusLabel('failed'), true);
+  assert.equal(mod.shouldShowRunStatusLabel('success'), false);
+  assert.equal(mod.shouldShowRunStatusLabel('stopped'), false);
+
+  const items = [
+    makeItem({ id: 'r1', workflowName: 'raven workspace', name: '搜索结果页' }),
+    makeItem({ id: 'r2', workflowName: 'Release Flow', name: 'Deploy v2' }),
+    makeItem({
+      id: 'tr1',
+      isStandaloneTool: true,
+      workflowName: '独立工具',
+      toolName: 'Shell 命令',
+      name: 'git status',
+    }),
+  ];
+  assert.equal(mod.filterGlobalRuns(items, '').length, 3);
+  assert.deepEqual(
+    mod.filterGlobalRuns(items, '搜索').map((i) => i.id),
+    ['r1']
+  );
+  assert.deepEqual(
+    mod.filterGlobalRuns(items, 'RAVEN').map((i) => i.id),
+    ['r1']
+  );
+  assert.deepEqual(
+    mod.filterGlobalRuns(items, 'shell').map((i) => i.id),
+    ['tr1']
+  );
 });
