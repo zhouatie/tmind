@@ -101,6 +101,7 @@ import {
   buildRootDisplayParams,
   computeParamHighlightState,
   getUniqueConsumerNodes,
+  hasAncestorInputTemplate,
   suggestInputKey,
   type MissingNodeParamItem,
   type RootDisplayParamConsumer,
@@ -1088,8 +1089,8 @@ const WorkspaceCanvas: React.FC = () => {
   );
 
   const requiredInputs = useMemo(
-    () => analyzeWorkflowRequiredInputs(activeWorkflow, toolsById, states),
-    [activeWorkflow, toolsById, states]
+    () => analyzeWorkflowRequiredInputs(activeWorkflow, toolsById, states, Boolean(activeRunId)),
+    [activeWorkflow, toolsById, states, activeRunId]
   );
 
   const rootDisplayParams = useMemo(
@@ -3669,6 +3670,11 @@ const WorkspaceCanvas: React.FC = () => {
           parentContext={pendingParentContext}
           workflowInputs={activeWorkflow?.inputs}
           inputValues={activeInputValues}
+          ancestorUsesInputs={hasAncestorInputTemplate(
+            activeWorkflow?.nodes,
+            pendingTool.parentNode.id,
+            true
+          )}
           mode="create"
           onCancel={() => setPendingTool(null)}
           onSave={handleSaveNewNode}
@@ -3681,6 +3687,11 @@ const WorkspaceCanvas: React.FC = () => {
           parentContext={editingParentContext}
           workflowInputs={activeWorkflow?.inputs}
           inputValues={activeInputValues}
+          ancestorUsesInputs={hasAncestorInputTemplate(
+            activeWorkflow?.nodes,
+            editingNode.node.parentId,
+            true
+          )}
           initialValues={editingNode.node.params}
           initialPauseAfter={Boolean(editingNode.node.pauseAfter)}
           mode="edit"
@@ -3821,7 +3832,8 @@ const WorkspaceCanvas: React.FC = () => {
             selectedNode,
             selectedNode.toolId ? toolsById.get(selectedNode.toolId) : undefined,
             states[selectedNode.id],
-            activeWorkflow?.inputs
+            activeWorkflow?.inputs,
+            { isRunMode: Boolean(activeRunId) }
           );
           return (
             <OutputDrawer

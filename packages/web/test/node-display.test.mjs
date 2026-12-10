@@ -195,3 +195,48 @@ test('buildMindmapGraph populates displayTitle/displayDetail and expands node wi
   assert.equal(wWithVeryLongDetail, wWithoutDetail + 8 + NODE_DETAIL_MAX_WIDTH);
   assert.ok(flowN2.position.x >= flowN1.position.x + wWithShortDetail + 64);
 });
+
+test('resolveNodeDisplay shows persisted blueprint resolvedTitle only outside run mode', async () => {
+  const { resolveNodeDisplay } = await loadModule('src/node-display.ts');
+
+  const node = {
+    id: 'n1',
+    kind: 'tool',
+    toolId: 'git-commit',
+    title: 'Git 自动提交',
+    resolvedTitle: 'feat: previous blueprint commit',
+  };
+  const tool = { name: 'Git 自动提交' };
+
+  const blueprintDisplay = resolveNodeDisplay(node, tool, undefined, undefined, {
+    isRunMode: false,
+  });
+  assert.deepEqual(blueprintDisplay, {
+    primary: 'Git 自动提交',
+    detail: 'feat: previous blueprint commit',
+    fullText: 'Git 自动提交 · feat: previous blueprint commit',
+  });
+
+  // In run mode before execution, ignore persisted blueprint resolvedTitle
+  const pendingRunDisplay = resolveNodeDisplay(node, tool, undefined, undefined, {
+    isRunMode: true,
+  });
+  assert.deepEqual(pendingRunDisplay, {
+    primary: 'Git 自动提交',
+    fullText: 'Git 自动提交',
+  });
+
+  // Once the run itself completes, use this run's runtime resolvedTitle
+  const completedRunDisplay = resolveNodeDisplay(
+    node,
+    tool,
+    { resolvedTitle: 'fix: current run commit' },
+    undefined,
+    { isRunMode: true }
+  );
+  assert.deepEqual(completedRunDisplay, {
+    primary: 'Git 自动提交',
+    detail: 'fix: current run commit',
+    fullText: 'Git 自动提交 · fix: current run commit',
+  });
+});

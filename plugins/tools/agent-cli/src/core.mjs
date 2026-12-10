@@ -55,7 +55,7 @@ run / start 常用选项:
   --add-dir <dir>                     额外授权目录（claude / codex 编辑模式使用，如 git common dir）
   --output-schema <file>              JSON Schema 文件（t3 / codex 支持）
   --custom-cmd <cmd>                  --backend custom 时执行的命令
-  --timeout-ms <ms>                   超时毫秒数（默认 300000）
+  --timeout-ms <ms>                   超时毫秒数（run 默认 300000；start / send 默认 0 即不限超时）
   --json                              以标准 JSON 输出结果到 stdout
 
 create 额外选项:
@@ -507,13 +507,24 @@ export function buildCodexArgs(params, outFile) {
   return args;
 }
 
+function parseTimeoutMs(raw, fallbackMs) {
+  if (raw === undefined || raw === null || raw === '') {
+    return fallbackMs;
+  }
+  const parsed = Number.parseInt(String(raw), 10);
+  if (Number.isFinite(parsed) && parsed >= 0) {
+    return parsed;
+  }
+  return fallbackMs;
+}
+
 export async function executeAgent(request, deps = {}) {
   const fsImpl = deps.fs || fs;
   const execCmd = deps.execCmd || defaultExecCmd;
   const execShell = deps.execShell || defaultExecShell;
   const stderrWrite = deps.stderrWrite || ((s) => process.stderr.write(s));
   const env = deps.env || process.env;
-  const timeoutMs = request.timeoutMs ?? 300_000;
+  const timeoutMs = request.timeoutMs ?? (request.mode === 'edit' ? 0 : 300_000);
 
   const backend = await resolveBackend(request.backend, request.customCmd, deps);
   const baseEnv = { ...env };
@@ -763,9 +774,8 @@ async function handleRunOrStart(subcommand, parsedArgs, deps) {
     return 1;
   }
 
-  const timeoutMs = flags['timeout-ms']
-    ? Number.parseInt(String(flags['timeout-ms']), 10)
-    : 300_000;
+  const defaultTimeoutMs = subcommand === 'start' ? 0 : 300_000;
+  const timeoutMs = parseTimeoutMs(flags['timeout-ms'], defaultTimeoutMs);
 
   const cwd = (flags.cwd || process.cwd()).trim();
   const isJsonOutput = Boolean(flags.json);
@@ -789,7 +799,7 @@ async function handleRunOrStart(subcommand, parsedArgs, deps) {
         branch: flags.branch ? String(flags.branch).trim() : '',
         addDir: flags['add-dir'] ? String(flags['add-dir']).trim() : '',
         outputSchema: flags['output-schema'] ? String(flags['output-schema']).trim() : '',
-        timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 300_000,
+        timeoutMs,
         forwardStderr: !isJsonOutput,
       },
       deps
@@ -1169,10 +1179,12 @@ async function handleSend(parsedArgs, deps) {
   const baseEnv = { ...env };
   delete baseEnv.CLAUDECODE;
 
+  const timeoutMs = parseTimeoutMs(flags['timeout-ms'], 0);
   const res = await execCmd('t3', ['thread', 'send', '--wait', '--json', threadId, '-'], {
     env: baseEnv,
     stdinText: message,
     forwardStderr: !flags.json,
+    timeoutMs,
     stderrWrite,
   });
 

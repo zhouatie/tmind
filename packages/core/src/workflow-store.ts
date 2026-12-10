@@ -3,6 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { ensureDir, getRunsDir, getTemplatesDir, getWorkflowsDir } from './paths.js';
 import {
+  hasDynamicTemplatePlaceholder,
   hasInputPlaceholder,
   hasOutputPlaceholder,
   parseOutputJson,
@@ -263,6 +264,154 @@ export function resolveNodeContext(
   }
 
   return context;
+}
+
+export function nodeParamsUseInputs(
+  params: Record<string, unknown> | undefined
+): boolean {
+  if (!params) return false;
+  return Object.values(params).some(
+    (v) => typeof v === 'string' && hasInputPlaceholder(v)
+  );
+}
+
+export function hasAncestorUsingInputs(
+  doc: Pick<WorkflowDocument, 'nodes'>,
+  nodeId: string,
+  includeSelf: boolean = false
+): boolean {
+  const byId = new Map(doc.nodes.map((n) => [n.id, n]));
+  const start = byId.get(nodeId);
+  if (!start) return false;
+  let cursor: WorkflowNode | undefined = includeSelf
+    ? start
+    : start.parentId
+      ? byId.get(start.parentId)
+      : undefined;
+  const visited = new Set<string>();
+  while (cursor && !visited.has(cursor.id)) {
+    visited.add(cursor.id);
+    if (nodeParamsUseInputs(cursor.params)) {
+      return true;
+    }
+    cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined;
+  }
+  return false;
+}
+
+function hasCleanablePersistedContext(
+  manifest: ToolManifest | undefined,
+  resolvedContext: Record<string, string> | undefined
+): boolean {
+  if (!manifest?.cleanup?.requiresContext?.length || !resolvedContext) {
+    return false;
+  }
+  return manifest.cleanup.requiresContext.every((key) => {
+    const val = resolvedContext[key];
+    return typeof val === 'string' && val.trim().length > 0;
+  });
+}
+
+/**
+ * Strips persisted runtime title/context pollution from nodes inside parameterized
+ * blueprint branches (nodes whose ancestor references {{inputs.*}}).
+ * Preserves resolvedContext when a node still owns a cleanable resource.
+ */
+export function sanitizeParameterizedBlueprintNodes(
+  doc: WorkflowDocument,
+  toolsById: Map<string, ToolManifest>
+): { doc: WorkflowDocument; changed: boolean } {
+  const inParameterizedBranch = new Set<string>();
+  for (const node of doc.nodes) {
+    if (node.kind === 'tool' && hasAncestorUsingInputs(doc, node.id)) {
+      inParameterizedBranch.add(node.id);
+    }
+  }
+  if (inParameterizedBranch.size === 0) {
+    return { doc, changed: false };
+  }
+
+  const strippedIds = new Set<string>();
+  for (const node of doc.nodes) {
+    if (!inParameterizedBranch.has(node.id)) continue;
+    const manifest = node.toolId ? toolsById.get(node.toolId) : undefined;
+    if (node.resolvedContext && !hasCleanablePersistedContext(manifest, node.resolvedContext)) {
+      strippedIds.add(node.id);
+    }
+  }
+
+  const staticDoc: WorkflowDocument = {
+    ...doc,
+    nodes: doc.nodes.map((node) =>
+      inParameterizedBranch.has(node.id) && (node.resolvedContext || node.resolvedTitle)
+        ? { ...node, resolvedContext: undefined, resolvedTitle: undefined }
+        : node
+    ),
+  };
+
+  const byId = new Map(doc.nodes.map((n) => [n.id, n]));
+  const hasStrippedAncestor = (nodeId: string): boolean => {
+    let cursor = byId.get(nodeId)?.parentId ? byId.get(byId.get(nodeId)!.parentId!) : undefined;
+    const visited = new Set<string>();
+    while (cursor && !visited.has(cursor.id)) {
+      visited.add(cursor.id);
+      if (strippedIds.has(cursor.id)) return true;
+      cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined;
+    }
+    return false;
+  };
+
+  let changed = false;
+  const nextNodes = doc.nodes.map((node) => {
+    if (!inParameterizedBranch.has(node.id) || node.kind !== 'tool' || !node.toolId) {
+      return node;
+    }
+    const manifest = toolsById.get(node.toolId);
+    const keepContext = hasCleanablePersistedContext(manifest, node.resolvedContext);
+    const hadStaleRuntime =
+      Boolean(node.resolvedTitle) ||
+      Boolean(node.resolvedContext && !keepContext) ||
+      hasStrippedAncestor(node.id);
+
+    let nextTitle = node.title;
+    if (
+      hadStaleRuntime &&
+      manifest?.titleTemplate &&
+      hasDynamicTemplatePlaceholder(manifest.titleTemplate)
+    ) {
+      const staticParentContext = node.parentId
+        ? resolveNodeContext(staticDoc, node.parentId, toolsById, true)
+        : {};
+      nextTitle = computeNodeTitle(manifest, node.params, staticParentContext);
+    }
+
+    const nextResolvedContext = keepContext ? node.resolvedContext : undefined;
+    const nextResolvedTitle = undefined;
+
+    if (
+      nextTitle === node.title &&
+      nextResolvedContext === node.resolvedContext &&
+      nextResolvedTitle === node.resolvedTitle
+    ) {
+      return node;
+    }
+
+    changed = true;
+    return {
+      ...node,
+      title: nextTitle,
+      resolvedTitle: nextResolvedTitle,
+      resolvedContext: nextResolvedContext,
+    };
+  });
+
+  if (!changed) {
+    return { doc, changed: false };
+  }
+  return {
+    doc: { ...doc, nodes: nextNodes },
+    changed: true,
+  };
 }
 
 export function resolveNodeCapabilities(
@@ -702,6 +851,9 @@ function cloneNodesWithFreshIds(
     title: n.kind === 'root' ? rootTitle : n.title,
     params: n.kind === 'root' || clearParams ? {} : { ...n.params },
     ...(n.pauseAfter ? { pauseAfter: true } : {}),
+    ...(clearRuntimeContext || clearParams || !n.resolvedTitle
+      ? {}
+      : { resolvedTitle: n.resolvedTitle }),
     ...(clearRuntimeContext || clearParams || !n.resolvedContext
       ? {}
       : { resolvedContext: { ...n.resolvedContext } }),

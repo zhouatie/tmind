@@ -494,3 +494,154 @@ test('GET /api/runs aggregates active and completed runs across all workflows', 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('blueprint execution stores runtime title separately and never pollutes parameterized pipeline nodes', async () => {
+  const prevHome = process.env.TMIND_HOME;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmind-server-blueprint-title-'));
+  process.env.TMIND_HOME = tmpDir;
+
+  let server;
+  try {
+    server = await startServer({ port: 0, host: '127.0.0.1', workspaceCwd: tmpDir });
+    const base = server.url;
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'wt-step',
+          name: 'Worktree',
+          category: 'Test',
+          mode: 'oneshot',
+          titleTemplate: '{{output.json.branch || params.branch}}',
+          params: [{ key: 'branch', label: '分支', type: 'text', required: true }],
+          command: 'printf \'{"branch":"demo"}\'',
+        },
+      }),
+    });
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'commit-step',
+          name: 'Git 自动提交',
+          category: 'Test',
+          mode: 'oneshot',
+          provides: {
+            branch: '{{output.json.branch}}',
+            commit: '{{output.json.commit}}',
+          },
+          titleTemplate: '{{output.json.summary || params.message}}',
+          params: [{ key: 'message', label: '提交信息', type: 'text', required: false }],
+          command:
+            'printf \'{"branch":"main","commit":"abc123","summary":"fix(core): runtime commit msg"}\'',
+        },
+      }),
+    });
+
+    const wfRes = await (
+      await fetch(`${base}/api/workflows`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Blueprint Isolation' }),
+      })
+    ).json();
+    const wfId = wfRes.workflow.id;
+
+    // 1. Direct non-parameterized branch: persists resolvedTitle without overwriting static title
+    const directCommit = await (
+      await fetch(`${base}/api/workflows/${wfId}/nodes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          parentId: 'root',
+          toolId: 'commit-step',
+          params: { message: '' },
+          autoRun: true,
+        }),
+      })
+    ).json();
+
+    await waitFor(async () => {
+      const data = await (await fetch(`${base}/api/workflows/${wfId}`)).json();
+      const node = data.workflow.nodes.find((n) => n.id === directCommit.node.id);
+      return node?.resolvedTitle === 'fix(core): runtime commit msg' ? node : null;
+    });
+
+    const afterDirect = await (await fetch(`${base}/api/workflows/${wfId}`)).json();
+    const directNode = afterDirect.workflow.nodes.find((n) => n.id === directCommit.node.id);
+    assert.equal(directNode.title, 'Git 自动提交');
+    assert.equal(directNode.resolvedTitle, 'fix(core): runtime commit msg');
+
+    // 2. Parameterized branch: running child in blueprint mode must NOT persist runtime title/context
+    const wtNode = await (
+      await fetch(`${base}/api/workflows/${wfId}/nodes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          parentId: 'root',
+          toolId: 'wt-step',
+          params: { branch: '{{inputs.branch}}' },
+          autoRun: false,
+        }),
+      })
+    ).json();
+
+    const paramCommit = await (
+      await fetch(`${base}/api/workflows/${wfId}/nodes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          parentId: wtNode.node.id,
+          toolId: 'commit-step',
+          params: { message: '' },
+          autoRun: true,
+        }),
+      })
+    ).json();
+
+    await waitFor(async () => {
+      const data = await (await fetch(`${base}/api/workflows/${wfId}`)).json();
+      return data.states?.[paramCommit.node.id]?.status === 'success' ? data : null;
+    });
+    await new Promise((r) => setTimeout(r, 80));
+
+    const afterParamRun = await (await fetch(`${base}/api/workflows/${wfId}`)).json();
+    const paramNode = afterParamRun.workflow.nodes.find((n) => n.id === paramCommit.node.id);
+    assert.equal(paramNode.title, 'Git 自动提交');
+    assert.equal(paramNode.resolvedTitle, undefined);
+    assert.equal(paramNode.resolvedContext, undefined);
+
+    // 3. Legacy polluted parameterized blueprint file is sanitized automatically on GET /api/workflows/:id
+    const storedDoc = server.store.load(wfId);
+    const pollutedNodes = storedDoc.nodes.map((n) =>
+      n.id === paramCommit.node.id
+        ? {
+            ...n,
+            title: 'fix(core): legacy stale commit msg',
+            resolvedContext: { branch: 'main', commit: 'old999' },
+          }
+        : n
+    );
+    server.store.save({ ...storedDoc, nodes: pollutedNodes });
+
+    const sanitizedResp = await (await fetch(`${base}/api/workflows/${wfId}`)).json();
+    const sanitizedNode = sanitizedResp.workflow.nodes.find((n) => n.id === paramCommit.node.id);
+    assert.equal(sanitizedNode.title, 'Git 自动提交');
+    assert.equal(sanitizedNode.resolvedTitle, undefined);
+    assert.equal(sanitizedNode.resolvedContext, undefined);
+  } finally {
+    if (server) {
+      await server.close();
+    }
+    if (prevHome === undefined) {
+      delete process.env.TMIND_HOME;
+    } else {
+      process.env.TMIND_HOME = prevHome;
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

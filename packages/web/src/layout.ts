@@ -382,7 +382,8 @@ export function buildMindmapGraph(
         node,
         node.toolId ? toolsById.get(node.toolId) : undefined,
         states[node.id],
-        doc.inputs
+        doc.inputs,
+        { isRunMode: options.isRunMode }
       ),
     ])
   );

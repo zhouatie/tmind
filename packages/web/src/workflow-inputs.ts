@@ -217,10 +217,40 @@ export function suggestInputKey(
   return `${base}_${idx}`;
 }
 
+export function hasAncestorInputTemplate(
+  nodes: readonly Pick<WorkflowNode, 'id' | 'parentId' | 'params'>[] | undefined,
+  startNodeId: string | null | undefined,
+  includeStart: boolean = true
+): boolean {
+  if (!nodes || !startNodeId) return false;
+  const byId = new Map(nodes.map((n) => [n.id, n]));
+  const start = byId.get(startNodeId);
+  if (!start) return false;
+  let cursor: Pick<WorkflowNode, 'id' | 'parentId' | 'params'> | undefined = includeStart
+    ? start
+    : start.parentId
+      ? byId.get(start.parentId)
+      : undefined;
+  const visited = new Set<string>();
+  while (cursor && !visited.has(cursor.id)) {
+    visited.add(cursor.id);
+    if (
+      Object.values(cursor.params || {}).some(
+        (v) => typeof v === 'string' && extractReferencedInputKeys(v).length > 0
+      )
+    ) {
+      return true;
+    }
+    cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined;
+  }
+  return false;
+}
+
 export function analyzeWorkflowRequiredInputs(
   doc: WorkflowDocument | null,
   toolsById: Map<string, ToolManifest>,
-  states?: Record<string, NodeRuntimeState>
+  states?: Record<string, NodeRuntimeState>,
+  isRunMode: boolean = false
 ): WorkflowRequiredInputs {
   if (!doc) {
     return { inputs: [], missingNodeParams: [], totalCount: 0 };
@@ -290,7 +320,8 @@ export function analyzeWorkflowRequiredInputs(
       node,
       manifest,
       states?.[node.id],
-      doc.inputs
+      doc.inputs,
+      { isRunMode }
     ).fullText;
     const manifestParamsByKey = new Map(
       (manifest?.params || []).map((f) => [f.key, f])
@@ -463,7 +494,9 @@ export function buildRootDisplayParams(
         const manifest = node?.toolId ? toolsById.get(node.toolId) : undefined;
         const paramByKey = new Map((manifest?.params || []).map((f) => [f.key, f]));
         const nodeTitle = node
-          ? resolveNodeDisplay(node, manifest, activeRun.states?.[nodeId], doc.inputs).fullText
+          ? resolveNodeDisplay(node, manifest, activeRun.states?.[nodeId], doc.inputs, {
+              isRunMode: true,
+            }).fullText
           : activeRun.states?.[nodeId]?.resolvedTitle || manifest?.name || nodeId;
         const consumers = node ? [{ nodeId, nodeTitle }] : [];
         for (const [paramKey, val] of Object.entries(overrides || {})) {

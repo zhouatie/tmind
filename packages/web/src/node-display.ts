@@ -55,10 +55,11 @@ function normalizeDetailAgainstPrimary(primary: string, rawDetail: string): stri
 }
 
 export function resolveNodeDisplay(
-  node: Pick<WorkflowNode, 'id' | 'kind' | 'toolId' | 'title'>,
+  node: Pick<WorkflowNode, 'id' | 'kind' | 'toolId' | 'title' | 'resolvedTitle'>,
   tool?: Pick<ToolManifest, 'name'>,
   runtime?: Pick<NodeRuntimeState, 'resolvedTitle'>,
-  workflowInputs?: ToolParamField[]
+  workflowInputs?: ToolParamField[],
+  options?: { isRunMode?: boolean }
 ): NodeDisplayParts {
   if (node.kind === 'root') {
     const primary = (node.title || '').trim() || 'Workflow';
@@ -66,7 +67,8 @@ export function resolveNodeDisplay(
   }
 
   const toolName = tool?.name?.trim();
-  const rawSummary = (runtime?.resolvedTitle || node.title || '').trim();
+  const blueprintResolvedTitle = options?.isRunMode ? undefined : node.resolvedTitle;
+  const rawSummary = (runtime?.resolvedTitle || blueprintResolvedTitle || node.title || '').trim();
   const formattedSummary = formatTemplateInputs(rawSummary, workflowInputs);
 
   if (toolName) {

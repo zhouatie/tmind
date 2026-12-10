@@ -144,7 +144,9 @@ export const WorkflowInputsDrawer: React.FC<WorkflowInputsDrawerProps> = ({
         const manifest = node?.toolId ? toolsById.get(node.toolId) : undefined;
         const paramByKey = new Map((manifest?.params || []).map((f) => [f.key, f]));
         const nodeTitle = node
-          ? resolveNodeDisplay(node, manifest, activeRun.states?.[nodeId], workflow.inputs).fullText
+          ? resolveNodeDisplay(node, manifest, activeRun.states?.[nodeId], workflow.inputs, {
+              isRunMode: true,
+            }).fullText
           : activeRun.states?.[nodeId]?.resolvedTitle || manifest?.name || nodeId;
         const consumers = node ? [{ nodeId, nodeTitle }] : [];
         for (const [paramKey, val] of Object.entries(overrides || {})) {

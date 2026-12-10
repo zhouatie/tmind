@@ -99,6 +99,7 @@ export interface WorkflowNode {
   title: string;
   params: Record<string, unknown>;
   pauseAfter?: boolean;
+  resolvedTitle?: string;
   resolvedContext?: Record<string, string>;
   createdAt: string;
 }

@@ -278,3 +278,22 @@ test('buildRootDisplayParams and computeParamHighlightState resolve bidirectiona
   assert.deepEqual(Array.from(precedence.highlightedParamIds), ['input:ticket']);
   assert.deepEqual(Array.from(precedence.targetNodeIds).sort(), ['n1', 'n3']);
 });
+
+test('hasAncestorInputTemplate detects ancestors using {{inputs.*}} without affecting sibling branches', async () => {
+  const mod = await loadWorkflowInputsModule();
+  const nodes = [
+    { id: 'root', parentId: null, params: {} },
+    { id: 'proj', parentId: 'root', params: { path: '/repo' } },
+    { id: 'wt', parentId: 'proj', params: { branch: '{{inputs.branch}}' } },
+    { id: 'commit', parentId: 'wt', params: { message: '' } },
+    { id: 'push', parentId: 'commit', params: { remote: '' } },
+    { id: 'sibling', parentId: 'root', params: { path: '/other' } },
+  ];
+
+  assert.equal(mod.hasAncestorInputTemplate(nodes, 'proj', true), false);
+  assert.equal(mod.hasAncestorInputTemplate(nodes, 'wt', true), true);
+  assert.equal(mod.hasAncestorInputTemplate(nodes, 'wt', false), false);
+  assert.equal(mod.hasAncestorInputTemplate(nodes, 'commit', true), true);
+  assert.equal(mod.hasAncestorInputTemplate(nodes, 'push', true), true);
+  assert.equal(mod.hasAncestorInputTemplate(nodes, 'sibling', true), false);
+});

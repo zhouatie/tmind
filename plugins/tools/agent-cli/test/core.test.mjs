@@ -875,3 +875,86 @@ test('config read-form / write-form --caller and profiles --no-default round-tri
 
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
+
+test('runCli start and send default to no timeout (0) while run defaults to 300000ms and honors --timeout-ms 0', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-cli-timeout-'));
+  const configPath = path.join(tmpDir, 'config.json');
+  const seenTimeouts = [];
+
+  const mockExecCmd = async (bin, args, opts = {}) => {
+    if (bin === 't3' && args[0] === 'thread' && (args[1] === 'start' || args[1] === 'send')) {
+      seenTimeouts.push({ cmd: args[1], timeoutMs: opts.timeoutMs });
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          threadId: 'mcp:t-timeout',
+          link: 'https://app.t3.codes/threads/env-1/mcp%3At-timeout',
+          reply: 'ok',
+        }),
+        stderr: '',
+      };
+    }
+    return { code: 0, stdout: '', stderr: '' };
+  };
+
+  try {
+    // start defaults to unlimited (0)
+    let code = await runCli(['start', '--cwd', tmpDir, '--prompt', 'long coding task'], {
+      configPath,
+      checkBinary: async (bin) => bin === 't3',
+      execCmd: mockExecCmd,
+      stdoutWrite: () => {},
+      stderrWrite: () => {},
+    });
+    assert.equal(code, 0);
+
+    // send defaults to unlimited (0)
+    code = await runCli(['send', '--thread', 'mcp:t-timeout', '--message', 'follow up'], {
+      configPath,
+      checkBinary: async (bin) => bin === 't3',
+      execCmd: mockExecCmd,
+      stdoutWrite: () => {},
+      stderrWrite: () => {},
+    });
+    assert.equal(code, 0);
+
+    // run defaults to 300000ms
+    code = await runCli(['run', '--cwd', tmpDir, '--prompt', 'short summary'], {
+      configPath,
+      checkBinary: async (bin) => bin === 't3',
+      execCmd: mockExecCmd,
+      stdoutWrite: () => {},
+      stderrWrite: () => {},
+    });
+    assert.equal(code, 0);
+
+    // explicit --timeout-ms 0 disables timeout on run, and explicit positive value overrides start
+    code = await runCli(['run', '--cwd', tmpDir, '--prompt', 'no limit', '--timeout-ms', '0'], {
+      configPath,
+      checkBinary: async (bin) => bin === 't3',
+      execCmd: mockExecCmd,
+      stdoutWrite: () => {},
+      stderrWrite: () => {},
+    });
+    assert.equal(code, 0);
+
+    code = await runCli(['start', '--cwd', tmpDir, '--prompt', 'capped', '--timeout-ms', '45000'], {
+      configPath,
+      checkBinary: async (bin) => bin === 't3',
+      execCmd: mockExecCmd,
+      stdoutWrite: () => {},
+      stderrWrite: () => {},
+    });
+    assert.equal(code, 0);
+
+    assert.deepEqual(seenTimeouts, [
+      { cmd: 'start', timeoutMs: 0 },
+      { cmd: 'send', timeoutMs: 0 },
+      { cmd: 'start', timeoutMs: 300_000 },
+      { cmd: 'start', timeoutMs: 0 },
+      { cmd: 'start', timeoutMs: 45_000 },
+    ]);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

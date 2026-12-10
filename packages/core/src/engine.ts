@@ -106,7 +106,11 @@ function stripBlueprintResolvedContext(doc: WorkflowDocument, runId: string): Wo
   }
   return {
     ...doc,
-    nodes: doc.nodes.map((n) => (n.resolvedContext ? { ...n, resolvedContext: undefined } : n)),
+    nodes: doc.nodes.map((n) =>
+      n.resolvedContext || n.resolvedTitle
+        ? { ...n, resolvedContext: undefined, resolvedTitle: undefined }
+        : n
+    ),
   };
 }
 

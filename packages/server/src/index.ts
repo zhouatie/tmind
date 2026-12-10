@@ -26,10 +26,12 @@ import {
   createId,
   ensureDir,
   getUploadsDir,
+  hasAncestorUsingInputs,
   hasDynamicTemplatePlaceholder,
   instantiatePastedSubtrees,
   parseOutputJson,
   resolveNodeContext,
+  sanitizeParameterizedBlueprintNodes,
   toRunSummary,
   toToolRunSummary,
   type ClipboardNodeInput,
@@ -401,10 +403,26 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       return;
     }
 
-    const contextChanged = !shallowRecordEqual(target.resolvedContext, resolved);
-    let nextTitle = target.title;
+    const inParameterizedBranch = hasAncestorUsingInputs(doc, target.id);
+    const hasCleanableResource = Boolean(
+      manifest?.cleanup?.requiresContext?.length &&
+        manifest.cleanup.requiresContext.every((key) => {
+          const val = resolved[key];
+          return typeof val === 'string' && val.trim().length > 0;
+        })
+    );
+    if (inParameterizedBranch && !hasCleanableResource) {
+      return;
+    }
 
-    if (manifest?.titleTemplate && hasDynamicTemplatePlaceholder(manifest.titleTemplate)) {
+    const contextChanged = !shallowRecordEqual(target.resolvedContext, resolved);
+    let nextResolvedTitle = target.resolvedTitle;
+
+    if (
+      !inParameterizedBranch &&
+      manifest?.titleTemplate &&
+      hasDynamicTemplatePlaceholder(manifest.titleTemplate)
+    ) {
       const parentContext = target.parentId
         ? resolveNodeContext(doc, target.parentId, toolsById, true, engine.getWorkflowStates(doc.id))
         : {};
@@ -425,18 +443,18 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         outputScope
       );
       if (computed) {
-        nextTitle = computed;
+        nextResolvedTitle = computed !== target.title ? computed : undefined;
       }
     }
 
-    const titleChanged = nextTitle !== target.title;
+    const titleChanged = nextResolvedTitle !== target.resolvedTitle;
     if (!contextChanged && !titleChanged) {
       return;
     }
 
     const updatedNodes = doc.nodes.map((n) =>
       n.id === target.id
-        ? { ...n, title: nextTitle, resolvedContext: { ...resolved } }
+        ? { ...n, resolvedTitle: nextResolvedTitle, resolvedContext: { ...resolved } }
         : n
     );
     const saved = store.save({ ...doc, nodes: updatedNodes });
@@ -948,9 +966,15 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
 
   app.get('/api/workflows/:id', async (c) => {
     const id = c.req.param('id');
-    const workflow = store.load(id);
+    let workflow = store.load(id);
     if (!workflow) {
       return c.json({ error: `Workflow not found: ${id}` }, 404);
+    }
+    const allTools = await registry.listTools();
+    const toolsById = new Map(allTools.map((t) => [t.manifest.id, t.manifest]));
+    const sanitized = sanitizeParameterizedBlueprintNodes(workflow, toolsById);
+    if (sanitized.changed) {
+      workflow = store.save(sanitized.doc);
     }
     const states = await engine.getBlueprintStatesWithCleanup(workflow);
     return c.json({
@@ -1163,12 +1187,23 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
 
     const allTools = await registry.listTools();
     const toolsById = new Map(allTools.map((t) => [t.manifest.id, t.manifest]));
+    const inParameterizedBranch = hasAncestorUsingInputs(doc, parent.id, true);
+    const contextDoc = inParameterizedBranch
+      ? {
+          ...doc,
+          nodes: doc.nodes.map((n) =>
+            hasAncestorUsingInputs(doc, n.id) && n.resolvedContext
+              ? { ...n, resolvedContext: undefined }
+              : n
+          ),
+        }
+      : doc;
     const parentContext = resolveNodeContext(
-      doc,
+      contextDoc,
       parent.id,
       toolsById,
       true,
-      engine.getWorkflowStates(doc.id)
+      inParameterizedBranch ? undefined : engine.getWorkflowStates(doc.id)
     );
 
     const params = body.params || {};
@@ -1226,8 +1261,19 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       if (installed) {
         const allTools = await registry.listTools();
         const toolsById = new Map(allTools.map((t) => [t.manifest.id, t.manifest]));
+        const inParameterizedBranch = hasAncestorUsingInputs(doc, target.id);
+        const contextDoc = inParameterizedBranch
+          ? {
+              ...doc,
+              nodes: doc.nodes.map((n) =>
+                hasAncestorUsingInputs(doc, n.id) && n.resolvedContext
+                  ? { ...n, resolvedContext: undefined }
+                  : n
+              ),
+            }
+          : doc;
         const parentContext = target.parentId
-          ? resolveNodeContext(doc, target.parentId, toolsById, true)
+          ? resolveNodeContext(contextDoc, target.parentId, toolsById, true)
           : {};
         nextTitle = computeNodeTitle(installed.manifest, nextParams, parentContext);
       }
@@ -1243,7 +1289,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
             title: nextTitle,
             params: nextParams,
             ...(nextPauseAfter ? { pauseAfter: true } : { pauseAfter: undefined }),
-            ...(body.params ? { resolvedContext: undefined } : {}),
+            ...(body.params ? { resolvedTitle: undefined, resolvedContext: undefined } : {}),
           }
         : n
     );

@@ -9,7 +9,9 @@ import {
   ToolRegistry,
   WorkflowStore,
   createEmptyWorkflow,
+  hasAncestorUsingInputs,
   renderTemplate,
+  sanitizeParameterizedBlueprintNodes,
 } from '../dist/index.js';
 
 function withTempHome(fn) {
@@ -713,4 +715,124 @@ test('getBlueprintStatesWithCleanup hydrates persisted externalUrl for blueprint
       sessionLink: 'https://example.test/threads/persisted-1',
     });
   });
+});
+
+test('sanitizeParameterizedBlueprintNodes cleans stale runtime titles/context in parameterized branches while preserving non-parameterized branches', () => {
+  const toolsById = new Map([
+    [
+      'git-worktree',
+      {
+        id: 'git-worktree',
+        name: 'Git Worktree',
+        category: '工作区',
+        mode: 'oneshot',
+        command: 'echo ok',
+        titleTemplate: '{{output.json.branch || params.branch}}',
+      },
+    ],
+    [
+      'git-commit',
+      {
+        id: 'git-commit',
+        name: 'Git 自动提交',
+        category: '工作区',
+        mode: 'oneshot',
+        command: 'echo ok',
+        titleTemplate: '{{output.json.summary || params.message}}',
+      },
+    ],
+    [
+      'git-push',
+      {
+        id: 'git-push',
+        name: 'Git 推送远程',
+        category: '工作区',
+        mode: 'oneshot',
+        command: 'echo ok',
+        titleTemplate:
+          "{{output.json.branch || params.branch || context.branch || '当前分支'}} → {{output.json.remoteTarget || params.remote || 'origin'}}",
+      },
+    ],
+  ]);
+
+  const doc = {
+    version: 1,
+    id: 'wf_mixed',
+    name: 'Mixed',
+    updatedAt: new Date().toISOString(),
+    inputs: [{ key: 'branch', label: '分支', type: 'text', required: true }],
+    nodes: [
+      { id: 'root', parentId: null, kind: 'root', title: 'Mixed', params: {}, createdAt: '' },
+      // Parameterized branch
+      {
+        id: 'n_wt',
+        parentId: 'root',
+        kind: 'tool',
+        toolId: 'git-worktree',
+        title: '{{inputs.branch}}',
+        params: { branch: '{{inputs.branch}}' },
+        createdAt: '',
+      },
+      {
+        id: 'n_commit_param',
+        parentId: 'n_wt',
+        kind: 'tool',
+        toolId: 'git-commit',
+        title: 'fix(core): stale blueprint commit message',
+        params: { message: '' },
+        resolvedContext: { branch: 'main', commit: 'abc123' },
+        createdAt: '',
+      },
+      {
+        id: 'n_push_param',
+        parentId: 'n_commit_param',
+        kind: 'tool',
+        toolId: 'git-push',
+        title: 'main → origin',
+        params: { branch: '', remote: '' },
+        resolvedContext: { branch: 'main', remote: 'origin' },
+        createdAt: '',
+      },
+      // Non-parameterized sibling branch (direct canvas usage)
+      {
+        id: 'n_commit_direct',
+        parentId: 'root',
+        kind: 'tool',
+        toolId: 'git-commit',
+        title: 'Git 自动提交',
+        resolvedTitle: 'feat: keep direct canvas title',
+        params: { message: '' },
+        resolvedContext: { branch: 'main', commit: 'def456' },
+        createdAt: '',
+      },
+    ],
+  };
+
+  assert.equal(hasAncestorUsingInputs(doc, 'n_wt'), false);
+  assert.equal(hasAncestorUsingInputs(doc, 'n_wt', true), true);
+  assert.equal(hasAncestorUsingInputs(doc, 'n_commit_param'), true);
+  assert.equal(hasAncestorUsingInputs(doc, 'n_push_param'), true);
+  assert.equal(hasAncestorUsingInputs(doc, 'n_commit_direct'), false);
+
+  const res = sanitizeParameterizedBlueprintNodes(doc, toolsById);
+  assert.equal(res.changed, true);
+
+  const cleanedCommit = res.doc.nodes.find((n) => n.id === 'n_commit_param');
+  assert.equal(cleanedCommit.title, 'Git 自动提交');
+  assert.equal(cleanedCommit.resolvedTitle, undefined);
+  assert.equal(cleanedCommit.resolvedContext, undefined);
+
+  const cleanedPush = res.doc.nodes.find((n) => n.id === 'n_push_param');
+  assert.equal(cleanedPush.title, '当前分支 → origin');
+  assert.equal(cleanedPush.resolvedTitle, undefined);
+  assert.equal(cleanedPush.resolvedContext, undefined);
+
+  // Non-parameterized sibling branch stays untouched
+  const directCommit = res.doc.nodes.find((n) => n.id === 'n_commit_direct');
+  assert.equal(directCommit.resolvedTitle, 'feat: keep direct canvas title');
+  assert.deepEqual(directCommit.resolvedContext, { branch: 'main', commit: 'def456' });
+
+  // Second pass is a no-op
+  const second = sanitizeParameterizedBlueprintNodes(res.doc, toolsById);
+  assert.equal(second.changed, false);
 });

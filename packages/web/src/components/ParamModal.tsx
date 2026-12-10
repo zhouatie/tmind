@@ -23,6 +23,7 @@ export interface ParamModalProps {
   parentContext?: Record<string, string>;
   workflowInputs?: ToolParamField[];
   inputValues?: Record<string, unknown>;
+  ancestorUsesInputs?: boolean;
   initialValues?: Record<string, unknown>;
   initialPauseAfter?: boolean;
   initialCwd?: string;
@@ -46,6 +47,7 @@ export const ParamModal: React.FC<ParamModalProps> = ({
   parentContext,
   workflowInputs = [],
   inputValues,
+  ancestorUsesInputs = false,
   initialValues,
   initialPauseAfter = false,
   initialCwd,
@@ -189,7 +191,7 @@ export const ParamModal: React.FC<ParamModalProps> = ({
     [effectiveValues, isStandalone]
   );
 
-  const preferSaveOnly = usesInputTemplate && !inputValues;
+  const preferSaveOnly = (usesInputTemplate || ancestorUsesInputs) && !inputValues;
 
   const setField = (key: string, val: unknown) => {
     setValues((prev) => ({ ...prev, [key]: val }));
