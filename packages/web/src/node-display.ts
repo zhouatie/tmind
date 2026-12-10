@@ -10,6 +10,7 @@ export interface NodeDisplayParts {
 }
 
 const INPUT_TOKEN_RE = /\{\{\s*inputs\.([^}]+?)\s*\}\}/g;
+const CONTEXT_TOKEN_RE = /\{\{\s*context\.([^}]+?)\s*\}\}/g;
 const PREFIX_SEPARATOR_RE = /^[\s:：·\-—/|]+/;
 
 function formatTemplateInputs(
@@ -23,10 +24,15 @@ function formatTemplateInputs(
       labelByKey.set(field.key, (field.label || field.key).trim());
     }
   }
-  return raw.replace(INPUT_TOKEN_RE, (_match, rawKey: string) => {
-    const key = rawKey.trim();
-    return labelByKey.get(key) || key;
-  });
+  return raw
+    .replace(INPUT_TOKEN_RE, (_match, rawKey: string) => {
+      const key = rawKey.trim();
+      return labelByKey.get(key) || key;
+    })
+    .replace(CONTEXT_TOKEN_RE, (_match, rawKey: string) => {
+      const key = rawKey.trim();
+      return key === 'cwd' ? '上游目录' : key;
+    });
 }
 
 function normalizeDetailAgainstPrimary(primary: string, rawDetail: string): string | undefined {

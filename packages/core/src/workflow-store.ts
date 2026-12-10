@@ -85,6 +85,77 @@ export function resolveWorkflowInputs(
 }
 
 const MARKDOWN_IMAGE_RE = /!\[[^\]]*\]\([^)\r\n]+\)/g;
+const SIMPLE_CONTEXT_TOKEN_RE = /\{\{\s*context\.([a-zA-Z_][a-zA-Z0-9_-]*)\s*\}\}/g;
+const SIMPLE_INPUT_TOKEN_RE = /\{\{\s*inputs\.([a-zA-Z_][a-zA-Z0-9_-]*)\s*\}\}/g;
+
+function isAbsoluteOrHomePath(p: string): boolean {
+  return p.startsWith('/') || p.startsWith('~') || /^[A-Za-z]:[\\/]/.test(p);
+}
+
+function resolveContextCwdValue(rendered: string, parentCwd?: string): string {
+  const trimmed = rendered.trim();
+  if (!trimmed || trimmed.includes('{{')) {
+    return '';
+  }
+  if (isAbsoluteOrHomePath(trimmed)) {
+    return trimmed;
+  }
+  if (parentCwd && parentCwd.startsWith('/')) {
+    return path.posix.resolve(parentCwd, trimmed);
+  }
+  if (parentCwd && (parentCwd === '~' || parentCwd.startsWith('~/'))) {
+    const suffix = trimmed.replace(/^\.\//, '');
+    return suffix && suffix !== '.' ? `${parentCwd.replace(/\/+$/, '')}/${suffix}` : parentCwd;
+  }
+  return '';
+}
+
+function expandKnownContextInParam(raw: string, context: Record<string, string>): string {
+  if (!raw.includes('{{')) return raw;
+  return raw.replace(SIMPLE_CONTEXT_TOKEN_RE, (match, key: string) => {
+    const val = context[key];
+    return val && val.trim() ? val.trim() : match;
+  });
+}
+
+function renderStaticParamValue(
+  raw: string,
+  context: Record<string, string>,
+  inputs: Record<string, unknown> | undefined,
+  node: { id: string; title: string }
+): string {
+  if (!raw.includes('{{')) return raw;
+  let hasUnresolvedSimpleToken = false;
+  let expanded = raw.replace(SIMPLE_CONTEXT_TOKEN_RE, (match, key: string) => {
+    const val = context[key];
+    if (val && val.trim()) {
+      return val.trim();
+    }
+    hasUnresolvedSimpleToken = true;
+    return match;
+  });
+  expanded = expanded.replace(SIMPLE_INPUT_TOKEN_RE, (match, key: string) => {
+    const val = inputs?.[key];
+    if (val !== undefined && val !== null) {
+      const str = String(val).trim();
+      if (str) {
+        return str;
+      }
+    }
+    hasUnresolvedSimpleToken = true;
+    return match;
+  });
+  if (hasUnresolvedSimpleToken || !expanded.includes('{{')) {
+    return expanded;
+  }
+  return renderTemplate(expanded, {
+    params: {},
+    inputs,
+    context,
+    parent: { output: '', outputFile: '' },
+    node,
+  });
+}
 
 export function computeNodeTitle(
   manifest: ToolManifest,
@@ -98,8 +169,13 @@ export function computeNodeTitle(
     return explicitTitle.trim();
   }
   if (manifest.titleTemplate) {
+    const titleParams: Record<string, unknown> = {};
+    for (const [pk, pv] of Object.entries(params)) {
+      titleParams[pk] =
+        typeof pv === 'string' ? expandKnownContextInParam(pv, context) : pv;
+    }
     const rawRendered = renderTemplate(manifest.titleTemplate, {
-      params,
+      params: titleParams,
       inputs,
       context,
       parent: { output: '', outputFile: '' },
@@ -213,10 +289,15 @@ export function resolveNodeContext(
       continue;
     }
 
+    const parentCwd = context.cwd;
+    const parentSnapshot = { ...context };
+    const ownResolvedKeys = new Set<string>();
+
     if (node.resolvedContext) {
       for (const [k, v] of Object.entries(node.resolvedContext)) {
         if (typeof v === 'string' && v.trim()) {
           context[k] = v.trim();
+          ownResolvedKeys.add(k);
         }
       }
     }
@@ -226,6 +307,7 @@ export function resolveNodeContext(
       for (const [k, v] of Object.entries(liveState.resolvedContext)) {
         if (typeof v === 'string' && v.trim()) {
           context[k] = v.trim();
+          ownResolvedKeys.add(k);
         }
       }
     }
@@ -239,17 +321,17 @@ export function resolveNodeContext(
     for (const [pk, pv] of Object.entries(node.params)) {
       resolvedParams[pk] =
         typeof pv === 'string'
-          ? renderTemplate(pv, {
-              params: {},
-              inputs,
-              context,
-              parent: { output: '', outputFile: '' },
-              node: { id: node.id, title: node.title },
+          ? renderStaticParamValue(pv, parentSnapshot, inputs, {
+              id: node.id,
+              title: node.title,
             })
           : pv;
     }
 
     for (const [key, tpl] of Object.entries(manifest.provides)) {
+      if (hasOutputPlaceholder(tpl) && ownResolvedKeys.has(key)) {
+        continue;
+      }
       const rendered = renderTemplate(tpl, {
         params: resolvedParams,
         inputs,
@@ -258,7 +340,11 @@ export function resolveNodeContext(
         node: { id: node.id, title: node.title },
       }).trim();
       if (rendered) {
-        context[key] = rendered;
+        const finalValue =
+          key === 'cwd' ? resolveContextCwdValue(rendered, parentCwd) : rendered;
+        if (finalValue) {
+          context[key] = finalValue;
+        }
       }
     }
   }
@@ -497,8 +583,12 @@ export function extractRuntimeProvides(
     }).trim();
 
     if (rendered) {
-      resolved[key] = rendered;
-      workingContext[key] = rendered;
+      const finalValue =
+        key === 'cwd' ? resolveContextCwdValue(rendered, baseContext.cwd) : rendered;
+      if (finalValue) {
+        resolved[key] = finalValue;
+        workingContext[key] = finalValue;
+      }
     }
   }
 

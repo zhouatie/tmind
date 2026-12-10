@@ -7,6 +7,12 @@ import {
   isParamFieldVisible,
   mergeSelectOptions,
 } from '../param-visibility';
+import {
+  formatPickedDirectoryValue,
+  hasContextCwdToken,
+  isAbsoluteOrHomePath,
+  resolveDirectoryInitialPath,
+} from '../directory-path';
 import { insertTokenIntoTextWithImages } from '../image-attachments';
 import { formatToolMeta, renderCommandPreview } from '../preview';
 import { isModalSubmitShortcut } from '../shortcuts';
@@ -21,6 +27,7 @@ import { ToolConfigModal } from './ToolConfigModal';
 export interface ParamModalProps {
   tool: InstalledTool;
   parentContext?: Record<string, string>;
+  parentCapabilities?: Set<string>;
   workflowInputs?: ToolParamField[];
   inputValues?: Record<string, unknown>;
   ancestorUsesInputs?: boolean;
@@ -45,6 +52,7 @@ export interface ParamModalProps {
 export const ParamModal: React.FC<ParamModalProps> = ({
   tool,
   parentContext,
+  parentCapabilities,
   workflowInputs = [],
   inputValues,
   ancestorUsesInputs = false,
@@ -203,6 +211,23 @@ export const ParamModal: React.FC<ParamModalProps> = ({
     setField(fieldKey, insertTokenIntoTextWithImages(current, token));
   };
 
+  const insertContextCwdToken = (fieldKey: string) => {
+    const current = String(values[fieldKey] ?? '').trim();
+    if (!current) {
+      setField(fieldKey, '{{context.cwd}}');
+      return;
+    }
+    if (!isAbsoluteOrHomePath(current) && !current.includes('{{')) {
+      const cleaned = current.replace(/^\.\//, '');
+      setField(
+        fieldKey,
+        cleaned && cleaned !== '.' ? `{{context.cwd}}/${cleaned}` : '{{context.cwd}}'
+      );
+      return;
+    }
+    setField(fieldKey, '{{context.cwd}}');
+  };
+
   const promoteFieldToInput = (field: ToolParamField) => {
     const key = suggestInputKey(
       field.key,
@@ -229,9 +254,14 @@ export const ParamModal: React.FC<ParamModalProps> = ({
     try {
       const current =
         typeof values[field.key] === 'string' ? (values[field.key] as string) : undefined;
-      const res = await api.pickDirectory(current || undefined);
+      const parentCwd = effectiveParentContext?.cwd;
+      const initialPath = resolveDirectoryInitialPath(current, parentCwd);
+      const res = await api.pickDirectory(initialPath);
       if (!res.cancelled && res.path) {
-        setField(field.key, res.path);
+        const nextValue = isStandalone
+          ? res.path
+          : formatPickedDirectoryValue(res.path, parentCwd);
+        setField(field.key, nextValue);
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -343,6 +373,11 @@ export const ParamModal: React.FC<ParamModalProps> = ({
         field.type === 'file');
     const fieldValStr = String(values[field.key] ?? '');
     const alreadyUsesInput = /\{\{\s*inputs\./.test(fieldValStr);
+    const showUpstreamCwdChip =
+      !isStandalone &&
+      field.type === 'directory' &&
+      (Boolean(effectiveParentContext?.cwd) || Boolean(parentCapabilities?.has('cwd'))) &&
+      !hasContextCwdToken(fieldValStr);
 
     return (
       <div key={field.key} className="field-group">
@@ -352,6 +387,20 @@ export const ParamModal: React.FC<ParamModalProps> = ({
           </label>
           {supportsInputTemplate && (
             <div className="input-chip-list">
+              {showUpstreamCwdChip && (
+                <button
+                  type="button"
+                  className="input-chip"
+                  title={
+                    effectiveParentContext?.cwd
+                      ? `插入 {{context.cwd}}（${effectiveParentContext.cwd}）`
+                      : '插入 {{context.cwd}}'
+                  }
+                  onClick={() => insertContextCwdToken(field.key)}
+                >
+                  上游目录
+                </button>
+              )}
               {allWorkflowInputs.map((inp) => (
                 <button
                   key={inp.key}

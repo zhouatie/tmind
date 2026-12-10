@@ -3111,8 +3111,10 @@ const WorkspaceCanvas: React.FC = () => {
     return { config, canFollowUp: hasRequiredContext };
   }, [selectedNode, activeWorkflow, toolsById, states, activeInputValues, activeRunId]);
 
-  const pendingParentContext = useMemo(() => {
-    if (!pendingTool || !activeWorkflow) return {};
+  const pendingParentInfo = useMemo(() => {
+    if (!pendingTool || !activeWorkflow) {
+      return { context: {} as Record<string, string>, capabilities: new Set<string>() };
+    }
     return resolveClientNodeContext(
       activeWorkflow,
       pendingTool.parentNode.id,
@@ -3120,11 +3122,13 @@ const WorkspaceCanvas: React.FC = () => {
       states,
       activeInputValues,
       Boolean(activeRunId)
-    ).context;
+    );
   }, [pendingTool, activeWorkflow, toolsById, states, activeInputValues, activeRunId]);
 
-  const editingParentContext = useMemo(() => {
-    if (!editingNode || !activeWorkflow || !editingNode.node.parentId) return {};
+  const editingParentInfo = useMemo(() => {
+    if (!editingNode || !activeWorkflow || !editingNode.node.parentId) {
+      return { context: {} as Record<string, string>, capabilities: new Set<string>() };
+    }
     return resolveClientNodeContext(
       activeWorkflow,
       editingNode.node.parentId,
@@ -3132,7 +3136,7 @@ const WorkspaceCanvas: React.FC = () => {
       states,
       activeInputValues,
       Boolean(activeRunId)
-    ).context;
+    );
   }, [editingNode, activeWorkflow, toolsById, states, activeInputValues, activeRunId]);
 
   const workflowOptions = useMemo(
@@ -3667,7 +3671,8 @@ const WorkspaceCanvas: React.FC = () => {
       {pendingTool && (
         <ParamModal
           tool={pendingTool.tool}
-          parentContext={pendingParentContext}
+          parentContext={pendingParentInfo.context}
+          parentCapabilities={pendingParentInfo.capabilities}
           workflowInputs={activeWorkflow?.inputs}
           inputValues={activeInputValues}
           ancestorUsesInputs={hasAncestorInputTemplate(
@@ -3684,7 +3689,8 @@ const WorkspaceCanvas: React.FC = () => {
       {editingNode && (
         <ParamModal
           tool={editingNode.tool}
-          parentContext={editingParentContext}
+          parentContext={editingParentInfo.context}
+          parentCapabilities={editingParentInfo.capabilities}
           workflowInputs={activeWorkflow?.inputs}
           inputValues={activeInputValues}
           ancestorUsesInputs={hasAncestorInputTemplate(

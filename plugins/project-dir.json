@@ -1,23 +1,23 @@
 {
   "id": "project-dir",
   "name": "项目目录",
-  "description": "绑定本地项目目录，向子节点提供工作目录上下文",
+  "description": "绑定本地项目目录或切换至上游目录的子路径，向子节点提供工作目录上下文",
   "category": "工作区",
   "icon": "folder",
   "mode": "oneshot",
   "applicableParents": ["root", "*"],
   "provides": {
-    "cwd": "{{params.path}}"
+    "cwd": "{{output.json.cwd || params.path || context.cwd}}"
   },
-  "titleTemplate": "{{basename:params.path}}",
+  "titleTemplate": "{{basename:output.json.cwd || basename:params.path || basename:context.cwd}}",
   "params": [
     {
       "key": "path",
       "label": "目录路径",
       "type": "directory",
-      "required": true,
-      "placeholder": "/path/to/project"
+      "required": false,
+      "placeholder": "/path/to/project 或相对路径（留空继承上游目录）"
     }
   ],
-  "command": "test -d {{shell:params.path}} && cd {{shell:params.path}} && pwd && ls -la | head -n 20"
+  "command": "TARGET_DIR={{shell:params.path || shell:context.cwd}}; if [ -z \"$TARGET_DIR\" ]; then echo '错误：请填写目录路径，或将其挂在提供工作目录的上游节点之下' >&2; exit 2; fi; case \"$TARGET_DIR\" in '~') TARGET_DIR=\"$HOME\" ;; '~/'*) TARGET_DIR=\"$HOME/${TARGET_DIR#~/}\" ;; esac; if [ ! -d \"$TARGET_DIR\" ]; then echo \"错误：目录不存在: $TARGET_DIR\" >&2; exit 1; fi; cd \"$TARGET_DIR\" && RESOLVED_CWD=\"$(pwd)\" && ls -la | head -n 20 && node -e 'console.log(JSON.stringify({cwd:process.argv[1]}))' \"$RESOLVED_CWD\""
 }

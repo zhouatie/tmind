@@ -543,6 +543,15 @@ export class ExecutionEngine extends EventEmitter {
 
     const liveStates = this.getWorkflowStates(doc.id, runId);
     delete liveStates[node.id];
+    const parentContext = resolveNodeContext(
+      effectiveDoc,
+      node.id,
+      toolsById,
+      false,
+      liveStates,
+      effectiveInputs,
+      options.baseContext
+    );
     const context = resolveNodeContext(
       effectiveDoc,
       node.id,
@@ -571,7 +580,7 @@ export class ExecutionEngine extends EventEmitter {
           ? renderTemplate(v, {
               params: {},
               inputs: effectiveInputs,
-              context,
+              context: parentContext,
               parent: parentScope,
               node: nodeScope,
             })
@@ -590,12 +599,17 @@ export class ExecutionEngine extends EventEmitter {
     const command = renderTemplate(manifest.command, {
       params: mergedParams,
       inputs: effectiveInputs,
-      context,
+      context: parentContext,
       parent: parentScope,
       node: nodeScope,
     });
 
-    const cwd = context.cwd && fs.existsSync(context.cwd) ? context.cwd : process.cwd();
+    const cwd =
+      parentContext.cwd && fs.existsSync(parentContext.cwd)
+        ? parentContext.cwd
+        : context.cwd && fs.existsSync(context.cwd)
+          ? context.cwd
+          : process.cwd();
     const initialResolvedTitle = computeNodeTitle(
       manifest,
       mergedParams,
@@ -617,7 +631,7 @@ export class ExecutionEngine extends EventEmitter {
       contextFile,
       mergedParams,
       inputs: effectiveInputs,
-      baseContext: context,
+      baseContext: parentContext,
       parentOutputFile: parentState?.outputFile || '',
       initialOutput: '',
       initialResolvedTitle,

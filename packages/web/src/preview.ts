@@ -71,11 +71,20 @@ export function renderCommandPreview(
     inputsMap[field.key] = str.trim() ? str : `<${field.label || field.key}>`;
   }
 
-  const resolveInputTokens = (raw: string): string =>
-    raw.replace(/\{\{\s*inputs\.([^}]+?)\s*\}\}/g, (_m, key: string) => {
-      const k = key.trim();
-      return inputsMap[k] ?? `<${k}>`;
-    });
+  const resolveParamTokens = (raw: string): string =>
+    raw
+      .replace(/\{\{\s*inputs\.([^}]+?)\s*\}\}/g, (_m, key: string) => {
+        const k = key.trim();
+        return inputsMap[k] ?? `<${k}>`;
+      })
+      .replace(/\{\{\s*context\.([^}]+?)\s*\}\}/g, (_m, key: string) => {
+        const k = key.trim();
+        const val = context[k];
+        if (val && val.trim()) {
+          return val.trim();
+        }
+        return k === 'cwd' ? '<上游目录>' : `<${k}>`;
+      });
 
   const paramsMap: Record<string, string> = {};
   for (const field of manifest.params || []) {
@@ -87,7 +96,7 @@ export function renderCommandPreview(
           ? rawVal
             ? 'true'
             : ''
-          : resolveInputTokens(String(rawVal));
+          : resolveParamTokens(String(rawVal));
 
     if (str.trim()) {
       paramsMap[field.key] = str;

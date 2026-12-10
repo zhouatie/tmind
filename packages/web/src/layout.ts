@@ -2,6 +2,7 @@ import { hierarchy, type HierarchyNode } from 'd3-hierarchy';
 import type { Edge, Node } from '@xyflow/react';
 import { summarizeHiddenSubtree } from './node-collapse';
 import { resolveNodeDisplay } from './node-display';
+import { resolveContextCwdClient } from './directory-path';
 import type {
   InstalledTool,
   NodeRunStatus,
@@ -718,11 +719,16 @@ export function resolveClientNodeContext(
   for (const node of chain) {
     if (node.kind !== 'tool' || !node.toolId) continue;
 
+    const parentCwd = context.cwd;
+    const parentSnapshot = { ...context };
+    const ownResolvedKeys = new Set<string>();
+
     if (!isRunMode && node.resolvedContext) {
       for (const [k, v] of Object.entries(node.resolvedContext)) {
         if (typeof v === 'string' && v.trim()) {
           context[k] = v.trim();
           capabilities.add(k);
+          ownResolvedKeys.add(k);
         }
       }
     }
@@ -733,36 +739,101 @@ export function resolveClientNodeContext(
         if (typeof v === 'string' && v.trim()) {
           context[k] = v.trim();
           capabilities.add(k);
+          ownResolvedKeys.add(k);
         }
       }
     }
 
     const manifest = toolsById.get(node.toolId);
     if (!manifest?.provides) continue;
-    for (const [key, tpl] of Object.entries(manifest.provides)) {
-      if (/\{\{[^}]*(?:^|[\s:|])output\./.test(tpl)) {
-        capabilities.add(key);
-        continue;
+
+    const resolveStaticParam = (pKey: string): string => {
+      const val = node.params[pKey];
+      if (val === undefined || val === null) return '';
+      if (typeof val !== 'string') return String(val);
+      let out = val;
+      if (/\{\{[^}]*inputs\./.test(out)) {
+        out = out.replace(/\{\{\s*inputs\.([^}]+?)\s*\}\}/g, (match, iKey: string) => {
+          const iv = inputs?.[iKey.trim()];
+          if (iv !== undefined && iv !== null) {
+            const s = String(iv).trim();
+            if (s) return s;
+          }
+          return match;
+        });
       }
-      if (/\{\{[^}]*(?:^|[\s:|])inputs\./.test(tpl)) {
+      if (/\{\{[^}]*context\./.test(out)) {
+        out = out.replace(/\{\{\s*context\.([^}]+?)\s*\}\}/g, (match, cKey: string) => {
+          const cv = parentSnapshot[cKey.trim()];
+          return cv && cv.trim() ? cv.trim() : match;
+        });
+      }
+      return out;
+    };
+
+    const evalProvideCandidate = (rawCandidate: string, key: string): string => {
+      const trimmed = rawCandidate.trim();
+      if (
+        (trimmed.startsWith("'") && trimmed.endsWith("'")) ||
+        (trimmed.startsWith('"') && trimmed.endsWith('"'))
+      ) {
+        return trimmed.slice(1, -1);
+      }
+      const colonIdx = trimmed.indexOf(':');
+      const keyExpr = colonIdx > 0 ? trimmed.slice(colonIdx + 1).trim() : trimmed;
+      if (keyExpr.startsWith('output.')) {
+        return '';
+      }
+      if (keyExpr.startsWith('params.')) {
+        const pKey = keyExpr.slice('params.'.length).trim();
+        const rawVal = node.params[pKey];
+        if (typeof rawVal === 'string' && /\{\{[^}]*inputs\./.test(rawVal)) {
+          capabilities.add(key);
+        }
+        return resolveStaticParam(pKey);
+      }
+      if (keyExpr.startsWith('inputs.')) {
+        capabilities.add(key);
+        const iv = inputs?.[keyExpr.slice('inputs.'.length).trim()];
+        return iv === undefined || iv === null ? '' : String(iv);
+      }
+      if (keyExpr.startsWith('context.')) {
+        const cKey = keyExpr.slice('context.'.length).trim();
+        return context[cKey] ?? '';
+      }
+      return '';
+    };
+
+    for (const [key, tpl] of Object.entries(manifest.provides)) {
+      const hasOutput = /\{\{(?:[^}]*[\s:|])?output\./.test(tpl);
+      if (hasOutput) {
+        capabilities.add(key);
+        if (ownResolvedKeys.has(key)) {
+          continue;
+        }
+      }
+      if (/\{\{(?:[^}]*[\s:|])?inputs\./.test(tpl)) {
         capabilities.add(key);
       }
       const rendered = tpl
-        .replace(/\{\{\s*(params|inputs)\.([^}]+?)\s*\}\}/g, (_m, root: string, pKey: string) => {
-          const val = root === 'inputs' ? inputs?.[pKey.trim()] : node.params[pKey.trim()];
-          if (typeof val === 'string' && /\{\{[^}]*inputs\./.test(val)) {
-            capabilities.add(key);
-            return val.replace(/\{\{\s*inputs\.([^}]+?)\s*\}\}/g, (_im, iKey: string) => {
-              const iv = inputs?.[iKey.trim()];
-              return iv === undefined || iv === null ? '' : String(iv);
-            });
+        .replace(/\{\{\s*([^}]+?)\s*\}\}/g, (_m, rawExpr: string) => {
+          const candidates = rawExpr.split('||');
+          for (const candidate of candidates) {
+            const val = evalProvideCandidate(candidate, key);
+            if (val.trim()) {
+              return val;
+            }
           }
-          return val === undefined || val === null ? '' : String(val);
+          return '';
         })
         .trim();
       if (rendered) {
-        context[key] = rendered;
-        capabilities.add(key);
+        const finalValue =
+          key === 'cwd' ? resolveContextCwdClient(rendered, parentCwd) : rendered;
+        if (finalValue) {
+          context[key] = finalValue;
+          capabilities.add(key);
+        }
       }
     }
   }
