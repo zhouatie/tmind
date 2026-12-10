@@ -40,6 +40,7 @@ textarea,
 select {
   font-family: inherit;
   font-size: 13px;
+  line-height: inherit;
   color: var(--text-primary);
 }
 
@@ -281,6 +282,7 @@ button {
   border-radius: 8px;
   font-size: 13px;
   font-weight: 400;
+  line-height: 20px;
   color: var(--text-primary);
   text-align: left;
   flex-shrink: 0;
@@ -372,6 +374,7 @@ button {
   color: var(--text-primary);
   font-size: 13px;
   font-weight: 500;
+  line-height: 20px;
   white-space: nowrap;
   flex-shrink: 0;
   transition: background-color 140ms ease, color 140ms ease;
@@ -442,6 +445,7 @@ button {
   color: #ffffff;
   font-size: 13px;
   font-weight: 500;
+  line-height: 20px;
   white-space: nowrap;
   flex-shrink: 0;
   transition: background-color 140ms ease;
@@ -468,6 +472,7 @@ button {
   color: #ffffff;
   font-size: 13px;
   font-weight: 500;
+  line-height: 20px;
   white-space: nowrap;
   flex-shrink: 0;
   transition: background-color 140ms ease;
@@ -1262,6 +1267,7 @@ button {
   border-radius: 8px;
   font-size: 13px;
   font-weight: 500;
+  line-height: 20px;
   color: var(--text-primary);
   text-align: left;
   flex-shrink: 0;
@@ -1344,6 +1350,7 @@ button {
   border-radius: 8px;
   font-size: 13px;
   font-weight: 500;
+  line-height: 20px;
   color: var(--text-primary);
   text-align: left;
   transition: background-color 100ms ease;
