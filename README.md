@@ -110,7 +110,7 @@ node packages/cli/dist/index.js
 
 ### 内置插件
 
-仓库根目录 `plugins/` 提供 9 个通用内置插件（与核心解耦，用 `tmind tool install ./plugins` 安装）：
+仓库根目录 `plugins/` 提供通用内置插件（与核心解耦，用 `tmind tool install ./plugins` 安装）：
 
 | 插件 | 分类 | 模式 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -121,6 +121,8 @@ node packages/cli/dist/index.js
 | `git-push` | 工作区 | oneshot | 通过独立 CLI 将本地分支推送到远程仓库，支持自动建立上游跟踪、安全强推（`--force-with-lease`）、推送标签、无新提交跳过与演练模式，向下提供 `cwd`、`branch`、`repoRoot`、`commit`、`remote`、`remoteBranch` |
 | `shell-command` | 开发 | oneshot | 执行任意 Shell 命令 |
 | `node-service` | 开发 | daemon | 在 `cwd` 中启动 Node 服务 |
+| `midscene` | 测试 | oneshot | 通过独立 CLI 封装 Midscene.js 通用视觉 AI 自动化测试（Web / Android / iOS），支持已有 YAML/配置执行、自然语言快速测试、AI 生成 YAML、全局视觉模型配置弹窗与可视化 HTML 报告收集 |
+| `agent-cli` | AI | config | 统一配置强推理（coding）、均衡（balanced）、轻量（fast）三档全局 Agent 模型与推理强度 |
 | `t3-thread` | AI | oneshot | 在 `cwd` 中启动 t3 开发任务 |
 | `t3-session` | AI | oneshot | 创建并关联 T3 Code 对话线程（支持暂停流水线，打开 T3 进行人工对话开发后再继续下游） |
 

@@ -1,0 +1,15 @@
+{
+  "name": "midscene-cli",
+  "version": "0.1.0",
+  "description": "Standalone CLI wrapper for Midscene.js visual UI automation (Web / Android / iOS), supporting YAML suites, natural-language quick tests, AI YAML generation, and centralized VLM config.",
+  "type": "module",
+  "bin": {
+    "midscene-cli": "./bin/midscene-cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

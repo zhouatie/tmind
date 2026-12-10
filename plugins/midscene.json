@@ -1,0 +1,556 @@
+{
+  "id": "midscene",
+  "name": "Midscene 自动化测试",
+  "description": "基于 Midscene.js 的通用视觉 AI UI 自动化测试插件，支持 Web / Android / iOS 的 YAML 套件执行、自然语言快速测试与 AI 用例生成，并产出可视化 HTML 报告",
+  "category": "测试",
+  "icon": "checklist",
+  "mode": "oneshot",
+  "applicableParents": ["root", "*"],
+  "provides": {
+    "cwd": "{{output.json.cwd}}",
+    "treeViewFile": "{{output.json.treeViewFile || output.context.treeViewFile}}",
+    "midsceneStatus": "{{output.json.status}}",
+    "midsceneReportPath": "{{output.json.reportPath}}",
+    "midsceneRunDir": "{{output.json.runDir}}",
+    "midsceneYamlPath": "{{output.json.yamlPath}}",
+    "midscenePlatform": "{{output.json.platform}}",
+    "midsceneDevice": "{{output.json.device}}"
+  },
+  "treeViewFile": "{{output.json.treeViewFile || output.context.treeViewFile || context.treeViewFile}}",
+  "treeViewSelectable": true,
+  "titleTemplate": "{{output.json.summary || params.taskName || params.files || params.url || params.app || 'Midscene 自动化测试'}}",
+  "params": [
+    {
+      "key": "mode",
+      "label": "执行模式",
+      "type": "select",
+      "required": false,
+      "default": "quick",
+      "options": [
+        {
+          "label": "自然语言快速测试（自动生成 YAML 并执行）",
+          "value": "quick"
+        },
+        {
+          "label": "运行已有 YAML / 配置文件",
+          "value": "yaml"
+        },
+        {
+          "label": "AI 生成 YAML 并执行（结合上游用例/需求）",
+          "value": "ai-gen"
+        }
+      ]
+    },
+    {
+      "key": "platform",
+      "label": "目标平台",
+      "type": "select",
+      "required": false,
+      "default": "web",
+      "options": [
+        {
+          "label": "Web（浏览器）",
+          "value": "web"
+        },
+        {
+          "label": "Android（ADB 真机 / 模拟器）",
+          "value": "android"
+        },
+        {
+          "label": "iOS（WebDriverAgent）",
+          "value": "ios"
+        }
+      ]
+    },
+    {
+      "key": "files",
+      "label": "YAML 文件 / Glob",
+      "type": "text",
+      "required": false,
+      "placeholder": "如 ./e2e/smoke.yaml 或 ./e2e/**/*.yaml（留空可自动读取 midscene.config.ts）",
+      "visibleWhen": {
+        "field": "mode",
+        "equals": "yaml"
+      }
+    },
+    {
+      "key": "configFile",
+      "label": "Midscene 配置文件",
+      "type": "file",
+      "required": false,
+      "placeholder": "可选：指定 midscene.config.ts 或 config.yaml",
+      "visibleWhen": {
+        "field": "mode",
+        "equals": "yaml"
+      }
+    },
+    {
+      "key": "url",
+      "label": "目标页面 URL",
+      "type": "text",
+      "required": true,
+      "placeholder": "如 http://127.0.0.1:3468 或 https://example.com",
+      "visibleWhen": [
+        {
+          "field": "mode",
+          "in": ["quick", "ai-gen"]
+        },
+        {
+          "field": "platform",
+          "equals": "web"
+        }
+      ]
+    },
+    {
+      "key": "app",
+      "label": "应用包名 / Bundle ID",
+      "type": "text",
+      "required": false,
+      "placeholder": "Android 如 com.example.app；iOS 如 com.example.ios（留空直接操作当前屏幕）",
+      "visibleWhen": [
+        {
+          "field": "mode",
+          "in": ["quick", "ai-gen"]
+        },
+        {
+          "field": "platform",
+          "in": ["android", "ios"]
+        }
+      ]
+    },
+    {
+      "key": "device",
+      "label": "Android 设备（ADB）",
+      "type": "select",
+      "required": false,
+      "default": "",
+      "optionsCommand": "midscene-cli devices --format options --include-auto",
+      "options": [
+        {
+          "label": "自动选择（首个在线设备）",
+          "value": ""
+        }
+      ],
+      "visibleWhen": {
+        "field": "platform",
+        "equals": "android"
+      }
+    },
+    {
+      "key": "iosUdid",
+      "label": "iOS 设备 UDID",
+      "type": "text",
+      "required": false,
+      "placeholder": "可选：指定 iOS 设备或模拟器 UDID",
+      "visibleWhen": {
+        "field": "platform",
+        "equals": "ios"
+      }
+    },
+    {
+      "key": "steps",
+      "label": "测试步骤（自然语言）",
+      "type": "textarea",
+      "required": false,
+      "placeholder": "每行一条自然语言步骤（留空时自动承接上游节点输出）；支持前缀 assert: / wait: / tap: / query: / sleep:",
+      "visibleWhen": {
+        "field": "mode",
+        "in": ["quick", "ai-gen"]
+      }
+    },
+    {
+      "key": "assertText",
+      "label": "视觉断言（可选）",
+      "type": "textarea",
+      "required": false,
+      "placeholder": "每行一条视觉校验条件，自动作为 aiAssert 追加到末尾，如：页面主标题为「工作台」且无报错弹窗",
+      "visibleWhen": {
+        "field": "mode",
+        "in": ["quick", "ai-gen"]
+      }
+    },
+    {
+      "key": "taskName",
+      "label": "用例名称",
+      "type": "text",
+      "required": false,
+      "placeholder": "可选：用于节点标题与生成 YAML 的 task name",
+      "advanced": true
+    },
+    {
+      "key": "saveYaml",
+      "label": "保存生成的 YAML 到",
+      "type": "text",
+      "required": false,
+      "placeholder": "可选：相对工作目录路径，如 ./e2e/smoke.yaml（便于纳入版本控制复跑）",
+      "advanced": true,
+      "visibleWhen": {
+        "field": "mode",
+        "in": ["quick", "ai-gen"]
+      }
+    },
+    {
+      "key": "headed",
+      "label": "有头模式（显示浏览器窗口）",
+      "type": "boolean",
+      "required": false,
+      "default": false,
+      "advanced": true,
+      "visibleWhen": {
+        "field": "platform",
+        "equals": "web"
+      }
+    },
+    {
+      "key": "viewport",
+      "label": "视口尺寸",
+      "type": "text",
+      "required": false,
+      "placeholder": "如 1440x900（留空使用默认）",
+      "advanced": true,
+      "visibleWhen": [
+        {
+          "field": "platform",
+          "equals": "web"
+        },
+        {
+          "field": "mode",
+          "in": ["quick", "ai-gen"]
+        }
+      ]
+    },
+    {
+      "key": "cache",
+      "label": "启用定位缓存（加速回放）",
+      "type": "boolean",
+      "required": false,
+      "default": true,
+      "advanced": true
+    },
+    {
+      "key": "cacheId",
+      "label": "缓存 ID（可选）",
+      "type": "text",
+      "required": false,
+      "placeholder": "可选：自定义缓存分组标识，便于固定用例复用缓存",
+      "advanced": true,
+      "visibleWhen": {
+        "field": "mode",
+        "in": ["quick", "ai-gen"]
+      }
+    },
+    {
+      "key": "openReport",
+      "label": "完成后自动打开 HTML 报告",
+      "type": "boolean",
+      "required": false,
+      "default": false,
+      "advanced": true
+    },
+    {
+      "key": "runner",
+      "label": "执行器类型",
+      "type": "select",
+      "required": false,
+      "default": "auto",
+      "advanced": true,
+      "visibleWhen": {
+        "field": "mode",
+        "equals": "yaml"
+      },
+      "options": [
+        {
+          "label": "自动识别（auto）",
+          "value": "auto"
+        },
+        {
+          "label": "midscene（经典 tasks/flow YAML）",
+          "value": "midscene"
+        },
+        {
+          "label": "midscene-test（新版 cases/steps 套件）",
+          "value": "midscene-test"
+        }
+      ]
+    },
+    {
+      "key": "project",
+      "label": "Project 名称（midscene-test）",
+      "type": "text",
+      "required": false,
+      "placeholder": "可选：指定 midscene.config.ts 中的 project",
+      "advanced": true,
+      "visibleWhen": {
+        "field": "mode",
+        "equals": "yaml"
+      }
+    },
+    {
+      "key": "concurrent",
+      "label": "并发数",
+      "type": "number",
+      "required": false,
+      "placeholder": "默认 1（串行）",
+      "advanced": true,
+      "visibleWhen": {
+        "field": "mode",
+        "equals": "yaml"
+      }
+    },
+    {
+      "key": "continueOnError",
+      "label": "出错时继续执行后续文件",
+      "type": "boolean",
+      "required": false,
+      "default": false,
+      "advanced": true,
+      "visibleWhen": {
+        "field": "mode",
+        "equals": "yaml"
+      }
+    },
+    {
+      "key": "wdaHost",
+      "label": "iOS WDA Host",
+      "type": "text",
+      "required": false,
+      "placeholder": "默认 localhost",
+      "advanced": true,
+      "visibleWhen": {
+        "field": "platform",
+        "equals": "ios"
+      }
+    },
+    {
+      "key": "wdaPort",
+      "label": "iOS WDA Port",
+      "type": "number",
+      "required": false,
+      "placeholder": "默认 8100",
+      "advanced": true,
+      "visibleWhen": {
+        "field": "platform",
+        "equals": "ios"
+      }
+    },
+    {
+      "key": "aiProvider",
+      "label": "YAML 生成 AI 后端",
+      "type": "select",
+      "required": false,
+      "default": "agent",
+      "advanced": true,
+      "visibleWhen": {
+        "field": "mode",
+        "equals": "ai-gen"
+      },
+      "options": [
+        {
+          "label": "统一 Agent（agent-cli）",
+          "value": "agent"
+        },
+        {
+          "label": "T3 Code",
+          "value": "t3"
+        },
+        {
+          "label": "Claude Code",
+          "value": "claude"
+        },
+        {
+          "label": "Codex",
+          "value": "codex"
+        },
+        {
+          "label": "自定义命令",
+          "value": "custom"
+        }
+      ]
+    },
+    {
+      "key": "aiProfile",
+      "label": "Agent 模型档位",
+      "type": "select",
+      "required": false,
+      "default": "",
+      "advanced": true,
+      "optionsCommand": "agent-cli profiles --format options --caller midscene",
+      "options": [
+        {
+          "label": "默认（balanced）",
+          "value": ""
+        },
+        {
+          "label": "均衡（balanced）",
+          "value": "balanced"
+        },
+        {
+          "label": "强推理（coding）",
+          "value": "coding"
+        },
+        {
+          "label": "轻量快速（fast）",
+          "value": "fast"
+        }
+      ],
+      "visibleWhen": [
+        {
+          "field": "mode",
+          "equals": "ai-gen"
+        },
+        {
+          "field": "aiProvider",
+          "notEquals": "custom"
+        }
+      ]
+    },
+    {
+      "key": "aiCmd",
+      "label": "自定义 AI 生成命令",
+      "type": "text",
+      "required": true,
+      "placeholder": "stdout 输出合法 Midscene YAML（支持 MIDSCENE_AI_PROMPT 环境变量）",
+      "advanced": true,
+      "visibleWhen": [
+        {
+          "field": "mode",
+          "equals": "ai-gen"
+        },
+        {
+          "field": "aiProvider",
+          "equals": "custom"
+        }
+      ]
+    },
+    {
+      "key": "runDir",
+      "label": "产物与报告目录（MIDSCENE_RUN_DIR）",
+      "type": "directory",
+      "required": false,
+      "placeholder": "留空默认 <cwd>/midscene_run",
+      "advanced": true
+    },
+    {
+      "key": "cwd",
+      "label": "工作目录",
+      "type": "directory",
+      "required": false,
+      "placeholder": "留空继承上游 cwd",
+      "advanced": true
+    },
+    {
+      "key": "dryRun",
+      "label": "仅预演（生成 YAML 与命令，不执行）",
+      "type": "boolean",
+      "required": false,
+      "default": false,
+      "advanced": true
+    }
+  ],
+  "command": "WORK_DIR={{shell:params.cwd || shell:context.cwd}}; [ -n \"$WORK_DIR\" ] || WORK_DIR=\"$PWD\"; MODE={{shell:params.mode}}; [ -n \"$MODE\" ] || MODE=quick; PLATFORM={{shell:params.platform}}; [ -n \"$PLATFORM\" ] || PLATFORM=web; set -- run --cwd \"$WORK_DIR\" --mode \"$MODE\" --platform \"$PLATFORM\"; if [ -n {{shell:context.treeViewFile}} ]; then set -- \"$@\" --tree-file {{shell:context.treeViewFile}}; fi; if [ -n {{shell:params.files}} ]; then set -- \"$@\" --files {{shell:params.files}}; fi; if [ -n {{shell:params.configFile}} ]; then set -- \"$@\" --config {{shell:params.configFile}}; fi; if [ -n {{shell:params.project}} ]; then set -- \"$@\" --project {{shell:params.project}}; fi; if [ -n {{shell:params.runner}} ]; then set -- \"$@\" --runner {{shell:params.runner}}; fi; if [ -n {{shell:params.url}} ]; then set -- \"$@\" --url {{shell:params.url}}; fi; if [ -n {{shell:params.app}} ]; then set -- \"$@\" --app {{shell:params.app}}; fi; if [ \"$PLATFORM\" = \"android\" ] && [ -n {{shell:params.device}} ]; then set -- \"$@\" --device {{shell:params.device}}; fi; if [ \"$PLATFORM\" = \"ios\" ] && [ -n {{shell:params.iosUdid}} ]; then set -- \"$@\" --device {{shell:params.iosUdid}}; fi; if [ -n {{shell:params.wdaHost}} ]; then set -- \"$@\" --wda-host {{shell:params.wdaHost}}; fi; if [ -n {{shell:params.wdaPort}} ]; then set -- \"$@\" --wda-port {{shell:params.wdaPort}}; fi; if [ -n {{shell:params.viewport}} ]; then set -- \"$@\" --viewport {{shell:params.viewport}}; fi; if [ -n {{shell:params.taskName}} ]; then set -- \"$@\" --task-name {{shell:params.taskName}}; fi; if [ -n {{shell:params.steps}} ]; then set -- \"$@\" --steps {{shell:params.steps}}; fi; if [ -n {{shell:params.assertText}} ]; then set -- \"$@\" --assert {{shell:params.assertText}}; fi; if [ -n {{shell:params.saveYaml}} ]; then set -- \"$@\" --save-yaml {{shell:params.saveYaml}}; fi; if [ -s {{shell:parent.outputFile}} ]; then set -- \"$@\" --parent-output-file {{shell:parent.outputFile}}; fi; if [ -n {{shell:params.aiProvider}} ]; then set -- \"$@\" --ai-provider {{shell:params.aiProvider}}; fi; if [ -n {{shell:params.aiProfile}} ]; then set -- \"$@\" --ai-profile {{shell:params.aiProfile}}; fi; if [ -n {{shell:params.aiCmd}} ]; then set -- \"$@\" --ai-cmd {{shell:params.aiCmd}}; fi; if [ {{shell:params.headed}} = \"true\" ]; then set -- \"$@\" --headed; fi; if [ -n {{shell:params.concurrent}} ]; then set -- \"$@\" --concurrent {{shell:params.concurrent}}; fi; if [ {{shell:params.continueOnError}} = \"true\" ]; then set -- \"$@\" --continue-on-error; fi; if [ {{shell:params.cache}} = \"false\" ]; then set -- \"$@\" --no-cache; else set -- \"$@\" --cache; fi; if [ -n {{shell:params.cacheId}} ]; then set -- \"$@\" --cache-id {{shell:params.cacheId}}; fi; if [ -n {{shell:params.runDir}} ]; then set -- \"$@\" --run-dir {{shell:params.runDir}}; fi; if [ {{shell:params.openReport}} = \"true\" ]; then set -- \"$@\" --open-report; fi; if [ {{shell:params.dryRun}} = \"true\" ]; then set -- \"$@\" --dry-run; fi; midscene-cli \"$@\"",
+  "checkCommand": "which midscene-cli",
+  "installCommand": "if [ -d ./plugins/tools/midscene-cli ]; then npm install -g ./plugins/tools/midscene-cli && (which midscene >/dev/null 2>&1 || npm install -g @midscene/cli); else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/midscene-cli && npm install -g @midscene/cli' >&2; exit 1; fi",
+  "configure": {
+    "title": "Midscene 视觉模型与默认配置",
+    "readCommand": "midscene-cli config read-form",
+    "saveCommand": "midscene-cli config write-form --model-base-url {{shell:params.modelBaseUrl}} --model-api-key {{shell:params.modelApiKey}} --model-name {{shell:params.modelName}} --model-family {{shell:params.modelFamily}} --default-runner {{shell:params.defaultRunner}} --default-headed {{shell:params.defaultHeaded}} --default-cache {{shell:params.defaultCache}} --default-open-report {{shell:params.defaultOpenReport}} --extra-env {{shell:params.extraEnv}}",
+    "params": [
+      {
+        "key": "modelBaseUrl",
+        "label": "模型 Base URL（MIDSCENE_MODEL_BASE_URL）",
+        "type": "text",
+        "placeholder": "如 https://dashscope.aliyuncs.com/compatible-mode/v1 或公司内网 OpenAI 兼容网关"
+      },
+      {
+        "key": "modelApiKey",
+        "label": "模型 API Key（MIDSCENE_MODEL_API_KEY）",
+        "type": "text",
+        "placeholder": "保存在 ~/.config/midscene-cli/config.json（权限 600）；也可留空改由项目 .env / 环境变量提供"
+      },
+      {
+        "key": "modelName",
+        "label": "视觉模型名（MIDSCENE_MODEL_NAME）",
+        "type": "text",
+        "placeholder": "如 qwen3-vl-plus / doubao-seed-1-6-vision / gemini-2.5-flash"
+      },
+      {
+        "key": "modelFamily",
+        "label": "模型家族（MIDSCENE_MODEL_FAMILY）",
+        "type": "select",
+        "default": "",
+        "options": [
+          {
+            "label": "留空（自动 / 默认）",
+            "value": ""
+          },
+          {
+            "label": "qwen3-vl",
+            "value": "qwen3-vl"
+          },
+          {
+            "label": "qwen2.5-vl",
+            "value": "qwen2.5-vl"
+          },
+          {
+            "label": "doubao-seed",
+            "value": "doubao-seed"
+          },
+          {
+            "label": "gemini",
+            "value": "gemini"
+          },
+          {
+            "label": "vlm-ui-tars",
+            "value": "vlm-ui-tars"
+          }
+        ]
+      },
+      {
+        "key": "defaultCache",
+        "label": "默认启用定位缓存",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "defaultHeaded",
+        "label": "默认 Web 有头模式",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "defaultOpenReport",
+        "label": "完成后默认自动打开 HTML 报告",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "defaultRunner",
+        "label": "默认执行器",
+        "type": "select",
+        "default": "auto",
+        "advanced": true,
+        "options": [
+          {
+            "label": "自动识别（auto）",
+            "value": "auto"
+          },
+          {
+            "label": "midscene",
+            "value": "midscene"
+          },
+          {
+            "label": "midscene-test",
+            "value": "midscene-test"
+          }
+        ]
+      },
+      {
+        "key": "extraEnv",
+        "label": "附加环境变量（每行 KEY=VALUE）",
+        "type": "textarea",
+        "placeholder": "可选：如 MIDSCENE_PLANNING_MODEL_NAME=... 或 HTTP_PROXY=...",
+        "advanced": true
+      }
+    ]
+  }
+}
