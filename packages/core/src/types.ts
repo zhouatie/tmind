@@ -69,6 +69,11 @@ export interface ToolManifest {
   applicableParents?: string[];
   provides?: Record<string, string>;
   externalUrl?: string;
+  treeViewFile?: string;
+  treeViewSelectable?: boolean;
+  treeViewEditable?: boolean;
+  treeViewSyncCommand?: string;
+  treeViewSyncLabel?: string;
   titleTemplate?: string;
   params?: ToolParamField[];
   command: string;
@@ -165,6 +170,7 @@ export interface NodeRuntimeState {
   logFile?: string;
   resolvedTitle?: string;
   externalUrl?: string;
+  treeViewFile?: string;
   resolvedContext?: Record<string, string>;
   error?: string;
   cleanupStatus?: NodeCleanupStatus;
@@ -180,6 +186,53 @@ export interface NodeLogEvent {
   stream: 'stdout' | 'stderr' | 'system';
   chunk: string;
   timestamp: string;
+}
+
+export type TreeViewNodeStatus =
+  | 'pending'
+  | 'running'
+  | 'passed'
+  | 'failed'
+  | 'blocked'
+  | 'skipped';
+
+export interface TreeViewNode {
+  id: string;
+  title: string;
+  kind?: string;
+  description?: string;
+  status?: TreeViewNodeStatus;
+  enabled?: boolean;
+  durationMs?: number;
+  startedAt?: string;
+  finishedAt?: string;
+  error?: string;
+  note?: string;
+  screenshotPath?: string;
+  reportPath?: string;
+  logSnippet?: string;
+  meta?: Record<string, unknown>;
+  children?: TreeViewNode[];
+}
+
+export interface TreeViewDocument {
+  version: 1;
+  title: string;
+  subtitle?: string;
+  updatedAt?: string;
+  externalUrl?: string;
+  root: TreeViewNode;
+}
+
+export interface TreeViewStats {
+  totalLeaves: number;
+  enabledLeaves: number;
+  passed: number;
+  failed: number;
+  blocked: number;
+  running: number;
+  pending: number;
+  skipped: number;
 }
 
 export interface WorkflowRun {

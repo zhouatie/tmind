@@ -19,21 +19,28 @@ import {
   buildStandaloneWorkflowDoc,
   collectSubtreeIds,
   collectSubtreesIds,
+  collectTreeReferencedAssets,
+  collectTreeReferencedReports,
   computeNodeTitle,
   computeRunStatus,
   computeToolRunStatus,
   countCleanableStates,
   createId,
   ensureDir,
+  extractTreeViewFile,
   getUploadsDir,
   hasAncestorUsingInputs,
   hasDynamicTemplatePlaceholder,
   instantiatePastedSubtrees,
+  mutateTreeViewNode,
   parseOutputJson,
+  readTreeViewFile,
   resolveNodeContext,
+  resolveWorkflowInputs,
   sanitizeParameterizedBlueprintNodes,
   toRunSummary,
   toToolRunSummary,
+  updateTreeViewSelection,
   type ClipboardNodeInput,
   type GlobalRunItem,
   type NodeLogEvent,
@@ -41,6 +48,7 @@ import {
   type RunStatus,
   type RunWorkflowResult,
   type TemplateOutputScope,
+  type ToolManifest,
   type ToolParamField,
   type ToolRun,
   type WorkflowNode,
@@ -461,8 +469,204 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     broadcast({ type: 'workflow:updated', payload: { workflowId: saved.id } });
   };
 
+  const treeWatchers = new Map<
+    string,
+    { watcher: fs.FSWatcher; timer: ReturnType<typeof setTimeout> | null }
+  >();
+
+  const broadcastTreeUpdate = (filePath: string) => {
+    const resolvedPath = path.resolve(filePath);
+    const { exists, tree, stats } = readTreeViewFile(resolvedPath);
+    if (!exists || !tree) return;
+    broadcast({
+      type: 'tree:updated',
+      payload: {
+        filePath: resolvedPath,
+        tree,
+        stats,
+      },
+    });
+  };
+
+  const ensureTreeFileWatched = (filePath?: string) => {
+    if (!filePath || !filePath.trim()) return;
+    const resolvedPath = path.resolve(filePath.trim());
+    if (treeWatchers.has(resolvedPath)) return;
+    const dir = path.dirname(resolvedPath);
+    const base = path.basename(resolvedPath);
+    if (!fs.existsSync(dir)) return;
+    try {
+      const watcher = fs.watch(dir, (_eventType, filename) => {
+        if (filename && String(filename) !== base) return;
+        const entry = treeWatchers.get(resolvedPath);
+        if (!entry) return;
+        if (entry.timer) clearTimeout(entry.timer);
+        entry.timer = setTimeout(() => {
+          entry.timer = null;
+          broadcastTreeUpdate(resolvedPath);
+        }, 120);
+      });
+      watcher.on('error', () => {
+        const entry = treeWatchers.get(resolvedPath);
+        if (entry?.timer) clearTimeout(entry.timer);
+        treeWatchers.delete(resolvedPath);
+        try {
+          watcher.close();
+        } catch {
+          // Ignore watcher close errors
+        }
+      });
+      treeWatchers.set(resolvedPath, { watcher, timer: null });
+    } catch {
+      // Ignore watch setup errors on unsupported filesystems
+    }
+  };
+
+  const closeAllTreeWatchers = () => {
+    for (const entry of treeWatchers.values()) {
+      if (entry.timer) clearTimeout(entry.timer);
+      try {
+        entry.watcher.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
+    treeWatchers.clear();
+  };
+
+  interface ResolvedTreeViewMeta {
+    filePath: string;
+    manifest?: ToolManifest;
+    node?: WorkflowNode;
+    params: Record<string, unknown>;
+    context: Record<string, string>;
+    inputs: Record<string, unknown>;
+    cwd: string;
+  }
+
+  const resolveNodeTreeViewMeta = async (
+    workflowId: string,
+    nodeId: string,
+    runId?: string
+  ): Promise<ResolvedTreeViewMeta | undefined> => {
+    if (workflowId === STANDALONE_WORKFLOW_ID && runId) {
+      engine.refreshActiveNodeContext(STANDALONE_WORKFLOW_ID, STANDALONE_NODE_ID, runId);
+      const tr = getOrLoadToolRun(runId);
+      const live = engine.getNodeState(STANDALONE_WORKFLOW_ID, STANDALONE_NODE_ID, runId);
+      const file =
+        live?.treeViewFile ||
+        tr?.state?.treeViewFile ||
+        live?.resolvedContext?.treeViewFile ||
+        tr?.state?.resolvedContext?.treeViewFile;
+      if (!file) return undefined;
+      const resolvedFile = path.resolve(file);
+      const allTools = await registry.listTools({ checkAvailability: false });
+      const manifest = tr?.toolId
+        ? allTools.find((t) => t.manifest.id === tr.toolId)?.manifest
+        : undefined;
+      const mergedCtx: Record<string, string> = {
+        ...(tr?.cwd ? { cwd: tr.cwd } : {}),
+        ...(tr?.state?.resolvedContext || {}),
+        ...(live?.resolvedContext || {}),
+        treeViewFile: resolvedFile,
+      };
+      return {
+        filePath: resolvedFile,
+        manifest,
+        params: tr?.params || {},
+        context: mergedCtx,
+        inputs: {},
+        cwd: mergedCtx.cwd || tr?.cwd || workspaceCwd,
+      };
+    }
+
+    const doc = store.load(workflowId);
+    if (!doc) return undefined;
+    const targetNode = doc.nodes.find((n) => n.id === nodeId);
+    if (!targetNode || targetNode.kind !== 'tool' || !targetNode.toolId) return undefined;
+
+    engine.refreshActiveNodeContext(workflowId, nodeId, runId);
+    const allTools = await registry.listTools({ checkAvailability: false });
+    const toolsById = new Map(allTools.map((t) => [t.manifest.id, t.manifest]));
+    const manifest = toolsById.get(targetNode.toolId);
+    let states: Record<string, NodeRuntimeState> = {};
+    let runInputs: Record<string, unknown> = resolveWorkflowInputs(doc);
+    let mergedParams: Record<string, unknown> = { ...(targetNode.params || {}) };
+    if (runId) {
+      const run = getOrLoadRun(workflowId, runId);
+      states = { ...(run?.states || {}), ...engine.getWorkflowStates(workflowId, runId) };
+      if (run?.inputs) {
+        runInputs = resolveWorkflowInputs(doc, run.inputs);
+      }
+      if (run?.paramOverridesByNode?.[nodeId]) {
+        mergedParams = { ...mergedParams, ...run.paramOverridesByNode[nodeId] };
+      }
+    } else {
+      states = await engine.getBlueprintStatesWithCleanup(doc);
+    }
+
+    const nodeState = states[nodeId];
+    const parentCtx = targetNode.parentId
+      ? resolveNodeContext(doc, targetNode.parentId, toolsById, true, states)
+      : {};
+    const resolvedCtx = resolveNodeContext(doc, nodeId, toolsById, true, states);
+
+    let file: string | undefined;
+    if (nodeState?.treeViewFile) {
+      file = path.resolve(nodeState.treeViewFile);
+    } else if (manifest) {
+      const extracted = extractTreeViewFile(
+        manifest,
+        targetNode,
+        mergedParams,
+        parentCtx,
+        '',
+        undefined,
+        runInputs,
+        nodeState?.resolvedContext || targetNode.resolvedContext
+      );
+      if (extracted) {
+        file = path.resolve(extracted);
+      }
+    }
+    if (!file && resolvedCtx.treeViewFile) {
+      file = path.resolve(resolvedCtx.treeViewFile);
+    }
+    if (!file) return undefined;
+
+    const mergedContext: Record<string, string> = {
+      ...parentCtx,
+      ...resolvedCtx,
+      ...(targetNode.resolvedContext || {}),
+      ...(nodeState?.resolvedContext || {}),
+      treeViewFile: file,
+    };
+
+    return {
+      filePath: file,
+      manifest,
+      node: targetNode,
+      params: mergedParams,
+      context: mergedContext,
+      inputs: runInputs,
+      cwd: mergedContext.cwd || workspaceCwd,
+    };
+  };
+
+  const resolveNodeTreeViewFile = async (
+    workflowId: string,
+    nodeId: string,
+    runId?: string
+  ): Promise<string | undefined> => {
+    const meta = await resolveNodeTreeViewMeta(workflowId, nodeId, runId);
+    return meta?.filePath;
+  };
+
   engine.on('node:state', (state: NodeRuntimeState) => {
     broadcast({ type: 'node:state', payload: state });
+    if (state.treeViewFile) {
+      ensureTreeFileWatched(state.treeViewFile);
+    }
     if (state.workflowId === STANDALONE_WORKFLOW_ID && state.runId) {
       persistToolRunStateUpdate(state);
     } else if (state.runId) {
@@ -2050,6 +2254,297 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   });
 
   // Generic local image uploads (persisted under ~/.tmind/uploads)
+  app.get('/api/workflows/:id/nodes/:nodeId/tree', async (c) => {
+    const workflowId = c.req.param('id');
+    const nodeId = c.req.param('nodeId');
+    const runId = c.req.query('runId')?.trim() || undefined;
+    const meta = await resolveNodeTreeViewMeta(workflowId, nodeId, runId);
+    if (!meta) {
+      return c.json({ error: 'No tree view file bound to this node' }, 404);
+    }
+    ensureTreeFileWatched(meta.filePath);
+    const { exists, tree, stats } = readTreeViewFile(meta.filePath);
+    const syncSupported = Boolean(meta.manifest?.treeViewSyncCommand?.trim());
+    return c.json({
+      filePath: meta.filePath,
+      exists,
+      tree,
+      stats,
+      syncSupported,
+      syncLabel: meta.manifest?.treeViewSyncLabel,
+    });
+  });
+
+  app.patch('/api/workflows/:id/nodes/:nodeId/tree/selection', async (c) => {
+    const workflowId = c.req.param('id');
+    const nodeId = c.req.param('nodeId');
+    const runId = c.req.query('runId')?.trim() || undefined;
+    const filePath = await resolveNodeTreeViewFile(workflowId, nodeId, runId);
+    if (!filePath) {
+      return c.json({ error: 'No tree view file bound to this node' }, 404);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      nodeId?: string;
+      nodeIds?: string[];
+      enabled?: boolean;
+      cascade?: boolean;
+    };
+    if (typeof body.enabled !== 'boolean') {
+      return c.json({ error: 'Missing boolean "enabled" field' }, 400);
+    }
+    try {
+      const updated = updateTreeViewSelection(filePath, {
+        nodeId: body.nodeId,
+        nodeIds: body.nodeIds,
+        enabled: body.enabled,
+        cascade: body.cascade,
+      });
+      ensureTreeFileWatched(filePath);
+      broadcast({
+        type: 'tree:updated',
+        payload: {
+          filePath,
+          tree: updated.tree,
+          stats: updated.stats,
+        },
+      });
+      return c.json({
+        filePath,
+        tree: updated.tree,
+        stats: updated.stats,
+      });
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : String(err) },
+        400
+      );
+    }
+  });
+
+  app.patch('/api/workflows/:id/nodes/:nodeId/tree/node', async (c) => {
+    const workflowId = c.req.param('id');
+    const nodeId = c.req.param('nodeId');
+    const runId = c.req.query('runId')?.trim() || undefined;
+    const filePath = await resolveNodeTreeViewFile(workflowId, nodeId, runId);
+    if (!filePath) {
+      return c.json({ error: 'No tree view file bound to this node' }, 404);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const action = typeof body.action === 'string' ? body.action.trim() : '';
+    try {
+      let updated: ReturnType<typeof mutateTreeViewNode>;
+      if (action === 'update') {
+        updated = mutateTreeViewNode(filePath, {
+          action: 'update',
+          nodeId: String(body.nodeId || ''),
+          title: typeof body.title === 'string' ? body.title : undefined,
+          description: typeof body.description === 'string' ? body.description : undefined,
+          kind: typeof body.kind === 'string' ? body.kind : undefined,
+        });
+      } else if (action === 'addChild') {
+        updated = mutateTreeViewNode(filePath, {
+          action: 'addChild',
+          parentId: String(body.parentId || ''),
+          title: String(body.title || ''),
+          description: typeof body.description === 'string' ? body.description : undefined,
+          kind: typeof body.kind === 'string' ? body.kind : undefined,
+          afterId: typeof body.afterId === 'string' ? body.afterId : undefined,
+        });
+      } else if (action === 'move') {
+        const direction = body.direction === 'up' ? 'up' : body.direction === 'down' ? 'down' : null;
+        if (!direction) {
+          return c.json({ error: 'Missing "direction" (expected up | down)' }, 400);
+        }
+        updated = mutateTreeViewNode(filePath, {
+          action: 'move',
+          nodeId: String(body.nodeId || ''),
+          direction,
+        });
+      } else if (action === 'delete') {
+        updated = mutateTreeViewNode(filePath, {
+          action: 'delete',
+          nodeId: String(body.nodeId || ''),
+        });
+      } else {
+        return c.json({ error: 'Unsupported action (expected update | addChild | move | delete)' }, 400);
+      }
+
+      ensureTreeFileWatched(filePath);
+      broadcast({
+        type: 'tree:updated',
+        payload: {
+          filePath,
+          tree: updated.tree,
+          stats: updated.stats,
+        },
+      });
+      return c.json({
+        filePath,
+        tree: updated.tree,
+        stats: updated.stats,
+        affectedNodeId: updated.affectedNodeId,
+      });
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : String(err) },
+        400
+      );
+    }
+  });
+
+  app.post('/api/workflows/:id/nodes/:nodeId/tree/sync', async (c) => {
+    const workflowId = c.req.param('id');
+    const nodeId = c.req.param('nodeId');
+    const runId = c.req.query('runId')?.trim() || undefined;
+    const meta = await resolveNodeTreeViewMeta(workflowId, nodeId, runId);
+    if (!meta) {
+      return c.json({ error: 'No tree view file bound to this node' }, 404);
+    }
+    if (!meta.manifest?.treeViewSyncCommand?.trim()) {
+      return c.json({ error: 'This tool does not support tree view sync' }, 400);
+    }
+
+    const result = await registry.runTreeViewSync(meta.manifest, {
+      params: meta.params,
+      context: meta.context,
+      inputs: meta.inputs,
+      node: {
+        id: meta.node?.id || nodeId,
+        title: meta.node?.title || meta.manifest.name,
+      },
+      cwd: meta.cwd,
+    });
+
+    if (!result.ok) {
+      const parsed = parseOutputJson(result.output);
+      const parsedError =
+        parsed && typeof parsed === 'object' && typeof (parsed as { error?: unknown }).error === 'string'
+          ? String((parsed as { error: string }).error).trim()
+          : '';
+      const fallbackLine = result.output
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+        .slice(-1)[0];
+      return c.json(
+        {
+          ok: false,
+          error: parsedError || fallbackLine || `Sync failed (exit code ${result.exitCode ?? 1})`,
+          output: result.output,
+        },
+        500
+      );
+    }
+
+    ensureTreeFileWatched(meta.filePath);
+    const { exists, tree, stats } = readTreeViewFile(meta.filePath);
+    if (exists && tree) {
+      broadcast({
+        type: 'tree:updated',
+        payload: {
+          filePath: meta.filePath,
+          tree,
+          stats,
+        },
+      });
+    }
+    return c.json({
+      ok: true,
+      filePath: meta.filePath,
+      tree,
+      stats,
+      output: result.output,
+    });
+  });
+
+  app.get('/api/tree-asset', async (c) => {
+    const workflowId = c.req.query('workflowId')?.trim() || '';
+    const nodeId = c.req.query('nodeId')?.trim() || '';
+    const runId = c.req.query('runId')?.trim() || undefined;
+    const rawPath = c.req.query('path')?.trim() || '';
+    if (!workflowId || !nodeId || !rawPath) {
+      return c.text('Bad Request', 400);
+    }
+    const filePath = await resolveNodeTreeViewFile(workflowId, nodeId, runId);
+    if (!filePath) {
+      return c.text('Not Found', 404);
+    }
+    const { tree } = readTreeViewFile(filePath);
+    if (!tree) {
+      return c.text('Not Found', 404);
+    }
+    const baseDir = path.dirname(filePath);
+    const allowed = collectTreeReferencedAssets(tree, baseDir);
+    const resolved = path.isAbsolute(rawPath)
+      ? path.resolve(rawPath)
+      : path.resolve(baseDir, rawPath);
+    if (!allowed.has(resolved) || !fs.existsSync(resolved)) {
+      return c.text('Not Found', 404);
+    }
+    const ext = path.extname(resolved).toLowerCase();
+    const contentType = UPLOAD_IMAGE_MIME_BY_EXT[ext];
+    if (!contentType) {
+      return c.text('Unsupported Media Type', 415);
+    }
+    try {
+      const stat = fs.statSync(resolved);
+      if (!stat.isFile() || stat.size > MAX_UPLOAD_BYTES) {
+        return c.text('Not Found', 404);
+      }
+      const content = fs.readFileSync(resolved);
+      return new Response(content, {
+        status: 200,
+        headers: {
+          'Content-Type': contentType,
+          'Cache-Control': 'no-cache',
+        },
+      });
+    } catch {
+      return c.text('Not Found', 404);
+    }
+  });
+
+  app.get('/api/tree-report', async (c) => {
+    const workflowId = c.req.query('workflowId')?.trim() || '';
+    const nodeId = c.req.query('nodeId')?.trim() || '';
+    const runId = c.req.query('runId')?.trim() || undefined;
+    const rawPath = c.req.query('path')?.trim() || '';
+    if (!workflowId || !nodeId || !rawPath) {
+      return c.text('Bad Request', 400);
+    }
+    const filePath = await resolveNodeTreeViewFile(workflowId, nodeId, runId);
+    if (!filePath) {
+      return c.text('Not Found', 404);
+    }
+    const { tree } = readTreeViewFile(filePath);
+    if (!tree) {
+      return c.text('Not Found', 404);
+    }
+    const baseDir = path.dirname(filePath);
+    const allowed = collectTreeReferencedReports(tree, baseDir);
+    const resolved = path.isAbsolute(rawPath)
+      ? path.resolve(rawPath)
+      : path.resolve(baseDir, rawPath);
+    if (!allowed.has(resolved) || !fs.existsSync(resolved)) {
+      return c.text('Not Found', 404);
+    }
+    if (path.extname(resolved).toLowerCase() !== '.html') {
+      return c.text('Unsupported Media Type', 415);
+    }
+    try {
+      const content = fs.readFileSync(resolved);
+      return new Response(content, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Cache-Control': 'no-cache',
+        },
+      });
+    } catch {
+      return c.text('Not Found', 404);
+    }
+  });
+
   app.post('/api/uploads', async (c) => {
     const formData = await c.req.formData().catch(() => null);
     if (!formData) {
@@ -2195,6 +2690,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           close: () => {
             if (closingPromise) return closingPromise;
             closingPromise = (async () => {
+              closeAllTreeWatchers();
               await engine.stopAll();
               for (const ws of sockets) {
                 ws.terminate();

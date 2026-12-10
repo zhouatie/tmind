@@ -836,3 +836,71 @@ test('sanitizeParameterizedBlueprintNodes cleans stale runtime titles/context in
   const second = sanitizeParameterizedBlueprintNodes(res.doc, toolsById);
   assert.equal(second.changed, false);
 });
+
+test('child node inherits persisted parent outputFile and output after engine restart', async () => {
+  await withTempHome(async (tmpDir) => {
+    const toolsDir = path.join(tmpDir, 'tools');
+    fs.mkdirSync(toolsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(toolsDir, 'parent-emitter.json'),
+      JSON.stringify({
+        id: 'parent-emitter',
+        name: 'Parent Emitter',
+        category: '测试',
+        mode: 'oneshot',
+        command: 'printf "%s" \'{"cases":[{"title":"冒烟1","steps":"打开首页","expected":"页面正常"}]}\'',
+      }),
+      'utf-8'
+    );
+    fs.writeFileSync(
+      path.join(toolsDir, 'child-reader.json'),
+      JSON.stringify({
+        id: 'child-reader',
+        name: 'Child Reader',
+        category: '测试',
+        mode: 'oneshot',
+        command:
+          'test -s {{shell:parent.outputFile}} && cat {{shell:parent.outputFile}} && printf "\\nFILE=%s\\n" {{shell:parent.outputFile}}',
+      }),
+      'utf-8'
+    );
+
+    const registry = new ToolRegistry(tmpDir);
+    const store = new WorkflowStore();
+    const doc = createEmptyWorkflow('Parent Output Persistence');
+    doc.nodes.push(
+      {
+        id: 'n_parent',
+        parentId: 'root',
+        kind: 'tool',
+        toolId: 'parent-emitter',
+        title: 'Parent',
+        params: {},
+        createdAt: new Date().toISOString(),
+      },
+      {
+        id: 'n_child',
+        parentId: 'n_parent',
+        kind: 'tool',
+        toolId: 'child-reader',
+        title: 'Child',
+        params: {},
+        createdAt: new Date().toISOString(),
+      }
+    );
+    store.save(doc);
+
+    // First engine instance runs parent only
+    const engine1 = new ExecutionEngine(registry);
+    const parentRes = await engine1.runNode(doc, 'n_parent');
+    assert.equal(parentRes.status, 'success');
+    assert.ok(parentRes.outputFile && fs.existsSync(parentRes.outputFile));
+
+    // Simulate server restart: fresh engine instance with empty in-memory states
+    const engine2 = new ExecutionEngine(registry);
+    const childRes = await engine2.runNode(doc, 'n_child');
+    assert.equal(childRes.status, 'success');
+    assert.match(childRes.output, /冒烟1/);
+    assert.match(childRes.output, /n_parent\.out/);
+  });
+});

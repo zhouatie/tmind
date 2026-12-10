@@ -164,6 +164,20 @@ export function validateToolManifest(raw: unknown): ToolManifest {
       typeof obj.externalUrl === 'string' && obj.externalUrl.trim()
         ? obj.externalUrl.trim()
         : undefined,
+    treeViewFile:
+      typeof obj.treeViewFile === 'string' && obj.treeViewFile.trim()
+        ? obj.treeViewFile.trim()
+        : undefined,
+    treeViewSelectable: obj.treeViewSelectable === true ? true : undefined,
+    treeViewEditable: obj.treeViewEditable === true ? true : undefined,
+    treeViewSyncCommand:
+      typeof obj.treeViewSyncCommand === 'string' && obj.treeViewSyncCommand.trim()
+        ? obj.treeViewSyncCommand.trim()
+        : undefined,
+    treeViewSyncLabel:
+      typeof obj.treeViewSyncLabel === 'string' && obj.treeViewSyncLabel.trim()
+        ? obj.treeViewSyncLabel.trim()
+        : undefined,
     titleTemplate: typeof obj.titleTemplate === 'string' ? obj.titleTemplate : undefined,
     params: Array.isArray(obj.params) ? (obj.params as ToolManifest['params']) : [],
     command: typeof obj.command === 'string' ? obj.command : '',
@@ -528,6 +542,89 @@ export class ToolRegistry {
           output: `${output}\nConfiguration save command timed out.`.trim(),
         });
       }, 15_000);
+      timer.unref?.();
+
+      const handleChunk = (buf: Buffer) => {
+        output += buf.toString('utf-8');
+      };
+
+      child.stdout.on('data', handleChunk);
+      child.stderr.on('data', handleChunk);
+
+      child.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ ok: false, exitCode: 1, output: `${output}\n${err.message}`.trim() });
+      });
+
+      child.on('close', (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve({ ok: code === 0, exitCode: code, output: output.trim() });
+      });
+    });
+  }
+
+  runTreeViewSync(
+    manifest: ToolManifest,
+    scope: {
+      params: Record<string, unknown>;
+      context: Record<string, string>;
+      inputs?: Record<string, unknown>;
+      node?: { id: string; title: string };
+      cwd?: string;
+      timeoutMs?: number;
+    }
+  ): Promise<{ ok: boolean; exitCode: number | null; output: string }> {
+    const syncCmd = manifest.treeViewSyncCommand?.trim();
+    if (!syncCmd) {
+      return Promise.resolve({
+        ok: false,
+        exitCode: 1,
+        output: `Tool "${manifest.id}" does not declare a treeViewSyncCommand.`,
+      });
+    }
+
+    const rendered = renderTemplate(syncCmd, {
+      params: scope.params || {},
+      context: scope.context || {},
+      inputs: scope.inputs || {},
+      parent: { output: '', outputFile: '' },
+      node: scope.node || { id: manifest.id, title: manifest.name },
+    });
+
+    const cwd =
+      scope.cwd && fs.existsSync(scope.cwd) && fs.statSync(scope.cwd).isDirectory()
+        ? scope.cwd
+        : this.workspaceCwd;
+    const timeoutMs = scope.timeoutMs ?? 60_000;
+    const shell = process.env.SHELL || '/bin/zsh';
+
+    return new Promise((resolve) => {
+      const child = spawn(shell, ['-c', rendered], {
+        cwd,
+        env: process.env,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+
+      let output = '';
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+        resolve({
+          ok: false,
+          exitCode: 124,
+          output: `${output}\nTree view sync command timed out.`.trim(),
+        });
+      }, timeoutMs);
       timer.unref?.();
 
       const handleChunk = (buf: Buffer) => {

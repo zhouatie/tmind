@@ -220,8 +220,8 @@ export function extractExternalUrl(
 ): string | undefined {
   const mergedContext = {
     ...context,
-    ...(fileContext || {}),
     ...(resolvedContext || {}),
+    ...(fileContext || {}),
   };
 
   if (manifest.externalUrl) {
@@ -251,6 +251,45 @@ export function extractExternalUrl(
     if (isLaunchableUrl(v)) {
       return v.trim();
     }
+  }
+
+  return undefined;
+}
+
+export function extractTreeViewFile(
+  manifest: ToolManifest,
+  node: WorkflowNode,
+  params: Record<string, unknown>,
+  context: Record<string, string>,
+  rawStdout: string = '',
+  fileContext?: Record<string, string>,
+  inputs?: Record<string, unknown>,
+  resolvedContext?: Record<string, string>
+): string | undefined {
+  const mergedContext = {
+    ...context,
+    ...(resolvedContext || {}),
+    ...(fileContext || {}),
+  };
+
+  if (manifest.treeViewFile) {
+    const parsedJson = rawStdout ? parseOutputJson(rawStdout) : undefined;
+    const rendered = renderTemplate(manifest.treeViewFile, {
+      params,
+      inputs,
+      context: mergedContext,
+      parent: { output: '', outputFile: '' },
+      node: { id: node.id, title: node.title },
+      output: { raw: rawStdout, json: parsedJson, context: fileContext },
+    }).trim();
+    if (rendered && !hasDynamicTemplatePlaceholder(rendered)) {
+      return rendered;
+    }
+  }
+
+  const ownContext = { ...(fileContext || {}), ...(resolvedContext || {}) };
+  if (typeof ownContext.treeViewFile === 'string' && ownContext.treeViewFile.trim()) {
+    return ownContext.treeViewFile.trim();
   }
 
   return undefined;

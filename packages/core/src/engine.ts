@@ -11,6 +11,7 @@ import {
   computeNodeTitle,
   extractExternalUrl,
   extractRuntimeProvides,
+  extractTreeViewFile,
   isNodeContextCleanable,
   resolveNodeContext,
   resolveWorkflowInputs,
@@ -229,6 +230,39 @@ export class ExecutionEngine extends EventEmitter {
     this.registry = registry;
   }
 
+  private resolveParentScope(
+    workflowId: string,
+    parentId: string | null,
+    runId?: string
+  ): { output: string; outputFile: string } {
+    if (!parentId) {
+      return { output: '', outputFile: '' };
+    }
+    const parentState = this.getNodeState(workflowId, parentId, runId);
+    let outputFile = parentState?.outputFile || '';
+    if (!outputFile) {
+      const candidate = path.join(getRunDir(workflowId, runId), `${parentId}.out`);
+      try {
+        const stat = fs.statSync(candidate);
+        if (stat.isFile() && stat.size > 0) {
+          outputFile = candidate;
+        }
+      } catch {
+        // Ignore missing persisted parent output file
+      }
+    }
+    let output = parentState?.output || '';
+    if (!output && outputFile) {
+      try {
+        const raw = fs.readFileSync(outputFile, 'utf-8');
+        output = raw.slice(-MAX_OUTPUT_CHARS);
+      } catch {
+        // Ignore read error
+      }
+    }
+    return { output, outputFile };
+  }
+
   getNodeState(
     workflowId: string,
     nodeId: string,
@@ -333,23 +367,71 @@ export class ExecutionEngine extends EventEmitter {
       ...(state.resolvedContext || {}),
       ...extracted,
     };
-    if (Object.keys(merged).length === 0) return false;
 
     const prevJson = JSON.stringify(state.resolvedContext || {});
     const prevCleanupStatus = state.cleanupStatus;
-    state.resolvedContext = merged;
-    this.applyCleanupAvailability(
-      state,
+    const prevExternalUrl = state.externalUrl;
+    const prevTreeViewFile = state.treeViewFile;
+
+    if (Object.keys(merged).length > 0) {
+      state.resolvedContext = merged;
+      this.applyCleanupAvailability(
+        state,
+        meta.manifest,
+        meta.node,
+        meta.mergedParams,
+        meta.baseContext,
+        meta.inputs
+      );
+    }
+
+    const extUrl = extractExternalUrl(
       meta.manifest,
       meta.node,
       meta.mergedParams,
       meta.baseContext,
-      meta.inputs
+      '',
+      fileContext,
+      meta.inputs,
+      merged
     );
+    if (extUrl) {
+      state.externalUrl = extUrl;
+    }
+
+    const treeFile = extractTreeViewFile(
+      meta.manifest,
+      meta.node,
+      meta.mergedParams,
+      meta.baseContext,
+      '',
+      fileContext,
+      meta.inputs,
+      merged
+    );
+    if (treeFile) {
+      state.treeViewFile = treeFile;
+    }
+
     return (
-      JSON.stringify(state.resolvedContext) !== prevJson ||
-      state.cleanupStatus !== prevCleanupStatus
+      JSON.stringify(state.resolvedContext || {}) !== prevJson ||
+      state.cleanupStatus !== prevCleanupStatus ||
+      state.externalUrl !== prevExternalUrl ||
+      state.treeViewFile !== prevTreeViewFile
     );
+  }
+
+  refreshActiveNodeContext(workflowId: string, nodeId: string, runId?: string): boolean {
+    const normalized = normalizeRunId(runId);
+    const key = stateKey(workflowId, normalized, nodeId);
+    const meta = this.activeMeta.get(key);
+    const state = this.states.get(key);
+    if (!meta || !state) return false;
+    const changed = this.captureEarlyContext(meta, state);
+    if (changed) {
+      this.emitState({ ...state });
+    }
+    return changed;
   }
 
   async stopNode(workflowId: string, nodeId: string, runId?: string): Promise<void> {
@@ -561,13 +643,7 @@ export class ExecutionEngine extends EventEmitter {
       effectiveInputs,
       options.baseContext
     );
-    const parentState = node.parentId
-      ? this.getNodeState(doc.id, node.parentId, runId)
-      : undefined;
-    const parentScope = {
-      output: parentState?.output || '',
-      outputFile: parentState?.outputFile || '',
-    };
+    const parentScope = this.resolveParentScope(doc.id, node.parentId, runId);
     const nodeScope = {
       id: node.id,
       title: node.title,
@@ -619,6 +695,17 @@ export class ExecutionEngine extends EventEmitter {
       effectiveInputs
     );
 
+    const initialTreeViewFile = extractTreeViewFile(
+      manifest,
+      node,
+      mergedParams,
+      parentContext,
+      '',
+      undefined,
+      effectiveInputs,
+      node.resolvedContext
+    );
+
     return this.executeNodeCommand({
       doc,
       runId,
@@ -632,9 +719,10 @@ export class ExecutionEngine extends EventEmitter {
       mergedParams,
       inputs: effectiveInputs,
       baseContext: parentContext,
-      parentOutputFile: parentState?.outputFile || '',
+      parentOutputFile: parentScope.outputFile,
       initialOutput: '',
       initialResolvedTitle,
+      initialTreeViewFile,
     });
   }
 
@@ -721,13 +809,7 @@ export class ExecutionEngine extends EventEmitter {
       throw new Error('Node is currently running.');
     }
 
-    const parentState = node.parentId
-      ? this.getNodeState(doc.id, node.parentId, runId)
-      : undefined;
-    const parentScope = {
-      output: parentState?.output || '',
-      outputFile: parentState?.outputFile || '',
-    };
+    const parentScope = this.resolveParentScope(doc.id, node.parentId, runId);
     const nodeScope = {
       id: node.id,
       title: node.title,
@@ -805,10 +887,11 @@ export class ExecutionEngine extends EventEmitter {
       mergedParams,
       inputs: effectiveInputs,
       baseContext: context,
-      parentOutputFile: parentState?.outputFile || '',
+      parentOutputFile: parentScope.outputFile,
       initialOutput,
       initialResolvedTitle: prevState?.resolvedTitle,
       initialExternalUrl: prevState?.externalUrl,
+      initialTreeViewFile: prevState?.treeViewFile,
       previousResolvedContext:
         Object.keys(previousResolvedContext).length > 0 ? previousResolvedContext : undefined,
       preservedCleanup: prevState?.cleanupStatus
@@ -866,6 +949,7 @@ export class ExecutionEngine extends EventEmitter {
     initialOutput: string;
     initialResolvedTitle?: string;
     initialExternalUrl?: string;
+    initialTreeViewFile?: string;
     previousResolvedContext?: Record<string, string>;
     preservedCleanup?: Pick<
       NodeRuntimeState,
@@ -891,6 +975,7 @@ export class ExecutionEngine extends EventEmitter {
       initialOutput,
       initialResolvedTitle,
       initialExternalUrl,
+      initialTreeViewFile,
       previousResolvedContext,
       preservedCleanup,
       inputEnv,
@@ -914,6 +999,7 @@ export class ExecutionEngine extends EventEmitter {
       logFile,
       ...(initialResolvedTitle ? { resolvedTitle: initialResolvedTitle } : {}),
       ...(initialExternalUrl ? { externalUrl: initialExternalUrl } : {}),
+      ...(initialTreeViewFile ? { treeViewFile: initialTreeViewFile } : {}),
       ...(previousResolvedContext ? { resolvedContext: { ...previousResolvedContext } } : {}),
       ...(preservedCleanup?.cleanupStatus ? { cleanupStatus: preservedCleanup.cleanupStatus } : {}),
       ...(preservedCleanup?.cleanupReason ? { cleanupReason: preservedCleanup.cleanupReason } : {}),
@@ -960,6 +1046,8 @@ export class ExecutionEngine extends EventEmitter {
       let daemonReady = false;
       let readyBuffer = '';
       let readyTimer: NodeJS.Timeout | undefined;
+      let contextPollTimer: NodeJS.Timeout | undefined;
+      let lastContextMtimeMs = 0;
       let stdoutText = '';
       const MAX_STDOUT_CHARS = 512_000;
       const MAX_READY_BUFFER_CHARS = 4096;
@@ -972,6 +1060,33 @@ export class ExecutionEngine extends EventEmitter {
           readyTimer = undefined;
         }
       };
+
+      const clearContextPollTimer = () => {
+        if (contextPollTimer) {
+          clearInterval(contextPollTimer);
+          contextPollTimer = undefined;
+        }
+      };
+
+      const syncLiveContextIfChanged = (): boolean => {
+        if (this.children.get(key) !== child) return false;
+        try {
+          if (!fs.existsSync(contextFile)) return false;
+          const mtimeMs = fs.statSync(contextFile).mtimeMs;
+          if (mtimeMs === lastContextMtimeMs) return false;
+          lastContextMtimeMs = mtimeMs;
+        } catch {
+          return false;
+        }
+        return this.captureEarlyContext(nodeMeta, state);
+      };
+
+      contextPollTimer = setInterval(() => {
+        if (syncLiveContextIfChanged()) {
+          this.emitState({ ...state });
+        }
+      }, 500);
+      contextPollTimer.unref?.();
 
       const applyRuntimeProvides = () => {
         const fileContext = readContextFile(contextFile);
@@ -1019,6 +1134,20 @@ export class ExecutionEngine extends EventEmitter {
         if (extUrl) {
           state.externalUrl = extUrl;
         }
+
+        const treeFile = extractTreeViewFile(
+          manifest,
+          node,
+          mergedParams,
+          baseContext,
+          stdoutText,
+          fileContext,
+          inputs,
+          merged
+        );
+        if (treeFile) {
+          state.treeViewFile = treeFile;
+        }
       };
 
       const settle = (finalState: NodeRuntimeState) => {
@@ -1061,6 +1190,7 @@ export class ExecutionEngine extends EventEmitter {
           state.waitingReason = live.waitingReason;
         }
         state.output = (state.output + chunk).slice(-MAX_OUTPUT_CHARS);
+        syncLiveContextIfChanged();
         this.emitLog({
           workflowId: doc.id,
           ...(publicRunId ? { runId: publicRunId } : {}),
@@ -1084,6 +1214,7 @@ export class ExecutionEngine extends EventEmitter {
 
       child.on('error', (err) => {
         clearReadyTimer();
+        clearContextPollTimer();
         const isCurrentChild = this.children.get(key) === child;
         if (isCurrentChild) {
           this.children.delete(key);
@@ -1113,6 +1244,7 @@ export class ExecutionEngine extends EventEmitter {
 
       child.on('close', (code) => {
         clearReadyTimer();
+        clearContextPollTimer();
         const isCurrentChild = this.children.get(key) === child;
         if (isCurrentChild) {
           this.children.delete(key);
@@ -1441,6 +1573,19 @@ export class ExecutionEngine extends EventEmitter {
             )
           : undefined;
 
+      const persistedTreeViewFile = !existing?.treeViewFile
+        ? extractTreeViewFile(
+            manifest,
+            node,
+            node.params,
+            getParentContext(),
+            '',
+            undefined,
+            undefined,
+            effectiveResolvedContext
+          )
+        : undefined;
+
       if (existing) {
         let next = existing;
         if (!existing.cleanupStatus && isCleanable) {
@@ -1462,13 +1607,19 @@ export class ExecutionEngine extends EventEmitter {
             externalUrl: persistedExternalUrl,
           };
         }
+        if (persistedTreeViewFile && !next.treeViewFile) {
+          next = {
+            ...next,
+            treeViewFile: persistedTreeViewFile,
+          };
+        }
         if (next !== existing) {
           states[node.id] = next;
         }
         continue;
       }
 
-      if (isCleanable || persistedExternalUrl) {
+      if (isCleanable || persistedExternalUrl || persistedTreeViewFile) {
         const label = isCleanable
           ? computeCleanupResourceLabel(
               manifest,
@@ -1484,6 +1635,7 @@ export class ExecutionEngine extends EventEmitter {
           output: '',
           resolvedContext: { ...(node.resolvedContext || {}) },
           ...(persistedExternalUrl ? { externalUrl: persistedExternalUrl } : {}),
+          ...(persistedTreeViewFile ? { treeViewFile: persistedTreeViewFile } : {}),
           ...(isCleanable
             ? {
                 cleanupStatus: 'pending',

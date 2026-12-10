@@ -5,4 +5,5 @@ export * from './tool-registry.js';
 export * from './workflow-store.js';
 export * from './run-store.js';
 export * from './tool-run-store.js';
+export * from './tree-view.js';
 export * from './engine.js';

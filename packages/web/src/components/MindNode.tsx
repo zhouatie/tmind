@@ -37,6 +37,7 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     onCopy,
     onDelete,
     onOpenExternal,
+    onOpenTreeView,
     onRenameWorkflow,
     onOpenMemo,
     onEditInputs,
@@ -64,6 +65,7 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
   const isRunning = status === 'running';
   const isWaiting = status === 'waiting';
   const externalUrl = runtime?.externalUrl;
+  const treeViewFile = runtime?.treeViewFile;
   const showContinue =
     !isRoot &&
     !isRunning &&
@@ -219,6 +221,20 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
               <Icon name="play" color="#0071E3" />
             </button>
           </>
+        )}
+
+        {!isRoot && treeViewFile && onOpenTreeView && (
+          <button
+            type="button"
+            className="node-action-btn accent"
+            title="打开导图视图"
+            onClick={(e) => {
+              e.stopPropagation();
+              onOpenTreeView(node);
+            }}
+          >
+            <Icon name="hierarchy" color="#0071E3" />
+          </button>
         )}
 
         {!isRoot && externalUrl && (

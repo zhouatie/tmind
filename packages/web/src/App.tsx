@@ -54,6 +54,8 @@ import type {
   ToolParamField,
   ToolRun,
   ToolRunSummary,
+  TreeViewDocument,
+  TreeViewStats,
   WorkflowDocument,
   WorkflowNode,
   WorkflowRun,
@@ -70,6 +72,7 @@ import { RunsSidebar } from './components/RunsSidebar';
 import { ToolsModal } from './components/ToolsModal';
 import { SaveModal } from './components/SaveModal';
 import { CleanupConfirmModal } from './components/CleanupConfirmModal';
+import { TreeViewModal } from './components/TreeViewModal';
 import { WorkflowInputsModal } from './components/WorkflowInputsModal';
 import { StartRunModal } from './components/StartRunModal';
 import { Dropdown, type DropdownOption } from './components/Dropdown';
@@ -217,6 +220,20 @@ const WorkspaceCanvas: React.FC = () => {
   const [editingNode, setEditingNode] = useState<EditingNodeState | null>(null);
   const [showToolsModal, setShowToolsModal] = useState(false);
   const [showSaveModal, setShowSaveModal] = useState(false);
+  const [treeModalTarget, setTreeModalTarget] = useState<{
+    workflowId: string;
+    nodeId: string;
+    runId?: string;
+    title: string;
+    selectable: boolean;
+    editable: boolean;
+  } | null>(null);
+  const [treeLiveUpdate, setTreeLiveUpdate] = useState<{
+    filePath: string;
+    tree: TreeViewDocument;
+    stats: TreeViewStats | null;
+  } | null>(null);
+
   const [cleanupConfirm, setCleanupConfirm] = useState<{
     title: string;
     blockedNodes: CleanupBlockedNode[];
@@ -682,6 +699,18 @@ const WorkspaceCanvas: React.FC = () => {
             payload?: unknown;
           };
 
+          if (msg.type === 'tree:updated') {
+            const payload = msg.payload as {
+              filePath: string;
+              tree: TreeViewDocument;
+              stats: TreeViewStats | null;
+            };
+            if (payload?.filePath && payload?.tree) {
+              setTreeLiveUpdate(payload);
+            }
+            return;
+          }
+
           if (msg.type === 'node:state') {
             const st = msg.payload as NodeRuntimeState;
             if (st.workflowId === STANDALONE_WORKFLOW_ID && st.runId) {
@@ -1034,6 +1063,25 @@ const WorkspaceCanvas: React.FC = () => {
   const handleOpenExternal = useCallback((url: string) => {
     window.open(url, '_blank', 'noopener,noreferrer');
   }, []);
+
+  const handleOpenTreeView = useCallback(
+    (node: WorkflowNode) => {
+      const wfId = activeWorkflowIdRef.current;
+      if (!wfId) return;
+      const runtime = states[node.id];
+      const manifest = node.toolId ? toolsById.get(node.toolId) : undefined;
+      const title = runtime?.resolvedTitle || node.resolvedTitle || node.title || '导图视图';
+      setTreeModalTarget({
+        workflowId: wfId,
+        nodeId: node.id,
+        runId: activeRunIdRef.current || undefined,
+        title,
+        selectable: Boolean(manifest?.treeViewSelectable),
+        editable: Boolean(manifest?.treeViewEditable),
+      });
+    },
+    [states, toolsById]
+  );
 
   const handleCreateAndStartRun = useCallback(
     async (
@@ -2082,6 +2130,7 @@ const WorkspaceCanvas: React.FC = () => {
         },
         onDelete: (id) => void handleDeleteNode(id),
         onOpenExternal: handleOpenExternal,
+        onOpenTreeView: handleOpenTreeView,
         onRenameWorkflow: handleOpenRenameActiveWorkflow,
         onOpenMemo: handleOpenMemoDrawer,
         onEditInputs: () => setShowInputsModal(true),
@@ -2115,6 +2164,7 @@ const WorkspaceCanvas: React.FC = () => {
     handleCopyNodes,
     handleDeleteNode,
     handleOpenExternal,
+    handleOpenTreeView,
     handleOpenRenameActiveWorkflow,
     handleOpenMemoDrawer,
     handleTriggerNewRun,
@@ -3794,6 +3844,16 @@ const WorkspaceCanvas: React.FC = () => {
               }}
               onCleanup={() => void executeStandaloneCleanup(activeToolRun.id)}
               onOpenExternal={handleOpenExternal}
+              onOpenTreeView={() =>
+                setTreeModalTarget({
+                  workflowId: STANDALONE_WORKFLOW_ID,
+                  nodeId: standaloneNode.id,
+                  runId: activeToolRun.id,
+                  title: activeToolRun.name,
+                  selectable: Boolean(toolsById.get(activeToolRun.toolId)?.treeViewSelectable),
+                  editable: Boolean(toolsById.get(activeToolRun.toolId)?.treeViewEditable),
+                })
+              }
               onFollowUp={async (input) => {
                 await api.followUpToolRun(activeToolRun.id, input);
               }}
@@ -3857,11 +3917,37 @@ const WorkspaceCanvas: React.FC = () => {
               onStop={() => void handleStopNode(selectedNode.id)}
               onCleanup={() => void handleCleanupNode(selectedNode.id)}
               onOpenExternal={handleOpenExternal}
+              onOpenTreeView={() => handleOpenTreeView(selectedNode)}
               onFollowUp={(input) => handleFollowUpNode(selectedNode.id, input)}
               onClose={clearSelection}
             />
           );
         })()}
+
+      {treeModalTarget && (
+        <TreeViewModal
+          workflowId={treeModalTarget.workflowId}
+          nodeId={treeModalTarget.nodeId}
+          runId={treeModalTarget.runId}
+          nodeTitle={treeModalTarget.title}
+          selectable={treeModalTarget.selectable}
+          editable={treeModalTarget.editable}
+          isNodeRunning={
+            treeModalTarget.workflowId === STANDALONE_WORKFLOW_ID
+              ? activeToolRun?.id === treeModalTarget.runId &&
+                activeToolRun?.state.status === 'running'
+              : states[treeModalTarget.nodeId]?.status === 'running'
+          }
+          activeTreeFilePath={
+            treeModalTarget.workflowId === STANDALONE_WORKFLOW_ID
+              ? activeToolRun?.state.treeViewFile
+              : states[treeModalTarget.nodeId]?.treeViewFile
+          }
+          liveUpdate={treeLiveUpdate}
+          onOpenExternal={handleOpenExternal}
+          onClose={() => setTreeModalTarget(null)}
+        />
+      )}
 
       {showInputsModal && activeWorkflow && (
         <WorkflowInputsModal

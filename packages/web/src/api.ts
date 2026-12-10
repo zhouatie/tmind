@@ -10,6 +10,8 @@ import type {
   ToolParamOption,
   ToolRun,
   ToolRunSummary,
+  TreeViewDocument,
+  TreeViewStats,
   WorkflowDocument,
   WorkflowNode,
   WorkflowRun,
@@ -507,6 +509,125 @@ export const api = {
     );
   },
 
+  getNodeTree(
+    workflowId: string,
+    nodeId: string,
+    runId?: string
+  ): Promise<{
+    filePath: string;
+    exists: boolean;
+    tree: TreeViewDocument | null;
+    stats: TreeViewStats | null;
+    syncSupported?: boolean;
+    syncLabel?: string;
+  }> {
+    const query = runId ? `?runId=${encodeURIComponent(runId)}` : '';
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/nodes/${encodeURIComponent(nodeId)}/tree${query}`
+    );
+  },
+  updateNodeTreeSelection(
+    workflowId: string,
+    nodeId: string,
+    payload: {
+      nodeId?: string;
+      nodeIds?: string[];
+      enabled: boolean;
+      cascade?: boolean;
+    },
+    runId?: string
+  ): Promise<{
+    filePath: string;
+    tree: TreeViewDocument;
+    stats: TreeViewStats;
+  }> {
+    const query = runId ? `?runId=${encodeURIComponent(runId)}` : '';
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/nodes/${encodeURIComponent(nodeId)}/tree/selection${query}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+  mutateNodeTreeNode(
+    workflowId: string,
+    nodeId: string,
+    payload:
+      | { action: 'update'; nodeId: string; title?: string; description?: string; kind?: string }
+      | {
+          action: 'addChild';
+          parentId: string;
+          title: string;
+          description?: string;
+          kind?: string;
+          afterId?: string;
+        }
+      | { action: 'move'; nodeId: string; direction: 'up' | 'down' }
+      | { action: 'delete'; nodeId: string },
+    runId?: string
+  ): Promise<{
+    filePath: string;
+    tree: TreeViewDocument;
+    stats: TreeViewStats;
+    affectedNodeId?: string;
+  }> {
+    const query = runId ? `?runId=${encodeURIComponent(runId)}` : '';
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/nodes/${encodeURIComponent(nodeId)}/tree/node${query}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+  syncNodeTree(
+    workflowId: string,
+    nodeId: string,
+    runId?: string
+  ): Promise<{
+    ok: boolean;
+    filePath: string;
+    tree: TreeViewDocument | null;
+    stats: TreeViewStats | null;
+    output?: string;
+  }> {
+    const query = runId ? `?runId=${encodeURIComponent(runId)}` : '';
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/nodes/${encodeURIComponent(nodeId)}/tree/sync${query}`,
+      {
+        method: 'POST',
+      }
+    );
+  },
+  getTreeAssetUrl(
+    workflowId: string,
+    nodeId: string,
+    assetPath: string,
+    runId?: string
+  ): string {
+    const params = new URLSearchParams({
+      workflowId,
+      nodeId,
+      path: assetPath,
+    });
+    if (runId) params.set('runId', runId);
+    return `/api/tree-asset?${params.toString()}`;
+  },
+  getTreeReportUrl(
+    workflowId: string,
+    nodeId: string,
+    reportPath: string,
+    runId?: string
+  ): string {
+    const params = new URLSearchParams({
+      workflowId,
+      nodeId,
+      path: reportPath,
+    });
+    if (runId) params.set('runId', runId);
+    return `/api/tree-report?${params.toString()}`;
+  },
   pickDirectory(initialPath?: string): Promise<{
     cancelled: boolean;
     path?: string;

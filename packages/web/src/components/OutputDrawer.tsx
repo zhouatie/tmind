@@ -27,6 +27,7 @@ export interface OutputDrawerProps {
   onStop: () => void;
   onCleanup?: () => void;
   onOpenExternal?: (url: string) => void;
+  onOpenTreeView?: () => void;
   onFollowUp?: (input: string) => Promise<void>;
   onClose: () => void;
 }
@@ -46,6 +47,7 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
   onStop,
   onCleanup,
   onOpenExternal,
+  onOpenTreeView,
   onFollowUp,
   onClose,
 }) => {
@@ -78,6 +80,7 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
   const isRunning = status === 'running';
   const isWaiting = status === 'waiting';
   const externalUrl = runtime?.externalUrl;
+  const treeViewFile = runtime?.treeViewFile;
   const showComposer = Boolean(followUp && canFollowUp && onFollowUp);
   const showHeaderCleanup =
     node.kind === 'tool' &&
@@ -304,6 +307,16 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
           {displayDetail && <span className="drawer-title-detail">{displayDetail}</span>}
         </h2>
         <div className="drawer-actions">
+          {treeViewFile && onOpenTreeView && (
+            <button
+              type="button"
+              className="node-action-btn accent"
+              title="打开导图视图"
+              onClick={onOpenTreeView}
+            >
+              <Icon name="hierarchy" color="#0071E3" />
+            </button>
+          )}
           {externalUrl && onOpenExternal && !isWaiting && (
             <button
               type="button"
