@@ -6,6 +6,12 @@
   "icon": "checklist",
   "mode": "oneshot",
   "applicableParents": ["root", "*"],
+  "consumes": ["agent-cli"],
+  "configMeta": {
+    "agent-cli": {
+      "defaultProfile": "balanced"
+    }
+  },
   "provides": {
     "cwd": "{{output.json.cwd}}",
     "treeViewFile": "{{output.json.treeViewFile || output.context.treeViewFile}}",

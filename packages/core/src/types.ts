@@ -5,11 +5,41 @@ export type ToolParamType =
   | 'file'
   | 'select'
   | 'boolean'
-  | 'number';
+  | 'number'
+  | 'table';
 
 export interface ToolParamOption {
   label: string;
   value: string;
+}
+
+export interface ToolConfigTableInheritDisplay {
+  tableKey: string;
+  rowField: string;
+  sourceColumnKey?: string;
+  emptyLabel?: string;
+}
+
+export interface ToolConfigTableColumn {
+  key: string;
+  label: string;
+  type: 'text' | 'select' | 'boolean' | 'readonly';
+  width?: string;
+  placeholder?: string;
+  options?: ToolParamOption[];
+  dependsOn?: string;
+  optionsByDependsOn?: Record<string, ToolParamOption[]>;
+  editableWhen?: ToolParamVisibilityCondition | ToolParamVisibilityCondition[];
+  inheritDisplay?: ToolConfigTableInheritDisplay;
+  seedFromInheritOnEnable?: boolean;
+}
+
+export interface ToolConfigTableRowMeta {
+  id: string;
+  label: string;
+  meta?: string;
+  lockedColumns?: Record<string, string | boolean>;
+  allowedOptions?: Record<string, string[]>;
 }
 
 export type ToolParamScalar = string | number | boolean;
@@ -33,6 +63,8 @@ export interface ToolParamField {
   optionsCommand?: string;
   advanced?: boolean;
   visibleWhen?: ToolParamVisibilityCondition | ToolParamVisibilityCondition[];
+  columns?: ToolConfigTableColumn[];
+  rows?: ToolConfigTableRowMeta[];
 }
 
 export type ToolExecutionMode = 'oneshot' | 'daemon' | 'config';
@@ -60,9 +92,16 @@ export interface ToolCleanupConfig {
 
 export interface ToolConfigureConfig {
   title?: string;
-  params: ToolParamField[];
+  params?: ToolParamField[];
   readCommand?: string;
   saveCommand: string;
+  saveInput?: 'template' | 'json-stdin';
+}
+
+export interface ToolConfigData {
+  values: Record<string, unknown>;
+  optionsByKey: Record<string, ToolParamOption[]>;
+  params?: ToolParamField[];
 }
 
 export interface ToolManifest {
@@ -74,6 +113,8 @@ export interface ToolManifest {
   mode: ToolExecutionMode;
   applicableParents?: string[];
   provides?: Record<string, string>;
+  consumes?: string[];
+  configMeta?: Record<string, unknown>;
   externalUrl?: string;
   treeViewFile?: string;
   treeViewSelectable?: boolean;

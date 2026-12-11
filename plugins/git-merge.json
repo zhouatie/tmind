@@ -205,58 +205,10 @@
   "command": "REPO_DIR={{shell:params.repoPath || shell:context.cwd}}; [ -n \"$REPO_DIR\" ] || REPO_DIR=\"$PWD\"; set -- merge --repo \"$REPO_DIR\"; if [ -z {{shell:params.repoPath}} ] && [ -n {{shell:context.repoRoot}} ]; then set -- \"$@\" --repo-root {{shell:context.repoRoot}}; fi; if [ -n {{shell:params.sourceBranch}} ]; then set -- \"$@\" --source {{shell:params.sourceBranch}}; elif [ -z {{shell:params.repoPath}} ] && [ -n {{shell:context.branch}} ]; then set -- \"$@\" --source {{shell:context.branch}}; fi; if [ -n {{shell:params.targetBranch}} ]; then set -- \"$@\" --target {{shell:params.targetBranch}}; fi; if [ -n {{shell:params.strategy}} ]; then set -- \"$@\" --strategy {{shell:params.strategy}}; fi; if [ -n {{shell:params.aiProvider}} ]; then set -- \"$@\" --ai {{shell:params.aiProvider}}; fi; if [ {{shell:params.aiProvider}} = \"custom\" ] && [ -n {{shell:params.aiCmd}} ]; then set -- \"$@\" --ai-cmd {{shell:params.aiCmd}}; fi; if [ -n {{shell:params.aiProfile}} ] && [ {{shell:params.aiProvider}} != \"none\" ] && [ {{shell:params.aiProvider}} != \"custom\" ]; then set -- \"$@\" --ai-profile {{shell:params.aiProfile}}; fi; if [ -n {{shell:params.aiModel}} ] && [ {{shell:params.aiProvider}} != \"none\" ] && [ {{shell:params.aiProvider}} != \"custom\" ]; then set -- \"$@\" --ai-model {{shell:params.aiModel}}; fi; if [ {{shell:params.aiProvider}} != \"none\" ] && [ -n {{shell:params.aiPrompt}} ]; then set -- \"$@\" --ai-prompt {{shell:params.aiPrompt}}; fi; if [ -n {{shell:params.deleteSource}} ]; then set -- \"$@\" --delete-source {{shell:params.deleteSource}}; fi; if [ {{shell:params.pullTarget}} = \"true\" ]; then set -- \"$@\" --pull-target; fi; if [ {{shell:params.push}} = \"true\" ]; then set -- \"$@\" --push; fi; if [ -n {{shell:params.message}} ]; then set -- \"$@\" --message {{shell:params.message}}; fi; git-merge-cli \"$@\"",
   "checkCommand": "which git-merge-cli && which git",
   "installCommand": "if [ -d ./plugins/tools/git-merge ]; then npm install -g ./plugins/tools/git-merge && (which agent-cli >/dev/null 2>&1 || [ ! -d ./plugins/tools/agent-cli ] || npm install -g ./plugins/tools/agent-cli); else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/git-merge ./plugins/tools/agent-cli' >&2; exit 1; fi",
-  "configure": {
-    "readCommand": "agent-cli config read-form --caller git-merge",
-    "saveCommand": "agent-cli config write-form --caller git-merge --profile {{shell:params.profile}} --model {{shell:params.model}} --level {{shell:params.level}}",
-    "params": [
-      {
-        "key": "profile",
-        "label": "默认档位",
-        "type": "select",
-        "default": "coding",
-        "options": [
-          {
-            "label": "轻量快速（fast）",
-            "value": "fast"
-          },
-          {
-            "label": "均衡（balanced）",
-            "value": "balanced"
-          },
-          {
-            "label": "强推理（coding）",
-            "value": "coding"
-          }
-        ],
-        "optionsCommand": "agent-cli profiles --format options --no-default"
-      },
-      {
-        "key": "model",
-        "label": "指定模型",
-        "type": "select",
-        "default": "",
-        "options": [
-          {
-            "label": "跟随档位默认",
-            "value": ""
-          }
-        ],
-        "optionsCommand": "agent-cli models --format options --include-empty --empty-label '跟随档位默认'"
-      },
-      {
-        "key": "level",
-        "label": "推理强度",
-        "type": "select",
-        "default": "",
-        "advanced": true,
-        "options": [
-          { "label": "跟随档位默认", "value": "" },
-          { "label": "low", "value": "low" },
-          { "label": "medium", "value": "medium" },
-          { "label": "high", "value": "high" },
-          { "label": "xhigh", "value": "xhigh" }
-        ]
-      }
-    ]
+  "consumes": ["agent-cli"],
+  "configMeta": {
+    "agent-cli": {
+      "defaultProfile": "coding"
+    }
   }
 }

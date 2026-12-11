@@ -91,6 +91,7 @@ export const api = {
   getToolConfig(id: string): Promise<{
     values: Record<string, unknown>;
     optionsByKey: Record<string, ToolParamOption[]>;
+    params?: ToolParamField[];
   }> {
     return request(`/api/tools/${encodeURIComponent(id)}/config`);
   },

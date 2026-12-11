@@ -235,6 +235,6 @@ export interface WorkflowDocument {
 5. `git-push.json` — Git 推送远程（`category: "工作区"`，`mode: "oneshot"`，调用 `git-push-cli`）
 6. `node-service.json` — 启动 Node 服务（`category: "开发"`，`mode: "daemon"`，`applicableParents: ["capability:cwd"]`，支持自定义脚本如 `npm run dev`）
 7. `shell-command.json` — 执行 Shell 命令（`category: "开发"`，`mode: "oneshot"`，`applicableParents: ["*"]`）
-8. `t3-thread.json` — T3 开发任务（`category: "AI"`，`mode: "oneshot"`，调用 `t3-thread-cli`）
+8. `t3-thread.json` — T3 开发任务（`category: "AI"`，`mode: "oneshot"`，调用 `agent-cli start`）
 
 其余业务或外部插件维护在独立插件仓库中，通过同一 `tmind tool install <dir>` 协议加载。

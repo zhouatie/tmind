@@ -7,6 +7,9 @@ export function getDefaultParamValue(field: ToolParamField): unknown {
   if (field.type === 'boolean') {
     return false;
   }
+  if (field.type === 'table') {
+    return {};
+  }
   return '';
 }
 
@@ -97,6 +100,9 @@ export function isParamFieldModified(field: ToolParamField, value: unknown): boo
   if (field.type === 'boolean') {
     return Boolean(value) !== Boolean(fallback);
   }
+  if (field.type === 'table') {
+    return Boolean(value && typeof value === 'object' && Object.keys(value as object).length > 0);
+  }
   return String(value ?? '').trim() !== String(fallback ?? '').trim();
 }
 
@@ -123,7 +129,7 @@ export function collectVisibleParamValues(
     if (isParamFieldVisible(field, values, fields)) {
       next[field.key] = values[field.key];
     } else {
-      next[field.key] = field.type === 'boolean' ? false : '';
+      next[field.key] = field.type === 'boolean' ? false : field.type === 'table' ? {} : '';
     }
   }
   return next;

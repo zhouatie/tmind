@@ -32,13 +32,98 @@ export const BUILTIN_CONFIG = {
   },
   callerDefaults: {
     'git-commit': 'fast',
-    'overmind-task': 'fast',
-    'overmind-testcase': 'balanced',
     'git-merge': 'coding',
+    'midscene': 'balanced',
     't3-thread': 'coding',
     't3-session': 'coding',
   },
 };
+
+export function getBackendsDir(configPath) {
+  return path.join(path.dirname(configPath), 'backends');
+}
+
+function normalizeBackendModelEntry(entry) {
+  if (typeof entry === 'string') {
+    const v = entry.trim();
+    return v ? { value: v, label: v } : null;
+  }
+  if (!entry || typeof entry !== 'object') return null;
+  const value = typeof entry.value === 'string' ? entry.value.trim() : '';
+  if (!value) return null;
+  const label = typeof entry.label === 'string' && entry.label.trim() ? entry.label.trim() : value;
+  return { value, label };
+}
+
+export function normalizeRegisteredBackend(id, raw) {
+  const key = String(id || '').trim().toLowerCase();
+  if (!key || VALID_BACKENDS.has(key) || !/^[a-z0-9][a-z0-9-_]*$/.test(key)) {
+    return null;
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return null;
+  }
+  const label = typeof raw.label === 'string' && raw.label.trim() ? raw.label.trim() : key;
+  const command = typeof raw.command === 'string' ? raw.command.trim() : '';
+  const checkCommand = typeof raw.checkCommand === 'string' ? raw.checkCommand.trim() : '';
+  const models = Array.isArray(raw.models)
+    ? raw.models.map(normalizeBackendModelEntry).filter(Boolean)
+    : [];
+  const optionKey = typeof raw.optionKey === 'string' ? raw.optionKey.trim() : '';
+  return {
+    id: key,
+    label,
+    ...(command ? { command } : {}),
+    ...(checkCommand ? { checkCommand } : {}),
+    ...(optionKey ? { optionKey } : {}),
+    models,
+  };
+}
+
+export function loadRegisteredBackends(configPath, inlineBackends = null, fsImpl = fs) {
+  const result = {};
+  const dir = getBackendsDir(configPath);
+  if (fsImpl.existsSync(dir)) {
+    try {
+      const entries = fsImpl.readdirSync(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+        try {
+          const parsed = JSON.parse(fsImpl.readFileSync(path.join(dir, entry.name), 'utf-8'));
+          const fallbackId = entry.name.replace(/\.json$/i, '');
+          const normalized = normalizeRegisteredBackend(parsed?.id || fallbackId, parsed);
+          if (normalized) {
+            result[normalized.id] = normalized;
+          }
+        } catch {
+          // ignore malformed drop-in backend files
+        }
+      }
+    } catch {
+      // ignore unreadable directory
+    }
+  }
+  if (inlineBackends && typeof inlineBackends === 'object' && !Array.isArray(inlineBackends)) {
+    for (const [id, raw] of Object.entries(inlineBackends)) {
+      const normalized = normalizeRegisteredBackend(id, raw);
+      if (normalized) {
+        result[normalized.id] = normalized;
+      }
+    }
+  }
+  return result;
+}
+
+export function isValidBackendName(name, extraBackends = null) {
+  const normalized = String(name || '').trim().toLowerCase();
+  if (!normalized) return false;
+  if (VALID_BACKENDS.has(normalized)) return true;
+  if (extraBackends instanceof Set) return extraBackends.has(normalized);
+  if (extraBackends && typeof extraBackends === 'object') {
+    return Object.prototype.hasOwnProperty.call(extraBackends, normalized);
+  }
+  return false;
+}
 
 export function getConfigPath(env = process.env, homeDir = os.homedir()) {
   const explicit = typeof env?.AGENT_CLI_CONFIG === 'string' ? env.AGENT_CLI_CONFIG.trim() : '';
@@ -76,13 +161,13 @@ function normalizeOptions(raw) {
   return out;
 }
 
-function normalizeProfile(name, raw, fallback = {}) {
+function normalizeProfile(name, raw, fallback = {}, extraBackends = null) {
   const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const backendRaw =
     typeof src.backend === 'string' && src.backend.trim()
       ? src.backend.trim().toLowerCase()
       : fallback.backend || 'auto';
-  const backend = VALID_BACKENDS.has(backendRaw) ? backendRaw : 'auto';
+  const backend = isValidBackendName(backendRaw, extraBackends) ? backendRaw : 'auto';
   return {
     label:
       typeof src.label === 'string' && src.label.trim()
@@ -107,13 +192,13 @@ function normalizeProfile(name, raw, fallback = {}) {
   };
 }
 
-function normalizeCallerOverride(raw) {
+function normalizeCallerOverride(raw, extraBackends = null) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     return null;
   }
   const backendRaw =
     typeof raw.backend === 'string' ? raw.backend.trim().toLowerCase() : '';
-  const backend = VALID_BACKENDS.has(backendRaw) && backendRaw !== 'auto' ? backendRaw : '';
+  const backend = isValidBackendName(backendRaw, extraBackends) ? backendRaw : '';
   const provider = typeof raw.provider === 'string' ? raw.provider.trim() : '';
   const model = typeof raw.model === 'string' ? raw.model.trim() : '';
   const options = normalizeOptions(raw.options);
@@ -128,21 +213,42 @@ function normalizeCallerOverride(raw) {
   };
 }
 
-export function mergeWithBuiltinConfig(rawUserConfig) {
+export function mergeWithBuiltinConfig(rawUserConfig, extraBackends = null) {
   const user =
     rawUserConfig && typeof rawUserConfig === 'object' && !Array.isArray(rawUserConfig)
       ? rawUserConfig
       : {};
 
+  const inlineBackends = {};
+  if (user.backends && typeof user.backends === 'object' && !Array.isArray(user.backends)) {
+    for (const [id, rawBackend] of Object.entries(user.backends)) {
+      const normalized = normalizeRegisteredBackend(id, rawBackend);
+      if (normalized) {
+        inlineBackends[normalized.id] = normalized;
+      }
+    }
+  }
+
+  const allExtraBackends = {
+    ...(extraBackends && typeof extraBackends === 'object' && !(extraBackends instanceof Set)
+      ? extraBackends
+      : {}),
+    ...inlineBackends,
+  };
+  const validExtraSet = new Set([
+    ...Object.keys(allExtraBackends),
+    ...(extraBackends instanceof Set ? Array.from(extraBackends) : []),
+  ]);
+
   const profiles = {};
   for (const [name, builtinProfile] of Object.entries(BUILTIN_CONFIG.profiles)) {
-    profiles[name] = normalizeProfile(name, user.profiles?.[name], builtinProfile);
+    profiles[name] = normalizeProfile(name, user.profiles?.[name], builtinProfile, validExtraSet);
   }
   if (user.profiles && typeof user.profiles === 'object' && !Array.isArray(user.profiles)) {
     for (const [name, rawProfile] of Object.entries(user.profiles)) {
       const key = String(name || '').trim();
       if (!key || profiles[key]) continue;
-      profiles[key] = normalizeProfile(key, rawProfile);
+      profiles[key] = normalizeProfile(key, rawProfile, {}, validExtraSet);
     }
   }
 
@@ -170,7 +276,7 @@ export function mergeWithBuiltinConfig(rawUserConfig) {
     for (const [caller, rawOverride] of Object.entries(user.callerOverrides)) {
       const k = String(caller || '').trim();
       if (!k) continue;
-      const normalizedOverride = normalizeCallerOverride(rawOverride);
+      const normalizedOverride = normalizeCallerOverride(rawOverride, validExtraSet);
       if (normalizedOverride) {
         callerOverrides[k] = normalizedOverride;
       }
@@ -184,7 +290,9 @@ export function mergeWithBuiltinConfig(rawUserConfig) {
 
   const defaultBackendRaw =
     typeof user.defaultBackend === 'string' ? user.defaultBackend.trim().toLowerCase() : '';
-  const defaultBackend = VALID_BACKENDS.has(defaultBackendRaw) ? defaultBackendRaw : '';
+  const defaultBackend = isValidBackendName(defaultBackendRaw, validExtraSet)
+    ? defaultBackendRaw
+    : '';
 
   const defaultProvider =
     typeof user.defaultProvider === 'string' ? user.defaultProvider.trim() : '';
@@ -194,6 +302,7 @@ export function mergeWithBuiltinConfig(rawUserConfig) {
     defaultProfile,
     ...(defaultBackend ? { defaultBackend } : {}),
     ...(defaultProvider ? { defaultProvider } : {}),
+    ...(Object.keys(inlineBackends).length > 0 ? { backends: inlineBackends } : {}),
     profiles,
     callerDefaults,
     ...(Object.keys(callerOverrides).length > 0 ? { callerOverrides } : {}),
@@ -207,10 +316,12 @@ export function loadConfig(options = {}) {
   const configPath = options.configPath || getConfigPath(env, homeDir);
 
   if (!fsImpl.existsSync(configPath)) {
+    const registeredBackends = loadRegisteredBackends(configPath, null, fsImpl);
     return {
       configPath,
       exists: false,
-      config: mergeWithBuiltinConfig(null),
+      config: mergeWithBuiltinConfig(null, registeredBackends),
+      registeredBackends,
     };
   }
 
@@ -224,15 +335,19 @@ export function loadConfig(options = {}) {
     );
   }
 
+  const registeredBackends = loadRegisteredBackends(configPath, parsed?.backends, fsImpl);
   return {
     configPath,
     exists: true,
-    config: mergeWithBuiltinConfig(parsed),
+    config: mergeWithBuiltinConfig(parsed, registeredBackends),
+    registeredBackends,
   };
 }
 
-export function saveConfig(configPath, config, fsImpl = fs) {
-  const normalized = mergeWithBuiltinConfig(config);
+export function saveConfig(configPath, config, fsImpl = fs, extraBackends = null) {
+  const registeredBackends =
+    extraBackends || loadRegisteredBackends(configPath, config?.backends, fsImpl);
+  const normalized = mergeWithBuiltinConfig(config, registeredBackends);
   fsImpl.mkdirSync(path.dirname(configPath), { recursive: true });
   fsImpl.writeFileSync(configPath, `${JSON.stringify(normalized, null, 2)}\n`, 'utf-8');
   return normalized;
@@ -245,7 +360,12 @@ export function saveConfig(configPath, config, fsImpl = fs) {
  *   - "claude:haiku"                   -> { backend: "claude", provider: "", model: "haiku" }
  *   - "t3:antigravity_2/gemini-4-neon" -> { backend: "t3", provider: "antigravity_2", model: "gemini-4-neon" }
  */
-export function parseModelSpec(rawModel, explicitProvider = '', explicitBackend = '') {
+export function parseModelSpec(
+  rawModel,
+  explicitProvider = '',
+  explicitBackend = '',
+  extraBackends = null
+) {
   const trimmed = typeof rawModel === 'string' ? rawModel.trim() : '';
   const providerOut = typeof explicitProvider === 'string' ? explicitProvider.trim() : '';
   const backendOut = typeof explicitBackend === 'string' ? explicitBackend.trim().toLowerCase() : '';
@@ -257,11 +377,18 @@ export function parseModelSpec(rawModel, explicitProvider = '', explicitBackend 
   let working = trimmed;
   let parsedBackend = backendOut;
 
-  // Support optional backend prefix: "t3:...", "claude:...", "codex:..."
+  // Support optional backend prefix: "t3:...", "claude:...", "codex:...", or registered "<backend>:..."
   const colonIdx = working.indexOf(':');
   if (!parsedBackend && colonIdx > 0) {
     const maybeBackend = working.slice(0, colonIdx).trim().toLowerCase();
-    if (maybeBackend === 't3' || maybeBackend === 'claude' || maybeBackend === 'codex') {
+    if (
+      maybeBackend === 't3' ||
+      maybeBackend === 'claude' ||
+      maybeBackend === 'codex' ||
+      (maybeBackend !== 'auto' &&
+        maybeBackend !== 'custom' &&
+        isValidBackendName(maybeBackend, extraBackends))
+    ) {
       parsedBackend = maybeBackend;
       working = working.slice(colonIdx + 1).trim();
     }
@@ -286,8 +413,21 @@ export function parseModelSpec(rawModel, explicitProvider = '', explicitBackend 
   };
 }
 
-export function resolveExecutionConfig(flags = {}, configInput = null, env = process.env) {
-  const config = configInput ? mergeWithBuiltinConfig(configInput) : mergeWithBuiltinConfig(null);
+export function resolveExecutionConfig(
+  flags = {},
+  configInput = null,
+  env = process.env,
+  extraBackends = null
+) {
+  const registeredBackends = {
+    ...(configInput?.backends && typeof configInput.backends === 'object' ? configInput.backends : {}),
+    ...(extraBackends && typeof extraBackends === 'object' && !(extraBackends instanceof Set)
+      ? extraBackends
+      : {}),
+  };
+  const config = configInput
+    ? mergeWithBuiltinConfig(configInput, registeredBackends)
+    : mergeWithBuiltinConfig(null, registeredBackends);
   const caller = typeof flags.caller === 'string' ? flags.caller.trim() : '';
 
   const rawRequestedProfile = typeof flags.profile === 'string' ? flags.profile.trim() : '';
@@ -343,9 +483,14 @@ export function resolveExecutionConfig(flags = {}, configInput = null, env = pro
   const envModelRaw = typeof env?.AGENT_MODEL === 'string' ? env.AGENT_MODEL.trim() : '';
   const envProviderRaw = typeof env?.AGENT_PROVIDER === 'string' ? env.AGENT_PROVIDER.trim() : '';
 
-  const parsedFlagSpec = parseModelSpec(flagModelRaw, flagProviderRaw, explicitBackend);
+  const parsedFlagSpec = parseModelSpec(
+    flagModelRaw,
+    flagProviderRaw,
+    explicitBackend,
+    registeredBackends
+  );
   const parsedEnvSpec = !flagModelRaw && envModelRaw
-    ? parseModelSpec(envModelRaw, envProviderRaw, envBackend)
+    ? parseModelSpec(envModelRaw, envProviderRaw, envBackend, registeredBackends)
     : { backend: envBackend, provider: envProviderRaw, model: '' };
 
   const rawCallerOverride =
@@ -361,12 +506,21 @@ export function resolveExecutionConfig(flags = {}, configInput = null, env = pro
       rawCallerOverride.backend === 'auto' ||
       rawCallerOverride.backend === explicitBackend);
 
-  // Only inherit profile's provider/model/options if the forced backend is compatible with the profile's backend
+  const effectiveBackendBeforeFlag =
+    (callerOverrideBackendMatches && rawCallerOverride.backend) ||
+    resolvedProfile.backend ||
+    config.defaultBackend ||
+    'auto';
+
+  // Only inherit profile's provider/model/options if the effective backend is compatible with the profile's backend
   const profileBackendMatches =
-    !explicitBackend ||
-    explicitBackend === 'auto' ||
-    resolvedProfile.backend === 'auto' ||
-    resolvedProfile.backend === explicitBackend;
+    (!explicitBackend ||
+      explicitBackend === 'auto' ||
+      resolvedProfile.backend === 'auto' ||
+      resolvedProfile.backend === explicitBackend) &&
+    (!callerOverrideBackendMatches ||
+      !rawCallerOverride.backend ||
+      resolvedProfile.backend === rawCallerOverride.backend);
 
   const callerHasOwnModel = Boolean(callerOverrideBackendMatches && rawCallerOverride.model);
   const callerSameAsProfileModel =
@@ -374,20 +528,17 @@ export function resolveExecutionConfig(flags = {}, configInput = null, env = pro
     (rawCallerOverride.model === resolvedProfile.model &&
       (!rawCallerOverride.provider || rawCallerOverride.provider === resolvedProfile.provider));
 
-  const baseBackend =
-    (callerOverrideBackendMatches && rawCallerOverride.backend) ||
-    resolvedProfile.backend ||
-    config.defaultBackend ||
-    'auto';
+  const baseBackend = effectiveBackendBeforeFlag;
 
   let backend =
     parsedFlagSpec.backend ||
     parsedEnvSpec.backend ||
     baseBackend;
 
-  if (!VALID_BACKENDS.has(backend)) {
+  if (!isValidBackendName(backend, registeredBackends)) {
+    const validList = [...Array.from(VALID_BACKENDS), ...Object.keys(registeredBackends)];
     throw new Error(
-      `不支持的 backend "${backend}"（可选: ${Array.from(VALID_BACKENDS).join(', ')}）`
+      `不支持的 backend "${backend}"（可选: ${validList.join(', ')}）`
     );
   }
 
@@ -449,9 +600,11 @@ export function resolveExecutionConfig(flags = {}, configInput = null, env = pro
     ...(hasFlagOptions ? flagOptions : {}),
   };
 
+  const registeredBackend = registeredBackends[backend] || null;
   const customCmd =
     (typeof flags.customCmd === 'string' && flags.customCmd.trim()) ||
     (profileBackendMatches && resolvedProfile.command ? resolvedProfile.command : '') ||
+    (registeredBackend?.command ? registeredBackend.command : '') ||
     '';
 
   return {
@@ -464,5 +617,6 @@ export function resolveExecutionConfig(flags = {}, configInput = null, env = pro
     model,
     options,
     customCmd,
+    ...(registeredBackend ? { registeredBackend } : {}),
   };
 }

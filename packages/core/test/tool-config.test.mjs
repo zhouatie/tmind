@@ -172,3 +172,54 @@ test('validateToolManifest supports mode "config" without command and hides it f
     /configure/
   );
 });
+
+test('readToolConfig supports dynamic schema, TMIND_TOOLS_FILE injection, and json-stdin saveInput', async () => {
+  const prevHome = process.env.TMIND_HOME;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmind-dyn-cfg-test-'));
+  const storeFile = path.join(tmpDir, 'saved.json');
+  process.env.TMIND_HOME = tmpDir;
+
+  try {
+    const registry = new ToolRegistry(tmpDir);
+    registry.installManifest({
+      id: 'consumer-plugin',
+      name: 'Consumer Plugin',
+      category: 'Test',
+      mode: 'oneshot',
+      command: 'echo hi',
+      consumes: ['shared-hub'],
+      configMeta: { 'shared-hub': { fixed: true } },
+    });
+
+    const hub = validateToolManifest({
+      id: 'shared-hub',
+      name: 'Shared Hub',
+      category: 'Test',
+      mode: 'config',
+      configure: {
+        readCommand: `node -e 'const fs=require("fs"); const tools=JSON.parse(fs.readFileSync(process.env.TMIND_TOOLS_FILE,"utf8")); const consumers=tools.filter(t=>(t.consumes||[]).includes("shared-hub")); console.log(JSON.stringify({ __tmindConfigSchema: true, params: [{ key: "matrix", label: "Matrix", type: "table", columns: [{ key: "mode", label: "Mode", type: "select", options: [{ label: "A", value: "a" }] }], rows: consumers.map(c => ({ id: c.id, label: c.name })) }], values: { matrix: Object.fromEntries(consumers.map(c => [c.id, { mode: "a" }])) } }));'`,
+        saveCommand: `node -e 'const fs=require("fs"); const input=fs.readFileSync(0,"utf8"); fs.writeFileSync(${JSON.stringify(storeFile)}, input);'`,
+        saveInput: 'json-stdin',
+      },
+    });
+
+    const readRes = await registry.readToolConfig(hub);
+    assert.equal(Array.isArray(readRes.params), true);
+    assert.equal(readRes.params?.[0]?.type, 'table');
+    assert.equal(readRes.params?.[0]?.rows?.length, 1);
+    assert.equal(readRes.params?.[0]?.rows?.[0]?.id, 'consumer-plugin');
+    assert.deepEqual(readRes.values, { matrix: { 'consumer-plugin': { mode: 'a' } } });
+
+    const saveRes = await registry.saveToolConfig(hub, {
+      matrix: { 'consumer-plugin': { mode: 'b' } },
+    });
+    assert.equal(saveRes.ok, true);
+    assert.deepEqual(JSON.parse(fs.readFileSync(storeFile, 'utf-8')), {
+      matrix: { 'consumer-plugin': { mode: 'b' } },
+    });
+  } finally {
+    if (prevHome === undefined) delete process.env.TMIND_HOME;
+    else process.env.TMIND_HOME = prevHome;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

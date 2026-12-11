@@ -239,58 +239,10 @@
   "command": "REPO_DIR={{shell:params.repoPath || shell:context.cwd}}; [ -n \"$REPO_DIR\" ] || REPO_DIR=\"$PWD\"; set -- commit --repo \"$REPO_DIR\"; if [ -n {{shell:params.message}} ]; then set -- \"$@\" --message {{shell:params.message}}; fi; if [ -n {{shell:params.aiProvider}} ] && [ {{shell:params.aiProvider}} != \"manual\" ]; then set -- \"$@\" --ai {{shell:params.aiProvider}}; fi; if [ {{shell:params.aiProvider}} = \"custom\" ] && [ -n {{shell:params.aiCmd}} ]; then set -- \"$@\" --ai-cmd {{shell:params.aiCmd}}; fi; if [ -n {{shell:params.aiProfile}} ] && [ {{shell:params.aiProvider}} != \"manual\" ] && [ {{shell:params.aiProvider}} != \"heuristic\" ] && [ {{shell:params.aiProvider}} != \"custom\" ]; then set -- \"$@\" --ai-profile {{shell:params.aiProfile}}; fi; if [ -n {{shell:params.aiModel}} ] && [ {{shell:params.aiProvider}} != \"manual\" ] && [ {{shell:params.aiProvider}} != \"heuristic\" ] && [ {{shell:params.aiProvider}} != \"custom\" ]; then set -- \"$@\" --ai-model {{shell:params.aiModel}}; fi; if [ -n {{shell:params.stage}} ]; then set -- \"$@\" --stage {{shell:params.stage}}; fi; if [ {{shell:params.aiProvider}} != \"manual\" ] && [ -n {{shell:params.style}} ]; then set -- \"$@\" --style {{shell:params.style}}; fi; if [ {{shell:params.aiProvider}} != \"manual\" ] && [ -n {{shell:params.lang}} ]; then set -- \"$@\" --lang {{shell:params.lang}}; fi; if [ -n {{shell:params.ifClean}} ]; then set -- \"$@\" --if-clean {{shell:params.ifClean}}; fi; if [ {{shell:params.noVerify}} = \"true\" ]; then set -- \"$@\" --no-verify; fi; if [ -n {{shell:params.aiPrompt}} ] && [ {{shell:params.aiProvider}} != \"manual\" ] && [ {{shell:params.aiProvider}} != \"heuristic\" ]; then set -- \"$@\" --ai-prompt {{shell:params.aiPrompt}}; fi; git-commit-cli \"$@\"",
   "checkCommand": "which git-commit-cli && which git",
   "installCommand": "if [ -d ./plugins/tools/git-commit ]; then npm install -g ./plugins/tools/git-commit && (which agent-cli >/dev/null 2>&1 || [ ! -d ./plugins/tools/agent-cli ] || npm install -g ./plugins/tools/agent-cli); else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/git-commit ./plugins/tools/agent-cli' >&2; exit 1; fi",
-  "configure": {
-    "readCommand": "agent-cli config read-form --caller git-commit",
-    "saveCommand": "agent-cli config write-form --caller git-commit --profile {{shell:params.profile}} --model {{shell:params.model}} --level {{shell:params.level}}",
-    "params": [
-      {
-        "key": "profile",
-        "label": "默认档位",
-        "type": "select",
-        "default": "fast",
-        "options": [
-          {
-            "label": "轻量快速（fast）",
-            "value": "fast"
-          },
-          {
-            "label": "均衡（balanced）",
-            "value": "balanced"
-          },
-          {
-            "label": "强推理（coding）",
-            "value": "coding"
-          }
-        ],
-        "optionsCommand": "agent-cli profiles --format options --no-default"
-      },
-      {
-        "key": "model",
-        "label": "指定模型",
-        "type": "select",
-        "default": "",
-        "options": [
-          {
-            "label": "跟随档位默认",
-            "value": ""
-          }
-        ],
-        "optionsCommand": "agent-cli models --format options --include-empty --empty-label '跟随档位默认'"
-      },
-      {
-        "key": "level",
-        "label": "推理强度",
-        "type": "select",
-        "default": "",
-        "advanced": true,
-        "options": [
-          { "label": "跟随档位默认", "value": "" },
-          { "label": "low", "value": "low" },
-          { "label": "medium", "value": "medium" },
-          { "label": "high", "value": "high" },
-          { "label": "xhigh", "value": "xhigh" }
-        ]
-      }
-    ]
+  "consumes": ["agent-cli"],
+  "configMeta": {
+    "agent-cli": {
+      "defaultProfile": "fast"
+    }
   }
 }

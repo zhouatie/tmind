@@ -5,8 +5,11 @@ import { spawn } from 'node:child_process';
 import {
   BUILTIN_CONFIG,
   VALID_BACKENDS,
+  getBackendsDir,
+  isValidBackendName,
   loadConfig,
   mergeWithBuiltinConfig,
+  normalizeRegisteredBackend,
   parseModelSpec,
   resolveExecutionConfig,
   saveConfig,
@@ -33,6 +36,10 @@ export function formatHelp() {
                                       列出已配置的模型档位
   agent-cli models [--json|--format options] [--include-empty]
                                       列出本机可用的模型选项（含 T3 收藏、目录与已配置模型）
+  agent-cli resolve [--caller <id>] [--profile <name>] [--backend <name>] [--model <spec>] [--json]
+                                      解析当前生效的后端、模型与参数（供插件统一读取）
+  agent-cli backends <list|register|remove> [options]
+                                      管理可扩展 Agent 后端注册（~/.config/agent-cli/backends/*.json）
   agent-cli config <show|path|init|set|set-caller|read-form|write-form> [options]
                                       查看或修改集中式模型档位配置
   agent-cli doctor [--cwd <dir>]      检测后端可用性、探测 T3 Provider 并展示各插件生效模型
@@ -108,6 +115,8 @@ export function parseArgs(argv) {
     'clear-provider',
     'open',
     'wait-continue',
+    'schema',
+    'stdin',
     'help',
   ]);
 
@@ -300,7 +309,27 @@ async function isBinaryAvailable(bin, deps) {
   }
 }
 
-export async function resolveBackend(requestedBackend, customCmd, deps) {
+async function isRegisteredBackendAvailable(backendDef, deps) {
+  if (!backendDef) return false;
+  if (!backendDef.checkCommand) return true;
+  const execShell = deps.execShell || defaultExecShell;
+  try {
+    const res = await execShell(backendDef.checkCommand, {
+      env: deps.env || process.env,
+      timeoutMs: 5000,
+    });
+    return res.code === 0;
+  } catch {
+    return false;
+  }
+}
+
+export async function resolveBackend(
+  requestedBackend,
+  customCmd,
+  deps,
+  registeredBackends = {}
+) {
   const mode = String(requestedBackend || 'auto').trim().toLowerCase();
   if (mode === 'custom') {
     if (!customCmd || !customCmd.trim()) {
@@ -315,10 +344,26 @@ export async function resolveBackend(requestedBackend, customCmd, deps) {
     }
     return mode;
   }
+  if (registeredBackends && registeredBackends[mode]) {
+    const def = registeredBackends[mode];
+    const ok = await isRegisteredBackendAvailable(def, deps);
+    if (!ok) {
+      throw new Error(`未检测到扩展后端 "${def.label || mode}"，请先安装对应 CLI`);
+    }
+    if (!customCmd && !def.command) {
+      throw new Error(`扩展后端 "${mode}" 未配置执行 command，无法通过 agent-cli 直接执行`);
+    }
+    return mode;
+  }
   if (mode === 'auto') {
     for (const candidate of ['t3', 'claude', 'codex']) {
       if (await isBinaryAvailable(candidate, deps)) {
         return candidate;
+      }
+    }
+    for (const def of Object.values(registeredBackends || {})) {
+      if (def.command && (await isRegisteredBackendAvailable(def, deps))) {
+        return def.id;
       }
     }
     throw new Error('未检测到可用的 Agent 后端 CLI（t3 / claude / codex），请至少安装其中之一');
@@ -526,7 +571,13 @@ export async function executeAgent(request, deps = {}) {
   const env = deps.env || process.env;
   const timeoutMs = request.timeoutMs ?? (request.mode === 'edit' ? 0 : 300_000);
 
-  const backend = await resolveBackend(request.backend, request.customCmd, deps);
+  const registeredBackends = request.registeredBackends || {};
+  const backend = await resolveBackend(
+    request.backend,
+    request.customCmd,
+    deps,
+    registeredBackends
+  );
   const baseEnv = { ...env };
   delete baseEnv.CLAUDECODE;
 
@@ -664,11 +715,13 @@ export async function executeAgent(request, deps = {}) {
     }
   }
 
-  if (backend === 'custom') {
+  if (backend === 'custom' || Boolean(registeredBackends[backend])) {
+    const registeredDef = registeredBackends[backend] || null;
+    const cmdToRun = request.customCmd || registeredDef?.command || '';
     const promptFile = path.join(os.tmpdir(), `agent-cli-prompt-${process.pid}-${Date.now()}.txt`);
     fsImpl.writeFileSync(promptFile, request.prompt, 'utf-8');
     try {
-      const res = await execShell(request.customCmd, {
+      const res = await execShell(cmdToRun, {
         cwd,
         env: {
           ...baseEnv,
@@ -676,10 +729,12 @@ export async function executeAgent(request, deps = {}) {
           AGENT_PROMPT: request.prompt,
           AGENT_PROMPT_FILE: promptFile,
           AGENT_MODE: request.mode,
+          AGENT_BACKEND: backend,
           AGENT_PROFILE: request.profile || '',
           AGENT_CALLER: request.caller || '',
           AGENT_PROVIDER: request.provider || '',
           AGENT_MODEL: request.model || '',
+          AGENT_OPTIONS_JSON: JSON.stringify(request.options || {}),
         },
         stdinText: request.prompt,
         forwardStderr: Boolean(request.forwardStderr),
@@ -695,7 +750,7 @@ export async function executeAgent(request, deps = {}) {
         threadId: '',
         threadLink: '',
         worktreePath: '',
-        backend: 'custom',
+        backend,
         profile: request.profile,
         provider: request.provider || '',
         model: request.model || '',
@@ -767,7 +822,8 @@ async function handleRunOrStart(subcommand, parsedArgs, deps) {
         customCmd: flags['custom-cmd'],
       },
       loaded.config,
-      env
+      env,
+      loaded.registeredBackends
     );
   } catch (err) {
     stderrWrite(`${err instanceof Error ? err.message : String(err)}\n`);
@@ -794,6 +850,7 @@ async function handleRunOrStart(subcommand, parsedArgs, deps) {
         model: execCfg.model,
         options: execCfg.options,
         customCmd: execCfg.customCmd,
+        registeredBackends: loaded.registeredBackends,
         title: flags.title ? String(flags.title).trim() : '',
         worktree: flags.worktree ? String(flags.worktree).trim() : '',
         branch: flags.branch ? String(flags.branch).trim() : '',
@@ -911,9 +968,10 @@ async function handleCreate(parsedArgs, deps) {
     return emitFailure('未检测到 t3 CLI，请先安装 T3 Code CLI 后重试');
   }
 
+  const loaded = loadConfig({ fs: fsImpl, env, homeDir: deps.homeDir, configPath: deps.configPath });
   const rawModelFlag = typeof flags.model === 'string' ? flags.model.trim() : '';
   if (rawModelFlag) {
-    const parsedModelFlag = parseModelSpec(rawModelFlag);
+    const parsedModelFlag = parseModelSpec(rawModelFlag, '', '', loaded.registeredBackends);
     if (parsedModelFlag.backend && parsedModelFlag.backend !== 't3') {
       return emitFailure(
         `创建 T3 会话仅支持 T3 模型，不支持 "${parsedModelFlag.backend}" 模型: ${rawModelFlag}`
@@ -921,7 +979,6 @@ async function handleCreate(parsedArgs, deps) {
     }
   }
 
-  const loaded = loadConfig({ fs: fsImpl, env, homeDir: deps.homeDir, configPath: deps.configPath });
   const caller = flags.caller || 't3-session';
 
   let execCfg;
@@ -936,7 +993,8 @@ async function handleCreate(parsedArgs, deps) {
         options,
       },
       loaded.config,
-      env
+      env,
+      loaded.registeredBackends
     );
   } catch (err) {
     return emitFailure(err instanceof Error ? err.message : String(err));
@@ -1246,16 +1304,35 @@ function readJsonSilent(filePath, fsImpl = fs) {
   }
 }
 
-function formatProfileModelValue(profile) {
+function formatProfileModelValue(profile, registeredBackends = {}) {
   if (!profile) return '';
   const backend = String(profile.backend || 'auto').toLowerCase();
   const provider = String(profile.provider || '').trim();
   const model = String(profile.model || '').trim();
   if (!model) return '';
-  if (backend === 'claude' || backend === 'codex') {
+  if (
+    backend === 'claude' ||
+    backend === 'codex' ||
+    (registeredBackends && registeredBackends[backend])
+  ) {
     return `${backend}:${model}`;
   }
   return provider ? `${provider}/${model}` : model;
+}
+
+function formatRowModelValue(entry, rowBackend) {
+  if (!entry) return '';
+  const provider = String(entry.provider || '').trim();
+  const model = String(entry.model || '').trim();
+  if (!model) return '';
+  const effectiveBackend = String(rowBackend || entry.backend || '').toLowerCase();
+  if (effectiveBackend === 't3' || effectiveBackend === 'auto' || !effectiveBackend) {
+    if (entry.backend && entry.backend !== 't3' && entry.backend !== 'auto') {
+      return `${entry.backend}:${model}`;
+    }
+    return provider ? `${provider}/${model}` : model;
+  }
+  return `${effectiveBackend}:${model}`;
 }
 
 function extractProfileLevel(profile) {
@@ -1264,37 +1341,60 @@ function extractProfileLevel(profile) {
   return String(opts.thought_level || opts.effort || opts.reasoningEffort || '').trim();
 }
 
-function inferOptionKeyForProfile(backend, provider) {
+function inferOptionKeyForProfile(backend, provider, registeredBackends = {}) {
   const b = String(backend || '').toLowerCase();
   const p = String(provider || '').toLowerCase();
+  if (registeredBackends && registeredBackends[b]?.optionKey) {
+    return registeredBackends[b].optionKey;
+  }
   if (b === 'claude' || p.startsWith('claude')) return 'effort';
   if (b === 'codex' || p.startsWith('codex')) return 'reasoningEffort';
   if (p.startsWith('antigravity')) return 'thought_level';
   return '';
 }
 
-function applyFormProfileUpdate(existing, rawModelSpec, rawLevel) {
+function applyFormProfileUpdate(
+  existing,
+  rawModelSpec,
+  rawLevel,
+  rawBackend = undefined,
+  registeredBackends = {}
+) {
   const modelSpec = String(rawModelSpec ?? '').trim();
   const level = String(rawLevel ?? '').trim().toLowerCase();
+  const explicitBackend =
+    rawBackend !== undefined ? String(rawBackend ?? '').trim().toLowerCase() : '';
 
   if (!modelSpec) {
+    const nextBackend =
+      explicitBackend && isValidBackendName(explicitBackend, registeredBackends)
+        ? explicitBackend
+        : 'auto';
+    const nextOptions = {};
+    if (level && level !== 'default') {
+      const optKey = inferOptionKeyForProfile(nextBackend, '', registeredBackends) || 'effort';
+      nextOptions[optKey] = level;
+    }
     return {
       ...existing,
-      backend: 'auto',
+      backend: nextBackend,
       provider: '',
       model: '',
-      options: {},
+      options: nextOptions,
     };
   }
 
-  const parsed = parseModelSpec(modelSpec);
-  const nextBackend = parsed.backend || (parsed.provider ? 't3' : existing.backend || 't3');
+  const parsed = parseModelSpec(modelSpec, '', '', registeredBackends);
+  const nextBackend =
+    (explicitBackend && explicitBackend !== 'auto' ? explicitBackend : '') ||
+    parsed.backend ||
+    (parsed.provider ? 't3' : existing.backend || 't3');
   const nextProvider = nextBackend === 't3' ? parsed.provider || existing.provider || '' : '';
   const nextModel = parsed.model || '';
 
   const nextOptions = {};
   if (level && level !== 'default') {
-    const optKey = inferOptionKeyForProfile(nextBackend, nextProvider);
+    const optKey = inferOptionKeyForProfile(nextBackend, nextProvider, registeredBackends);
     if (optKey) {
       nextOptions[optKey] = level;
     }
@@ -1309,42 +1409,68 @@ function applyFormProfileUpdate(existing, rawModelSpec, rawLevel) {
   };
 }
 
-function applyCallerOverrideUpdate(existingOverride, targetProfile, rawModelSpec, rawLevel) {
+function applyCallerOverrideUpdate(
+  existingOverride,
+  targetProfile,
+  rawModelSpec,
+  rawLevel,
+  rawBackend = undefined,
+  registeredBackends = {}
+) {
   const modelSpec = String(rawModelSpec ?? '').trim();
   const level = String(rawLevel ?? '').trim().toLowerCase();
   const hasLevel = Boolean(level && level !== 'default');
+  const backendRaw =
+    rawBackend !== undefined ? String(rawBackend ?? '').trim().toLowerCase() : '';
+  const explicitBackend =
+    backendRaw && isValidBackendName(backendRaw, registeredBackends) ? backendRaw : '';
 
-  if (!modelSpec && !hasLevel) {
+  if (!modelSpec && !hasLevel && !explicitBackend) {
     return null;
   }
 
   if (!modelSpec) {
-    const optKey =
-      inferOptionKeyForProfile(targetProfile?.backend, targetProfile?.provider) || 'effort';
+    const effectiveBackend = explicitBackend || targetProfile?.backend || '';
+    const effectiveProvider =
+      explicitBackend && explicitBackend !== targetProfile?.backend
+        ? ''
+        : targetProfile?.provider || '';
+    const nextOptions = {};
+    if (hasLevel) {
+      const optKey =
+        inferOptionKeyForProfile(effectiveBackend, effectiveProvider, registeredBackends) ||
+        'effort';
+      nextOptions[optKey] = level;
+    }
     return {
-      options: { [optKey]: level },
+      ...(explicitBackend ? { backend: explicitBackend } : {}),
+      ...(Object.keys(nextOptions).length > 0 ? { options: nextOptions } : {}),
     };
   }
 
-  const parsed = parseModelSpec(modelSpec);
-  const nextBackend = parsed.backend || (parsed.provider ? 't3' : existingOverride?.backend || 't3');
+  const parsed = parseModelSpec(modelSpec, '', '', registeredBackends);
+  const nextBackend =
+    (explicitBackend && explicitBackend !== 'auto' ? explicitBackend : '') ||
+    parsed.backend ||
+    explicitBackend ||
+    (parsed.provider ? 't3' : existingOverride?.backend || targetProfile?.backend || 't3');
   const nextProvider = nextBackend === 't3' ? parsed.provider || existingOverride?.provider || '' : '';
   const nextModel = parsed.model || '';
   const nextOptions = {};
   if (hasLevel) {
-    const optKey = inferOptionKeyForProfile(nextBackend, nextProvider) || 'effort';
+    const optKey = inferOptionKeyForProfile(nextBackend, nextProvider, registeredBackends) || 'effort';
     nextOptions[optKey] = level;
   }
 
   return {
-    backend: nextBackend,
+    ...(nextBackend ? { backend: nextBackend } : {}),
     ...(nextProvider ? { provider: nextProvider } : {}),
     model: nextModel,
     ...(Object.keys(nextOptions).length > 0 ? { options: nextOptions } : {}),
   };
 }
 
-export async function discoverLocalModels(config, deps = {}) {
+export async function discoverLocalModels(config, deps = {}, registeredBackends = {}) {
   const fsImpl = deps.fs || fs;
   const env = deps.env || process.env;
   const homeDir = deps.homeDir || os.homedir();
@@ -1353,11 +1479,11 @@ export async function discoverLocalModels(config, deps = {}) {
   const items = [];
   const seen = new Set();
 
-  const addItem = ({ value, label, source, favorite = false }) => {
+  const addItem = ({ value, label, source, backend = 't3', favorite = false }) => {
     const v = String(value || '').trim();
     if (!v || seen.has(v)) return;
     seen.add(v);
-    items.push({ value: v, label: String(label || v).trim(), source, favorite });
+    items.push({ value: v, label: String(label || v).trim(), source, backend, favorite });
   };
 
   const settings = readJsonSilent(path.join(userdataDir, 'settings.json'), fsImpl);
@@ -1397,6 +1523,7 @@ export async function discoverLocalModels(config, deps = {}) {
         value: `${provider}/${model}`,
         label: `★ ${disp} · ${model}`,
         source: 't3-favorite',
+        backend: 't3',
         favorite: true,
       });
     }
@@ -1412,18 +1539,26 @@ export async function discoverLocalModels(config, deps = {}) {
       : []),
   ];
   for (const entry of configuredEntries) {
-    const val = formatProfileModelValue(entry);
+    const val = formatProfileModelValue(entry, registeredBackends);
     if (!val) continue;
+    const entryBackend =
+      entry.backend && entry.backend !== 'auto'
+        ? entry.backend
+        : entry.provider
+          ? 't3'
+          : 't3';
     const disp =
-      entry.backend === 'claude'
+      entryBackend === 'claude'
         ? 'Claude CLI'
-        : entry.backend === 'codex'
+        : entryBackend === 'codex'
           ? 'Codex CLI'
-          : getProviderDisplayName(entry.provider || '');
+          : registeredBackends?.[entryBackend]?.label ||
+            getProviderDisplayName(entry.provider || '');
     addItem({
       value: val,
       label: disp ? `${disp} · ${entry.model}` : val,
       source: 'configured',
+      backend: entryBackend,
     });
   }
 
@@ -1455,6 +1590,7 @@ export async function discoverLocalModels(config, deps = {}) {
         value: `${instanceId}/${slug}`,
         label: `${disp} · ${niceName}`,
         source: 't3-catalog',
+        backend: 't3',
       });
     }
   }
@@ -1466,6 +1602,7 @@ export async function discoverLocalModels(config, deps = {}) {
         value: `claude:${alias}`,
         label: `Claude CLI · ${alias}`,
         source: 'claude-cli',
+        backend: 'claude',
       });
     }
   }
@@ -1475,11 +1612,397 @@ export async function discoverLocalModels(config, deps = {}) {
         value: `codex:${alias}`,
         label: `Codex CLI · ${alias}`,
         source: 'codex-cli',
+        backend: 'codex',
+      });
+    }
+  }
+
+  // 5. Models declared by registered external backends
+  for (const [id, def] of Object.entries(registeredBackends || {})) {
+    for (const entry of def.models || []) {
+      const rawVal = entry.value.includes(':') ? entry.value : `${id}:${entry.value}`;
+      addItem({
+        value: rawVal,
+        label: `${def.label || id} · ${entry.label}`,
+        source: `backend:${id}`,
+        backend: id,
       });
     }
   }
 
   return items;
+}
+
+const BUILTIN_BACKEND_LABELS = {
+  auto: '自动',
+  t3: 'T3 Code',
+  claude: 'Claude Code',
+  codex: 'Codex',
+};
+
+function getBackendDisplayLabel(backendId, registeredBackends = {}) {
+  const id = String(backendId || '').trim().toLowerCase();
+  if (!id) return '跟随档位';
+  if (BUILTIN_BACKEND_LABELS[id]) return BUILTIN_BACKEND_LABELS[id];
+  if (registeredBackends?.[id]?.label) return registeredBackends[id].label;
+  return id;
+}
+
+function readInstalledAgentConsumers(env, fsImpl) {
+  const toolsFile = typeof env?.TMIND_TOOLS_FILE === 'string' ? env.TMIND_TOOLS_FILE.trim() : '';
+  if (!toolsFile || !fsImpl.existsSync(toolsFile)) return [];
+  try {
+    const parsed = JSON.parse(fsImpl.readFileSync(toolsFile, 'utf-8'));
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter(
+        (t) =>
+          t &&
+          typeof t.id === 'string' &&
+          t.id !== 'agent-cli' &&
+          Array.isArray(t.consumes) &&
+          t.consumes.includes('agent-cli')
+      )
+      .map((t) => {
+        const meta =
+          t.configMeta &&
+          typeof t.configMeta === 'object' &&
+          t.configMeta['agent-cli'] &&
+          typeof t.configMeta['agent-cli'] === 'object'
+            ? t.configMeta['agent-cli']
+            : {};
+        return {
+          id: t.id,
+          name: typeof t.name === 'string' && t.name.trim() ? t.name.trim() : t.id,
+          category: typeof t.category === 'string' ? t.category : '',
+          defaultProfile:
+            typeof meta.defaultProfile === 'string' ? meta.defaultProfile.trim() : '',
+          defaultBackend:
+            typeof meta.defaultBackend === 'string' ? meta.defaultBackend.trim().toLowerCase() : '',
+          allowedBackends: Array.isArray(meta.allowedBackends)
+            ? meta.allowedBackends
+                .map((b) => String(b || '').trim().toLowerCase())
+                .filter(Boolean)
+            : null,
+        };
+      });
+  } catch {
+    return [];
+  }
+}
+
+async function buildDynamicConfigSchema(loaded, deps) {
+  const fsImpl = deps.fs || fs;
+  const env = deps.env || process.env;
+  const { config, registeredBackends = {} } = loaded;
+  const models = await discoverLocalModels(config, deps, registeredBackends);
+
+  const [hasT3, hasClaude, hasCodex] = await Promise.all([
+    isBinaryAvailable('t3', deps),
+    isBinaryAvailable('claude', deps),
+    isBinaryAvailable('codex', deps),
+  ]);
+
+  const backendIds = ['t3', 'claude', 'codex', ...Object.keys(registeredBackends)];
+  const availableSet = new Set();
+  if (hasT3) availableSet.add('t3');
+  if (hasClaude) availableSet.add('claude');
+  if (hasCodex) availableSet.add('codex');
+  for (const [id, def] of Object.entries(registeredBackends)) {
+    if (await isRegisteredBackendAvailable(def, deps)) {
+      availableSet.add(id);
+    }
+  }
+
+  const profileBackendOptions = [
+    { label: '自动', value: 'auto' },
+    ...backendIds.map((id) => ({
+      label: getBackendDisplayLabel(id, registeredBackends),
+      value: id,
+    })),
+  ];
+
+  const modelsByBackend = {};
+  for (const id of backendIds) {
+    modelsByBackend[id] = [];
+  }
+  for (const item of models) {
+    const b = item.backend || 't3';
+    if (!modelsByBackend[b]) modelsByBackend[b] = [];
+    modelsByBackend[b].push({ label: item.label, value: item.value });
+  }
+
+  const modelOptionsByBackend = {
+    auto: [
+      { label: '默认模型', value: '' },
+      ...models.map((m) => ({ label: m.label, value: m.value })),
+    ],
+  };
+
+  for (const id of backendIds) {
+    const list = modelsByBackend[id] || [];
+    modelOptionsByBackend[id] = [{ label: '默认模型', value: '' }, ...list];
+  }
+
+  const levelOptions = [
+    { label: '默认', value: '' },
+    { label: 'low', value: 'low' },
+    { label: 'medium', value: 'medium' },
+    { label: 'high', value: 'high' },
+    { label: 'xhigh', value: 'xhigh' },
+  ];
+
+  const profileOrder = ['coding', 'balanced', 'fast'];
+  const allProfileKeys = [
+    ...profileOrder.filter((k) => config.profiles[k]),
+    ...Object.keys(config.profiles).filter((k) => !profileOrder.includes(k)),
+  ];
+
+  const profileShortLabels = {
+    coding: '强推理',
+    balanced: '均衡',
+    fast: '轻量快速',
+  };
+
+  const profileRows = allProfileKeys.map((key) => ({
+    id: key,
+    label: profileShortLabels[key] || config.profiles[key]?.label || key,
+    meta: key,
+  }));
+
+  const profileValues = {};
+  for (const key of allProfileKeys) {
+    const prof = config.profiles[key];
+    const rowBackend = prof.backend || 'auto';
+    profileValues[key] = {
+      backend: rowBackend,
+      model: formatProfileModelValue(prof, registeredBackends),
+      level: extractProfileLevel(prof),
+    };
+  }
+
+  const callerModeOptions = [
+    ...allProfileKeys.map((key) => ({
+      label: profileShortLabels[key] || config.profiles[key]?.label || key,
+      value: key,
+    })),
+    { label: '自定义', value: 'custom' },
+  ];
+
+  // Discover installed plugins consuming agent-cli, plus any existing configured callers
+  const installedConsumers = readInstalledAgentConsumers(env, fsImpl);
+  const consumerMap = new Map();
+  for (const consumer of installedConsumers) {
+    consumerMap.set(consumer.id, consumer);
+  }
+
+  const fallbackCallers = new Set([
+    ...Object.keys(config.callerDefaults || {}),
+    ...Object.keys(config.callerOverrides || {}),
+  ]);
+  for (const callerId of fallbackCallers) {
+    if (consumerMap.has(callerId)) continue;
+    // If TMIND_TOOLS_FILE was provided, only keep non-installed callers if user explicitly overrode them
+    if (installedConsumers.length > 0 && !config.callerOverrides?.[callerId]) {
+      continue;
+    }
+    consumerMap.set(callerId, {
+      id: callerId,
+      name: callerId,
+      category: '',
+      defaultProfile: config.callerDefaults?.[callerId] || '',
+      defaultBackend: '',
+      allowedBackends: null,
+    });
+  }
+
+  const callerList = Array.from(consumerMap.values()).sort((a, b) =>
+    a.name.localeCompare(b.name, 'zh-CN')
+  );
+
+  const callerRows = [];
+  const callerValues = {};
+
+  for (const consumer of callerList) {
+    const id = consumer.id;
+    const hasConfiguredDefault = Boolean(config.callerDefaults?.[id]);
+    const profileName =
+      config.callerDefaults?.[id] ||
+      (consumer.defaultProfile && config.profiles[consumer.defaultProfile]
+        ? consumer.defaultProfile
+        : config.defaultProfile || 'balanced');
+    const targetProfile = config.profiles[profileName];
+
+    const override = config.callerOverrides?.[id] || null;
+    const allowed = consumer.allowedBackends;
+
+    let lockedColumns;
+    let allowedOptions;
+    let rowMode = profileName;
+    let rowBackend = '';
+    let rowModel = '';
+    let rowLevel = '';
+
+    if (allowed && allowed.length === 1) {
+      const fixedBackend = allowed[0];
+      lockedColumns = {
+        backend: getBackendDisplayLabel(fixedBackend, registeredBackends),
+      };
+    } else if (allowed && allowed.length > 1) {
+      allowedOptions = {
+        backend: allowed,
+      };
+    }
+
+    if (override) {
+      rowMode = 'custom';
+      rowBackend =
+        (allowed && allowed.length === 1 ? allowed[0] : '') ||
+        override.backend ||
+        targetProfile?.backend ||
+        'auto';
+      rowModel = formatRowModelValue(override, rowBackend);
+      rowLevel = extractProfileLevel(override);
+    } else if (
+      !hasConfiguredDefault &&
+      consumer.defaultBackend &&
+      isValidBackendName(consumer.defaultBackend, registeredBackends) &&
+      targetProfile?.backend !== consumer.defaultBackend
+    ) {
+      rowMode = 'custom';
+      rowBackend = consumer.defaultBackend;
+    } else if (
+      allowed &&
+      allowed.length === 1 &&
+      targetProfile?.backend &&
+      targetProfile.backend !== 'auto' &&
+      targetProfile.backend !== allowed[0]
+    ) {
+      rowMode = 'custom';
+      rowBackend = allowed[0];
+    }
+
+    callerRows.push({
+      id,
+      label: consumer.name,
+      meta: id,
+      ...(lockedColumns ? { lockedColumns } : {}),
+      ...(allowedOptions ? { allowedOptions } : {}),
+    });
+
+    callerValues[id] = {
+      mode: rowMode,
+      backend: rowBackend,
+      model: rowModel,
+      level: rowLevel,
+    };
+  }
+
+  const params = [
+    {
+      key: 'profiles',
+      label: '全局档位',
+      type: 'table',
+      columns: [
+        {
+          key: 'backend',
+          label: 'Agent 后端',
+          type: 'select',
+          width: '120px',
+          options: profileBackendOptions,
+        },
+        {
+          key: 'model',
+          label: '模型',
+          type: 'select',
+          width: 'minmax(180px, 1.75fr)',
+          dependsOn: 'backend',
+          optionsByDependsOn: modelOptionsByBackend,
+        },
+        {
+          key: 'level',
+          label: '强度',
+          type: 'select',
+          width: '84px',
+          options: levelOptions,
+        },
+      ],
+      rows: profileRows,
+    },
+  ];
+
+  if (callerRows.length > 0) {
+    params.push({
+      key: 'callers',
+      label: '插件分配',
+      type: 'table',
+      columns: [
+        {
+          key: 'mode',
+          label: '配置方式',
+          type: 'select',
+          width: '108px',
+          options: callerModeOptions,
+        },
+        {
+          key: 'backend',
+          label: 'Agent 后端',
+          type: 'select',
+          width: '120px',
+          options: profileBackendOptions,
+          editableWhen: { field: 'mode', equals: 'custom' },
+          inheritDisplay: {
+            tableKey: 'profiles',
+            rowField: 'mode',
+            sourceColumnKey: 'backend',
+          },
+          seedFromInheritOnEnable: true,
+        },
+        {
+          key: 'model',
+          label: '模型',
+          type: 'select',
+          width: 'minmax(180px, 1.75fr)',
+          dependsOn: 'backend',
+          optionsByDependsOn: modelOptionsByBackend,
+          editableWhen: { field: 'mode', equals: 'custom' },
+          inheritDisplay: {
+            tableKey: 'profiles',
+            rowField: 'mode',
+            sourceColumnKey: 'model',
+            emptyLabel: '默认模型',
+          },
+          seedFromInheritOnEnable: true,
+        },
+        {
+          key: 'level',
+          label: '强度',
+          type: 'select',
+          width: '84px',
+          options: levelOptions,
+          editableWhen: { field: 'mode', equals: 'custom' },
+          inheritDisplay: {
+            tableKey: 'profiles',
+            rowField: 'mode',
+            sourceColumnKey: 'level',
+            emptyLabel: '默认',
+          },
+          seedFromInheritOnEnable: true,
+        },
+      ],
+      rows: callerRows,
+    });
+  }
+
+  return {
+    __tmindConfigSchema: true,
+    params,
+    values: {
+      profiles: profileValues,
+      ...(callerRows.length > 0 ? { callers: callerValues } : {}),
+    },
+    availableBackends: Array.from(availableSet),
+  };
 }
 
 async function handleModels(parsedArgs, deps) {
@@ -1488,14 +2011,14 @@ async function handleModels(parsedArgs, deps) {
   const stdoutWrite = deps.stdoutWrite || ((s) => process.stdout.write(s));
   const { flags } = parsedArgs;
 
-  const { config } = loadConfig({
+  const { config, registeredBackends } = loadConfig({
     fs: fsImpl,
     env,
     homeDir: deps.homeDir,
     configPath: deps.configPath,
   });
 
-  const models = await discoverLocalModels(config, deps);
+  const models = await discoverLocalModels(config, deps, registeredBackends);
 
   if (flags.format === 'options') {
     const opts = [];
@@ -1531,7 +2054,7 @@ function handleProfiles(parsedArgs, deps) {
   const stdoutWrite = deps.stdoutWrite || ((s) => process.stdout.write(s));
   const { flags } = parsedArgs;
 
-  const { configPath, exists, config } = loadConfig({
+  const { configPath, exists, config, registeredBackends } = loadConfig({
     fs: fsImpl,
     env,
     homeDir: deps.homeDir,
@@ -1571,10 +2094,14 @@ function handleProfiles(parsedArgs, deps) {
     }
 
     const caller = typeof flags.caller === 'string' ? flags.caller.trim() : '';
-    const effective = resolveExecutionConfig({ caller }, config, env);
+    const effective = resolveExecutionConfig({ caller }, config, env, registeredBackends);
+    const backendTag =
+      effective.backend && effective.backend !== 'auto'
+        ? getBackendDisplayLabel(effective.backend, registeredBackends)
+        : '';
     const defaultSummary = effective.model
       ? `${effective.profile} · ${effective.model}`
-      : effective.profile;
+      : [effective.profile, backendTag].filter(Boolean).join(' · ');
 
     const optionsList = [
       { label: `默认（${defaultSummary}）`, value: '' },
@@ -1685,7 +2212,7 @@ async function handleConfig(parsedArgs, deps) {
       return 1;
     }
 
-    const nextConfig = mergeWithBuiltinConfig(loaded.config);
+    const nextConfig = mergeWithBuiltinConfig(loaded.config, loaded.registeredBackends);
     const existing = nextConfig.profiles[profileName] || {
       label: profileName,
       backend: 'auto',
@@ -1697,11 +2224,12 @@ async function handleConfig(parsedArgs, deps) {
     const parsedSpec = parseModelSpec(
       flags.model !== undefined ? String(flags.model) : '',
       flags.provider !== undefined ? String(flags.provider) : '',
-      flags.backend !== undefined ? String(flags.backend) : ''
+      flags.backend !== undefined ? String(flags.backend) : '',
+      loaded.registeredBackends
     );
 
     const nextBackend = parsedSpec.backend || existing.backend;
-    if (!VALID_BACKENDS.has(nextBackend)) {
+    if (!isValidBackendName(nextBackend, loaded.registeredBackends)) {
       stderrWrite(`不支持的 --backend "${nextBackend}"\n`);
       return 1;
     }
@@ -1723,7 +2251,7 @@ async function handleConfig(parsedArgs, deps) {
     };
 
     nextConfig.profiles[profileName] = nextProfile;
-    const saved = saveConfig(loaded.configPath, nextConfig, fsImpl);
+    const saved = saveConfig(loaded.configPath, nextConfig, fsImpl, loaded.registeredBackends);
 
     if (flags.json) {
       stdoutWrite(
@@ -1742,13 +2270,13 @@ async function handleConfig(parsedArgs, deps) {
       stderrWrite('用法: agent-cli config set-caller <caller> <profile>\n');
       return 1;
     }
-    const nextConfig = mergeWithBuiltinConfig(loaded.config);
+    const nextConfig = mergeWithBuiltinConfig(loaded.config, loaded.registeredBackends);
     if (!nextConfig.profiles[profileName]) {
       stderrWrite(`档位 "${profileName}" 不存在（可用: ${Object.keys(nextConfig.profiles).join(', ')}）\n`);
       return 1;
     }
     nextConfig.callerDefaults[caller] = profileName;
-    const saved = saveConfig(loaded.configPath, nextConfig, fsImpl);
+    const saved = saveConfig(loaded.configPath, nextConfig, fsImpl, loaded.registeredBackends);
     if (flags.json) {
       stdoutWrite(`${JSON.stringify({ ok: true, configPath: loaded.configPath, caller, profile: profileName }, null, 2)}\n`);
     } else {
@@ -1758,6 +2286,12 @@ async function handleConfig(parsedArgs, deps) {
   }
 
   if (action === 'read-form') {
+    if (flags.schema) {
+      const schemaPayload = await buildDynamicConfigSchema(loaded, deps);
+      stdoutWrite(`${JSON.stringify(schemaPayload, null, 2)}\n`);
+      return 0;
+    }
+
     const caller = typeof flags.caller === 'string' ? flags.caller.trim() : '';
     if (caller) {
       const profileName =
@@ -1765,7 +2299,7 @@ async function handleConfig(parsedArgs, deps) {
       const override = loaded.config.callerOverrides?.[caller] || null;
       const callerForm = {
         profile: profileName,
-        model: formatProfileModelValue(override),
+        model: formatProfileModelValue(override, loaded.registeredBackends),
         level: extractProfileLevel(override),
       };
       stdoutWrite(`${JSON.stringify(callerForm, null, 2)}\n`);
@@ -1773,11 +2307,14 @@ async function handleConfig(parsedArgs, deps) {
     }
 
     const formValues = {
-      codingModel: formatProfileModelValue(loaded.config.profiles.coding),
+      codingModel: formatProfileModelValue(loaded.config.profiles.coding, loaded.registeredBackends),
       codingLevel: extractProfileLevel(loaded.config.profiles.coding),
-      balancedModel: formatProfileModelValue(loaded.config.profiles.balanced),
+      balancedModel: formatProfileModelValue(
+        loaded.config.profiles.balanced,
+        loaded.registeredBackends
+      ),
       balancedLevel: extractProfileLevel(loaded.config.profiles.balanced),
-      fastModel: formatProfileModelValue(loaded.config.profiles.fast),
+      fastModel: formatProfileModelValue(loaded.config.profiles.fast, loaded.registeredBackends),
       fastLevel: extractProfileLevel(loaded.config.profiles.fast),
     };
     stdoutWrite(`${JSON.stringify(formValues, null, 2)}\n`);
@@ -1785,7 +2322,114 @@ async function handleConfig(parsedArgs, deps) {
   }
 
   if (action === 'write-form') {
-    const nextConfig = mergeWithBuiltinConfig(loaded.config);
+    const nextConfig = mergeWithBuiltinConfig(loaded.config, loaded.registeredBackends);
+
+    if (flags.stdin) {
+      const readStdin = deps.readStdin || defaultReadStdin;
+      const rawText = await readStdin();
+      let payload;
+      try {
+        payload = JSON.parse(String(rawText || '{}'));
+      } catch (err) {
+        stderrWrite(
+          `解析配置 JSON 失败: ${err instanceof Error ? err.message : String(err)}\n`
+        );
+        return 1;
+      }
+
+      if (payload.profiles && typeof payload.profiles === 'object' && !Array.isArray(payload.profiles)) {
+        for (const [profileName, row] of Object.entries(payload.profiles)) {
+          if (!row || typeof row !== 'object') continue;
+          const existing = nextConfig.profiles[profileName] || {
+            label: profileName,
+            backend: 'auto',
+            provider: '',
+            model: '',
+            options: {},
+          };
+          nextConfig.profiles[profileName] = applyFormProfileUpdate(
+            existing,
+            row.model ?? '',
+            row.level ?? '',
+            row.backend ?? 'auto',
+            loaded.registeredBackends
+          );
+        }
+      }
+
+      if (payload.callers && typeof payload.callers === 'object' && !Array.isArray(payload.callers)) {
+        const consumers = new Map(
+          readInstalledAgentConsumers(env, fsImpl).map((c) => [c.id, c])
+        );
+        nextConfig.callerDefaults = { ...(nextConfig.callerDefaults || {}) };
+        nextConfig.callerOverrides = { ...(nextConfig.callerOverrides || {}) };
+
+        for (const [callerId, row] of Object.entries(payload.callers)) {
+          const id = String(callerId || '').trim();
+          if (!id || !row || typeof row !== 'object') continue;
+          const rowMode = String(row.mode ?? row.profile ?? '').trim();
+          const consumerMeta = consumers.get(id);
+          const isSingleFixedBackend =
+            consumerMeta?.allowedBackends && consumerMeta.allowedBackends.length === 1;
+
+          if (rowMode && rowMode !== 'custom' && nextConfig.profiles[rowMode]) {
+            nextConfig.callerDefaults[id] = rowMode;
+            const targetProfile = nextConfig.profiles[rowMode];
+            if (isSingleFixedBackend) {
+              const fixed = consumerMeta.allowedBackends[0];
+              if (targetProfile?.backend && targetProfile.backend !== 'auto' && targetProfile.backend !== fixed) {
+                nextConfig.callerOverrides[id] = { backend: fixed };
+              } else {
+                delete nextConfig.callerOverrides[id];
+              }
+            } else {
+              delete nextConfig.callerOverrides[id];
+            }
+            continue;
+          }
+
+          if (!nextConfig.callerDefaults[id]) {
+            const fallbackProfile =
+              consumerMeta?.defaultProfile && nextConfig.profiles[consumerMeta.defaultProfile]
+                ? consumerMeta.defaultProfile
+                : nextConfig.defaultProfile || 'balanced';
+            nextConfig.callerDefaults[id] = fallbackProfile;
+          }
+
+          const targetProfileName =
+            nextConfig.callerDefaults[id] || nextConfig.defaultProfile || 'balanced';
+          const targetProfile = nextConfig.profiles[targetProfileName];
+
+          let rowBackend = String(row.backend ?? '').trim().toLowerCase();
+          if (isSingleFixedBackend) {
+            rowBackend = consumerMeta.allowedBackends[0];
+          } else if (!rowBackend) {
+            rowBackend = 'auto';
+          }
+
+          const updatedOverride = applyCallerOverrideUpdate(
+            nextConfig.callerOverrides[id] || null,
+            targetProfile,
+            row.model ?? '',
+            row.level ?? '',
+            rowBackend,
+            loaded.registeredBackends
+          );
+          if (updatedOverride) {
+            nextConfig.callerOverrides[id] = updatedOverride;
+          } else {
+            delete nextConfig.callerOverrides[id];
+          }
+        }
+      }
+
+      const saved = saveConfig(loaded.configPath, nextConfig, fsImpl, loaded.registeredBackends);
+      stdoutWrite(
+        `${JSON.stringify({ ok: true, configPath: loaded.configPath, config: saved }, null, 2)}\n`
+      );
+      return 0;
+    }
+
     const caller = typeof flags.caller === 'string' ? flags.caller.trim() : '';
     if (caller) {
       if (flags.profile !== undefined) {
@@ -1806,14 +2450,24 @@ async function handleConfig(parsedArgs, deps) {
       const targetProfile = nextConfig.profiles[targetProfileName];
       const existingOverride = nextConfig.callerOverrides?.[caller] || null;
       const nextModelSpec =
-        flags.model !== undefined ? String(flags.model) : formatProfileModelValue(existingOverride);
+        flags.model !== undefined
+          ? String(flags.model)
+          : formatProfileModelValue(existingOverride, loaded.registeredBackends);
       const nextLevel =
         flags.level !== undefined ? String(flags.level) : extractProfileLevel(existingOverride);
+      const nextBackend =
+        flags.backend !== undefined
+          ? String(flags.backend)
+          : flags.model !== undefined && !nextModelSpec
+            ? ''
+            : existingOverride?.backend || '';
       const updatedOverride = applyCallerOverrideUpdate(
         existingOverride,
         targetProfile,
         nextModelSpec,
-        nextLevel
+        nextLevel,
+        nextBackend,
+        loaded.registeredBackends
       );
       nextConfig.callerOverrides = { ...(nextConfig.callerOverrides || {}) };
       if (updatedOverride) {
@@ -1822,7 +2476,7 @@ async function handleConfig(parsedArgs, deps) {
         delete nextConfig.callerOverrides[caller];
       }
 
-      const saved = saveConfig(loaded.configPath, nextConfig, fsImpl);
+      const saved = saveConfig(loaded.configPath, nextConfig, fsImpl, loaded.registeredBackends);
       stdoutWrite(
         `${JSON.stringify(
           {
@@ -1842,30 +2496,211 @@ async function handleConfig(parsedArgs, deps) {
     if (flags['coding-model'] !== undefined || flags['coding-level'] !== undefined) {
       nextConfig.profiles.coding = applyFormProfileUpdate(
         nextConfig.profiles.coding,
-        flags['coding-model'] ?? formatProfileModelValue(nextConfig.profiles.coding),
-        flags['coding-level'] ?? extractProfileLevel(nextConfig.profiles.coding)
+        flags['coding-model'] ??
+          formatProfileModelValue(nextConfig.profiles.coding, loaded.registeredBackends),
+        flags['coding-level'] ?? extractProfileLevel(nextConfig.profiles.coding),
+        undefined,
+        loaded.registeredBackends
       );
     }
     if (flags['balanced-model'] !== undefined || flags['balanced-level'] !== undefined) {
       nextConfig.profiles.balanced = applyFormProfileUpdate(
         nextConfig.profiles.balanced,
-        flags['balanced-model'] ?? formatProfileModelValue(nextConfig.profiles.balanced),
-        flags['balanced-level'] ?? extractProfileLevel(nextConfig.profiles.balanced)
+        flags['balanced-model'] ??
+          formatProfileModelValue(nextConfig.profiles.balanced, loaded.registeredBackends),
+        flags['balanced-level'] ?? extractProfileLevel(nextConfig.profiles.balanced),
+        undefined,
+        loaded.registeredBackends
       );
     }
     if (flags['fast-model'] !== undefined || flags['fast-level'] !== undefined) {
       nextConfig.profiles.fast = applyFormProfileUpdate(
         nextConfig.profiles.fast,
-        flags['fast-model'] ?? formatProfileModelValue(nextConfig.profiles.fast),
-        flags['fast-level'] ?? extractProfileLevel(nextConfig.profiles.fast)
+        flags['fast-model'] ??
+          formatProfileModelValue(nextConfig.profiles.fast, loaded.registeredBackends),
+        flags['fast-level'] ?? extractProfileLevel(nextConfig.profiles.fast),
+        undefined,
+        loaded.registeredBackends
       );
     }
-    const saved = saveConfig(loaded.configPath, nextConfig, fsImpl);
+    const saved = saveConfig(loaded.configPath, nextConfig, fsImpl, loaded.registeredBackends);
     stdoutWrite(`${JSON.stringify({ ok: true, configPath: loaded.configPath, config: saved }, null, 2)}\n`);
     return 0;
   }
 
   stderrWrite(`未知 config 操作: ${action}（可选: path | show | init | set | set-caller | read-form | write-form）\n`);
+  return 1;
+}
+
+async function handleResolve(parsedArgs, deps) {
+  const fsImpl = deps.fs || fs;
+  const env = deps.env || process.env;
+  const stdoutWrite = deps.stdoutWrite || ((s) => process.stdout.write(s));
+  const stderrWrite = deps.stderrWrite || ((s) => process.stderr.write(s));
+  const { flags, options } = parsedArgs;
+
+  const loaded = loadConfig({
+    fs: fsImpl,
+    env,
+    homeDir: deps.homeDir,
+    configPath: deps.configPath,
+  });
+
+  let execCfg;
+  try {
+    execCfg = resolveExecutionConfig(
+      {
+        caller: flags.caller,
+        profile: flags.profile,
+        backend: flags.backend,
+        provider: flags.provider,
+        model: flags.model,
+        options,
+        customCmd: flags['custom-cmd'],
+      },
+      loaded.config,
+      env,
+      loaded.registeredBackends
+    );
+  } catch (err) {
+    stderrWrite(`${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
+
+  let effectiveBackend = execCfg.backend;
+  if (effectiveBackend === 'auto') {
+    for (const candidate of ['t3', 'claude', 'codex']) {
+      if (await isBinaryAvailable(candidate, deps)) {
+        effectiveBackend = candidate;
+        break;
+      }
+    }
+  }
+
+  const output = {
+    caller: execCfg.caller,
+    profile: execCfg.profile,
+    profileSource: execCfg.profileSource,
+    backend: execCfg.backend,
+    effectiveBackend,
+    backendLabel: getBackendDisplayLabel(effectiveBackend, loaded.registeredBackends),
+    provider: execCfg.provider,
+    model: execCfg.model,
+    options: execCfg.options,
+    level: extractProfileLevel(execCfg),
+    customCmd: execCfg.customCmd,
+  };
+
+  if (flags.json) {
+    stdoutWrite(`${JSON.stringify(output, null, 2)}\n`);
+    return 0;
+  }
+
+  const target = [
+    output.effectiveBackend,
+    output.provider && output.model
+      ? `${output.provider}/${output.model}`
+      : output.model || '(default)',
+  ].join(':');
+  stdoutWrite(`${output.profile} -> ${target}\n`);
+  return 0;
+}
+
+async function handleBackends(parsedArgs, deps) {
+  const fsImpl = deps.fs || fs;
+  const env = deps.env || process.env;
+  const stdoutWrite = deps.stdoutWrite || ((s) => process.stdout.write(s));
+  const stderrWrite = deps.stderrWrite || ((s) => process.stderr.write(s));
+  const { positionals, flags } = parsedArgs;
+  const action = (positionals[0] || 'list').toLowerCase();
+
+  const loaded = loadConfig({
+    fs: fsImpl,
+    env,
+    homeDir: deps.homeDir,
+    configPath: deps.configPath,
+  });
+
+  if (action === 'list') {
+    const items = [];
+    for (const id of ['t3', 'claude', 'codex']) {
+      items.push({
+        id,
+        label: BUILTIN_BACKEND_LABELS[id],
+        builtin: true,
+        available: await isBinaryAvailable(id, deps),
+      });
+    }
+    for (const [id, def] of Object.entries(loaded.registeredBackends || {})) {
+      items.push({
+        id,
+        label: def.label,
+        builtin: false,
+        available: await isRegisteredBackendAvailable(def, deps),
+        hasCommand: Boolean(def.command),
+        models: def.models || [],
+      });
+    }
+    if (flags.json) {
+      stdoutWrite(`${JSON.stringify({ backends: items }, null, 2)}\n`);
+    } else {
+      stdoutWrite(
+        `${items.map((b) => `- ${b.id} (${b.label}) ${b.available ? '✓' : '✗'}${b.builtin ? '' : ' [ext]'}`).join('\n')}\n`
+      );
+    }
+    return 0;
+  }
+
+  if (action === 'register') {
+    let rawSpec = null;
+    if (flags.stdin) {
+      const readStdin = deps.readStdin || defaultReadStdin;
+      rawSpec = JSON.parse(String((await readStdin()) || '{}'));
+    } else if (flags.file) {
+      rawSpec = JSON.parse(fsImpl.readFileSync(String(flags.file), 'utf-8'));
+    } else {
+      const id = String(positionals[1] || flags.id || '').trim();
+      const models = typeof flags.models === 'string'
+        ? flags.models.split(',').map((s) => s.trim()).filter(Boolean)
+        : [];
+      rawSpec = {
+        id,
+        label: flags.label || id,
+        command: flags.command || '',
+        checkCommand: flags['check-command'] || '',
+        optionKey: flags['option-key'] || '',
+        models,
+      };
+    }
+
+    const normalized = normalizeRegisteredBackend(rawSpec?.id || positionals[1], rawSpec);
+    if (!normalized) {
+      stderrWrite('后端描述无效：需要合法的 id（不能与内置 auto/t3/claude/codex/custom 冲突）\n');
+      return 1;
+    }
+    const dir = getBackendsDir(loaded.configPath);
+    fsImpl.mkdirSync(dir, { recursive: true });
+    const filePath = path.join(dir, `${normalized.id}.json`);
+    fsImpl.writeFileSync(filePath, `${JSON.stringify(normalized, null, 2)}\n`, 'utf-8');
+    stdoutWrite(`${JSON.stringify({ ok: true, filePath, backend: normalized }, null, 2)}\n`);
+    return 0;
+  }
+
+  if (action === 'remove') {
+    const id = String(positionals[1] || '').trim().toLowerCase();
+    if (!id) {
+      stderrWrite('用法: agent-cli backends remove <id>\n');
+      return 1;
+    }
+    const filePath = path.join(getBackendsDir(loaded.configPath), `${id}.json`);
+    if (fsImpl.existsSync(filePath)) {
+      fsImpl.unlinkSync(filePath);
+    }
+    stdoutWrite(`${JSON.stringify({ ok: true, id }, null, 2)}\n`);
+    return 0;
+  }
+
+  stderrWrite(`未知 backends 操作: ${action}（可选: list | register | remove）\n`);
   return 1;
 }
 
@@ -1886,6 +2721,9 @@ async function handleDoctor(parsedArgs, deps) {
   for (const bin of ['t3', 'claude', 'codex']) {
     backends[bin] = await isBinaryAvailable(bin, deps);
   }
+  for (const [id, def] of Object.entries(loaded.registeredBackends || {})) {
+    backends[id] = await isRegisteredBackendAvailable(def, deps);
+  }
 
   const discoveredT3 = backends.t3
     ? await discoverT3Threads(flags.cwd || process.cwd(), deps)
@@ -1894,7 +2732,12 @@ async function handleDoctor(parsedArgs, deps) {
   const callers = Object.keys(loaded.config.callerDefaults || {});
   const callerResolution = {};
   for (const caller of callers) {
-    callerResolution[caller] = resolveExecutionConfig({ caller }, loaded.config, env);
+    callerResolution[caller] = resolveExecutionConfig(
+      { caller },
+      loaded.config,
+      env,
+      loaded.registeredBackends
+    );
   }
 
   const report = {
@@ -1975,6 +2818,14 @@ export async function runCli(argv, deps = {}) {
 
   if (parsedArgs.subcommand === 'models') {
     return await handleModels(parsedArgs, deps);
+  }
+
+  if (parsedArgs.subcommand === 'resolve') {
+    return await handleResolve(parsedArgs, deps);
+  }
+
+  if (parsedArgs.subcommand === 'backends') {
+    return await handleBackends(parsedArgs, deps);
   }
 
   if (parsedArgs.subcommand === 'config') {

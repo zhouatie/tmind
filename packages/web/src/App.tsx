@@ -71,6 +71,7 @@ import { WorkflowInputsDrawer } from './components/WorkflowInputsDrawer';
 import { WorkflowMemoDrawer } from './components/WorkflowMemoDrawer';
 import { RunsSidebar } from './components/RunsSidebar';
 import { ToolsModal } from './components/ToolsModal';
+import { SettingsModal } from './components/SettingsModal';
 import { SaveModal } from './components/SaveModal';
 import { CleanupConfirmModal } from './components/CleanupConfirmModal';
 import { TreeViewModal } from './components/TreeViewModal';
@@ -221,6 +222,10 @@ const WorkspaceCanvas: React.FC = () => {
   const [pendingTool, setPendingTool] = useState<PendingToolState | null>(null);
   const [editingNode, setEditingNode] = useState<EditingNodeState | null>(null);
   const [showToolsModal, setShowToolsModal] = useState(false);
+  const [settingsModalState, setSettingsModalState] = useState<{
+    open: boolean;
+    toolId?: string;
+  }>({ open: false });
   const [showSaveModal, setShowSaveModal] = useState(false);
   const [treeModalTarget, setTreeModalTarget] = useState<{
     workflowId: string;
@@ -1789,6 +1794,10 @@ const WorkspaceCanvas: React.FC = () => {
   const handleTriggerStandaloneTool = useCallback(
     (tool: InstalledTool) => {
       setShowToolsModal(false);
+      if (tool.manifest.mode === 'config') {
+        setSettingsModalState({ open: true, toolId: tool.manifest.id });
+        return;
+      }
       const defaultCwd = readStandaloneCwdPreference(workspaceCwd);
       if (!shouldPromptBeforeStandaloneRun(tool.manifest)) {
         void handleStartStandaloneToolRun(tool, {}, defaultCwd).catch((err) => {
@@ -2830,6 +2839,7 @@ const WorkspaceCanvas: React.FC = () => {
           editingNode ||
           standaloneModal ||
           showToolsModal ||
+          settingsModalState.open ||
           showSaveModal ||
           cleanupConfirm ||
           showInputsModal ||
@@ -3047,6 +3057,7 @@ const WorkspaceCanvas: React.FC = () => {
           editingNode ||
           standaloneModal ||
           showToolsModal ||
+          settingsModalState.open ||
           showSaveModal ||
           cleanupConfirm ||
           showInputsModal ||
@@ -3095,6 +3106,7 @@ const WorkspaceCanvas: React.FC = () => {
     standaloneModal,
     activeToolRun,
     showToolsModal,
+    settingsModalState.open,
     showSaveModal,
     cleanupConfirm,
     showInputsModal,
@@ -3258,6 +3270,7 @@ const WorkspaceCanvas: React.FC = () => {
           setShowNewWorkflowModal(true);
         }}
         onOpenTools={() => setShowToolsModal(true)}
+        onOpenSettings={() => setSettingsModalState({ open: true })}
         onSelectRun={(item) => void handleSelectGlobalRun(item)}
         onStopRun={(item) => void handleStopGlobalRun(item)}
         onCleanupRun={(item) => void handleCleanupGlobalRun(item)}
@@ -3376,6 +3389,16 @@ const WorkspaceCanvas: React.FC = () => {
                 onClick={() => setShowToolsModal(true)}
               >
                 <Icon name="box" />
+              </button>
+
+              <button
+                type="button"
+                className="icon-btn icon-btn--ghost icon-btn-square"
+                title="设置"
+                aria-label="设置"
+                onClick={() => setSettingsModalState({ open: true })}
+              >
+                <Icon name="settings" />
               </button>
             </>
           )}
@@ -4100,6 +4123,15 @@ const WorkspaceCanvas: React.FC = () => {
           onClose={() => setShowToolsModal(false)}
           onChanged={loadTools}
           onRunTool={handleTriggerStandaloneTool}
+          onOpenSettings={(toolId) => setSettingsModalState({ open: true, toolId })}
+        />
+      )}
+
+      {settingsModalState.open && (
+        <SettingsModal
+          initialToolId={settingsModalState.toolId}
+          onClose={() => setSettingsModalState({ open: false })}
+          onChanged={loadTools}
         />
       )}
 

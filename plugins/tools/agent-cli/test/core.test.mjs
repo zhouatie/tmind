@@ -958,3 +958,184 @@ test('runCli start and send default to no timeout (0) while run defaults to 3000
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('registered external backends, read-form --schema, write-form --stdin, and resolve work end-to-end', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-cli-schema-'));
+  const configPath = path.join(tmpDir, 'config.json');
+  const toolsFile = path.join(tmpDir, 'tools.json');
+
+  try {
+    // 1. Register an external backend drop-in
+    let regOut = '';
+    const regCode = await runCli(
+      [
+        'backends',
+        'register',
+        'ext-agent',
+        '--label',
+        'Ext Agent',
+        '--command',
+        'echo ext-reply',
+        '--models',
+        'sonnet,opus',
+      ],
+      {
+        configPath,
+        stdoutWrite: (s) => {
+          regOut += s;
+        },
+        stderrWrite: () => {},
+      }
+    );
+    assert.equal(regCode, 0);
+    assert.equal(JSON.parse(regOut).ok, true);
+
+    // 2. Write a simulated TMIND_TOOLS_FILE with consumers & constraints
+    fs.writeFileSync(
+      toolsFile,
+      JSON.stringify([
+        {
+          id: 'git-commit',
+          name: 'Git 自动提交',
+          category: 'Git',
+          mode: 'oneshot',
+          consumes: ['agent-cli'],
+          configMeta: { 'agent-cli': { defaultProfile: 'fast' } },
+        },
+        {
+          id: 't3-thread',
+          name: 'T3 开发任务',
+          category: 'AI',
+          mode: 'oneshot',
+          consumes: ['agent-cli'],
+          configMeta: { 'agent-cli': { defaultProfile: 'coding', allowedBackends: ['t3'] } },
+        },
+        {
+          id: 'ext-e2e',
+          name: '外部 E2E',
+          category: 'Test',
+          mode: 'oneshot',
+          consumes: ['agent-cli'],
+          configMeta: {
+            'agent-cli': { defaultProfile: 'coding', defaultBackend: 'ext-agent' },
+          },
+        },
+      ]),
+      'utf-8'
+    );
+
+    // 3. Read dynamic schema
+    let schemaOut = '';
+    const readCode = await runCli(['config', 'read-form', '--schema'], {
+      configPath,
+      env: { ...process.env, TMIND_TOOLS_FILE: toolsFile },
+      t3UserdataDir: path.join(tmpDir, 'no-t3'),
+      checkBinary: async (bin) => bin === 't3' || bin === 'claude',
+      stdoutWrite: (s) => {
+        schemaOut += s;
+      },
+      stderrWrite: () => {},
+    });
+    assert.equal(readCode, 0);
+    const schema = JSON.parse(schemaOut);
+    assert.equal(schema.__tmindConfigSchema, true);
+    assert.equal(schema.params.length, 2);
+    const callersTable = schema.params[1];
+    const t3Row = callersTable.rows.find((r) => r.id === 't3-thread');
+    assert.equal(t3Row.lockedColumns.backend, 'T3 Code');
+    assert.equal(schema.values.callers['git-commit'].mode, 'fast');
+    assert.equal(schema.values.callers['ext-e2e'].mode, 'custom');
+    assert.equal(schema.values.callers['ext-e2e'].backend, 'ext-agent');
+    assert.ok(
+      callersTable.columns[2].optionsByDependsOn['ext-agent'].some(
+        (o) => o.value === 'ext-agent:sonnet'
+      )
+    );
+
+    // 4. Write via --stdin JSON
+    const payload = {
+      profiles: {
+        coding: { backend: 'claude', model: 'claude:opus', level: 'high' },
+        balanced: { backend: 'claude', model: 'claude:sonnet', level: '' },
+        fast: { backend: 'claude', model: 'claude:haiku', level: 'low' },
+      },
+      callers: {
+        'git-commit': { mode: 'fast', backend: '', model: '', level: '' },
+        't3-thread': { mode: 'coding', backend: 't3', model: '', level: '' },
+        'ext-e2e': {
+          mode: 'custom',
+          backend: 'ext-agent',
+          model: 'ext-agent:sonnet',
+          level: '',
+        },
+      },
+    };
+    let writeOut = '';
+    const writeCode = await runCli(['config', 'write-form', '--stdin'], {
+      configPath,
+      env: { ...process.env, TMIND_TOOLS_FILE: toolsFile },
+      readStdin: async () => JSON.stringify(payload),
+      stdoutWrite: (s) => {
+        writeOut += s;
+      },
+      stderrWrite: () => {},
+    });
+    assert.equal(writeCode, 0);
+    assert.equal(JSON.parse(writeOut).ok, true);
+
+    // 5. Verify resolve --caller returns exact routing
+    let resExt = '';
+    const resExtCode = await runCli(['resolve', '--caller', 'ext-e2e', '--json'], {
+      configPath,
+      checkBinary: async () => true,
+      stdoutWrite: (s) => {
+        resExt += s;
+      },
+      stderrWrite: () => {},
+    });
+    assert.equal(resExtCode, 0);
+    const resolvedExt = JSON.parse(resExt);
+    assert.equal(resolvedExt.backend, 'ext-agent');
+    assert.equal(resolvedExt.model, 'sonnet');
+
+    let resCommit = '';
+    const resCommitCode = await runCli(['resolve', '--caller', 'git-commit', '--json'], {
+      configPath,
+      checkBinary: async () => true,
+      stdoutWrite: (s) => {
+        resCommit += s;
+      },
+      stderrWrite: () => {},
+    });
+    assert.equal(resCommitCode, 0);
+    const resolvedCommit = JSON.parse(resCommit);
+    assert.equal(resolvedCommit.profile, 'fast');
+    assert.equal(resolvedCommit.backend, 'claude');
+    assert.equal(resolvedCommit.model, 'haiku');
+
+    // 6. Verify running registered external backend via agent-cli run
+    let runShellCmd = '';
+    let runOut = '';
+    const runCode = await runCli(
+      ['run', '--caller', 'ext-e2e', '--cwd', tmpDir, '--prompt', 'hello', '--json'],
+      {
+        configPath,
+        execShell: async (cmd, opts) => {
+          runShellCmd = cmd;
+          assert.equal(opts.env.AGENT_BACKEND, 'ext-agent');
+          assert.equal(opts.env.AGENT_MODEL, 'sonnet');
+          return { code: 0, stdout: 'ext-reply\n', stderr: '' };
+        },
+        stdoutWrite: (s) => {
+          runOut += s;
+        },
+        stderrWrite: () => {},
+      }
+    );
+    assert.equal(runCode, 0);
+    assert.equal(runShellCmd, 'echo ext-reply');
+    assert.equal(JSON.parse(runOut).reply, 'ext-reply');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

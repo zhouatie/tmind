@@ -1,4 +1,6 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { exec, spawn } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -6,6 +8,7 @@ import { ensureDir, getGlobalToolsDir, getLocalToolsDir } from './paths.js';
 import { parseOutputJson, renderTemplate } from './template.js';
 import type {
   InstalledTool,
+  ToolConfigData,
   ToolConfigureConfig,
   ToolManifest,
   ToolParamField,
@@ -119,20 +122,31 @@ export function validateToolManifest(raw: unknown): ToolManifest {
     if (typeof rawCfg.saveCommand !== 'string' || !rawCfg.saveCommand.trim()) {
       throw new Error(`Tool "${obj.id}" "configure" requires a non-empty "saveCommand"`);
     }
-    if (!Array.isArray(rawCfg.params) || rawCfg.params.length === 0) {
-      throw new Error(`Tool "${obj.id}" "configure" requires a non-empty "params" array`);
+    const readCommand =
+      typeof rawCfg.readCommand === 'string' && rawCfg.readCommand.trim()
+        ? rawCfg.readCommand
+        : undefined;
+    const params = Array.isArray(rawCfg.params) ? (rawCfg.params as ToolParamField[]) : [];
+    if (params.length === 0 && !readCommand) {
+      throw new Error(
+        `Tool "${obj.id}" "configure" requires a non-empty "params" array or a "readCommand"`
+      );
     }
+    const saveInput =
+      rawCfg.saveInput === 'json-stdin'
+        ? 'json-stdin'
+        : rawCfg.saveInput === 'template'
+          ? 'template'
+          : undefined;
     configure = {
       title:
         typeof rawCfg.title === 'string' && rawCfg.title.trim()
           ? rawCfg.title.trim()
           : undefined,
-      params: rawCfg.params as ToolParamField[],
-      readCommand:
-        typeof rawCfg.readCommand === 'string' && rawCfg.readCommand.trim()
-          ? rawCfg.readCommand
-          : undefined,
+      params,
+      readCommand,
       saveCommand: rawCfg.saveCommand,
+      ...(saveInput ? { saveInput } : {}),
     };
   }
   if (isConfigOnly && !configure) {
@@ -159,6 +173,15 @@ export function validateToolManifest(raw: unknown): ToolManifest {
         ? Object.fromEntries(
             Object.entries(obj.provides as Record<string, unknown>).map(([k, v]) => [k, String(v)])
           )
+        : undefined,
+    consumes: Array.isArray(obj.consumes)
+      ? obj.consumes
+          .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          .map((x) => x.trim())
+      : undefined,
+    configMeta:
+      obj.configMeta && typeof obj.configMeta === 'object' && !Array.isArray(obj.configMeta)
+        ? (obj.configMeta as Record<string, unknown>)
         : undefined,
     externalUrl:
       typeof obj.externalUrl === 'string' && obj.externalUrl.trim()
@@ -365,7 +388,43 @@ export class ToolRegistry {
     });
   }
 
-  private async runOptionsCommand(renderedCommand: string): Promise<ToolParamOption[] | null> {
+  private async withInstalledToolsEnv<T>(
+    fn: (env: NodeJS.ProcessEnv) => Promise<T>
+  ): Promise<T> {
+    const tools = await this.listTools();
+    const summary = tools.map((t) => ({
+      id: t.manifest.id,
+      name: t.manifest.name,
+      category: t.manifest.category,
+      icon: t.manifest.icon,
+      mode: t.manifest.mode,
+      scope: t.scope,
+      consumes: t.manifest.consumes || [],
+      configMeta: t.manifest.configMeta || undefined,
+    }));
+    const tmpFile = path.join(
+      os.tmpdir(),
+      `tmind-tools-${process.pid}-${crypto.randomUUID()}.json`
+    );
+    fs.writeFileSync(tmpFile, JSON.stringify(summary, null, 2), 'utf-8');
+    try {
+      return await fn({
+        ...process.env,
+        TMIND_TOOLS_FILE: tmpFile,
+      });
+    } finally {
+      try {
+        fs.unlinkSync(tmpFile);
+      } catch {
+        // ignore cleanup failure
+      }
+    }
+  }
+
+  private async runOptionsCommand(
+    renderedCommand: string,
+    env: NodeJS.ProcessEnv = process.env
+  ): Promise<ToolParamOption[] | null> {
     const shell = process.env.SHELL || '/bin/zsh';
     try {
       const { stdout } = await execAsync(renderedCommand, {
@@ -373,7 +432,7 @@ export class ToolRegistry {
         cwd: this.workspaceCwd,
         timeout: 8000,
         maxBuffer: 2 * 1024 * 1024,
-        env: process.env,
+        env,
       });
       const parsed = parseOutputJson(stdout);
       const rawList = Array.isArray(parsed)
@@ -410,11 +469,19 @@ export class ToolRegistry {
 
   async resolveParamOptions(
     manifest: ToolManifest,
-    options: { scope?: 'params' | 'configure'; context?: Record<string, string> } = {}
+    options: {
+      scope?: 'params' | 'configure';
+      context?: Record<string, string>;
+      fieldsOverride?: ToolParamField[];
+      env?: NodeJS.ProcessEnv;
+    } = {}
   ): Promise<Record<string, ToolParamOption[]>> {
     const scope = options.scope || 'params';
-    const fields = scope === 'configure' ? manifest.configure?.params || [] : manifest.params || [];
+    const fields =
+      options.fieldsOverride ||
+      (scope === 'configure' ? manifest.configure?.params || [] : manifest.params || []);
     const context = options.context || {};
+    const env = options.env || process.env;
 
     const commandByFieldKey = new Map<string, string>();
     const uniqueCommands = new Set<string>();
@@ -439,7 +506,7 @@ export class ToolRegistry {
     const resultsByCommand = new Map<string, ToolParamOption[] | null>();
     await Promise.all(
       Array.from(uniqueCommands).map(async (cmd) => {
-        const list = await this.runOptionsCommand(cmd);
+        const list = await this.runOptionsCommand(cmd, env);
         resultsByCommand.set(cmd, list);
       })
     );
@@ -459,43 +526,90 @@ export class ToolRegistry {
     return optionsByKey;
   }
 
-  async readToolConfig(
-    manifest: ToolManifest
-  ): Promise<{ values: Record<string, unknown>; optionsByKey: Record<string, ToolParamOption[]> }> {
+  async readToolConfig(manifest: ToolManifest): Promise<ToolConfigData> {
     const configure = manifest.configure;
     if (!configure) {
       throw new Error(`Tool "${manifest.id}" does not declare a configure section.`);
     }
 
-    const readValues = async (): Promise<Record<string, unknown>> => {
-      if (!configure.readCommand?.trim()) {
-        return {};
-      }
-      const shell = process.env.SHELL || '/bin/zsh';
-      try {
-        const { stdout } = await execAsync(configure.readCommand, {
-          shell,
-          cwd: this.workspaceCwd,
-          timeout: 8000,
-          maxBuffer: 2 * 1024 * 1024,
-          env: process.env,
-        });
-        const parsed = parseOutputJson(stdout);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-          return parsed as Record<string, unknown>;
+    return this.withInstalledToolsEnv(async (env) => {
+      const readRaw = async (): Promise<{
+        values: Record<string, unknown>;
+        dynamicParams?: ToolParamField[];
+        dynamicOptionsByKey?: Record<string, ToolParamOption[]>;
+      }> => {
+        if (!configure.readCommand?.trim()) {
+          return { values: {} };
         }
-        return {};
-      } catch {
-        return {};
-      }
-    };
+        const shell = process.env.SHELL || '/bin/zsh';
+        try {
+          const { stdout } = await execAsync(configure.readCommand, {
+            shell,
+            cwd: this.workspaceCwd,
+            timeout: 8000,
+            maxBuffer: 2 * 1024 * 1024,
+            env,
+          });
+          const parsed = parseOutputJson(stdout);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            const obj = parsed as Record<string, unknown>;
+            const isDynamicSchema =
+              obj.__tmindConfigSchema === true ||
+              (Array.isArray(obj.params) &&
+                Boolean(obj.values) &&
+                typeof obj.values === 'object' &&
+                !Array.isArray(obj.values));
+            if (isDynamicSchema) {
+              const dynamicParams = Array.isArray(obj.params)
+                ? (obj.params as ToolParamField[])
+                : undefined;
+              const dynamicValues =
+                obj.values && typeof obj.values === 'object' && !Array.isArray(obj.values)
+                  ? (obj.values as Record<string, unknown>)
+                  : {};
+              const dynamicOptionsByKey =
+                obj.optionsByKey &&
+                typeof obj.optionsByKey === 'object' &&
+                !Array.isArray(obj.optionsByKey)
+                  ? (obj.optionsByKey as Record<string, ToolParamOption[]>)
+                  : undefined;
+              return {
+                values: dynamicValues,
+                dynamicParams,
+                dynamicOptionsByKey,
+              };
+            }
+            return { values: obj };
+          }
+          return { values: {} };
+        } catch {
+          return { values: {} };
+        }
+      };
 
-    const [values, optionsByKey] = await Promise.all([
-      readValues(),
-      this.resolveParamOptions(manifest, { scope: 'configure' }),
-    ]);
+      const readResult = await readRaw();
+      const effectiveParams =
+        readResult.dynamicParams && readResult.dynamicParams.length > 0
+          ? readResult.dynamicParams
+          : configure.params || [];
 
-    return { values, optionsByKey };
+      const resolvedOptions = await this.resolveParamOptions(manifest, {
+        scope: 'configure',
+        fieldsOverride: effectiveParams,
+        env,
+      });
+
+      const optionsByKey: Record<string, ToolParamOption[]> = {
+        ...resolvedOptions,
+        ...(readResult.dynamicOptionsByKey || {}),
+      };
+
+      return {
+        values: readResult.values,
+        optionsByKey,
+        ...(readResult.dynamicParams ? { params: readResult.dynamicParams } : {}),
+      };
+    });
   }
 
   saveToolConfig(
@@ -511,60 +625,74 @@ export class ToolRegistry {
       });
     }
 
-    const rendered = renderTemplate(configure.saveCommand, {
-      params,
-      context: {},
-      parent: { output: '', outputFile: '' },
-      node: { id: manifest.id, title: manifest.name },
-    });
+    const useJsonStdin = configure.saveInput === 'json-stdin';
+    const rendered = useJsonStdin
+      ? configure.saveCommand
+      : renderTemplate(configure.saveCommand, {
+          params,
+          context: {},
+          parent: { output: '', outputFile: '' },
+          node: { id: manifest.id, title: manifest.name },
+        });
 
     const shell = process.env.SHELL || '/bin/zsh';
-    return new Promise((resolve) => {
-      const child = spawn(shell, ['-c', rendered], {
-        cwd: this.workspaceCwd,
-        env: process.env,
-        stdio: ['ignore', 'pipe', 'pipe'],
-      });
+    return this.withInstalledToolsEnv(
+      (env) =>
+        new Promise((resolve) => {
+          const child = spawn(shell, ['-c', rendered], {
+            cwd: this.workspaceCwd,
+            env,
+            stdio: [useJsonStdin ? 'pipe' : 'ignore', 'pipe', 'pipe'],
+          });
 
-      let output = '';
-      let settled = false;
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        try {
-          child.kill('SIGTERM');
-        } catch {
-          // ignore
-        }
-        resolve({
-          ok: false,
-          exitCode: 124,
-          output: `${output}\nConfiguration save command timed out.`.trim(),
-        });
-      }, 15_000);
-      timer.unref?.();
+          if (useJsonStdin && child.stdin) {
+            child.stdin.on('error', () => {
+              // ignore EPIPE if command exits early
+            });
+            child.stdin.write(JSON.stringify(params));
+            child.stdin.end();
+          }
 
-      const handleChunk = (buf: Buffer) => {
-        output += buf.toString('utf-8');
-      };
+          let output = '';
+          let settled = false;
+          const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            try {
+              child.kill('SIGTERM');
+            } catch {
+              // ignore
+            }
+            resolve({
+              ok: false,
+              exitCode: 124,
+              output: `${output}\nConfiguration save command timed out.`.trim(),
+            });
+          }, 15_000);
+          timer.unref?.();
 
-      child.stdout.on('data', handleChunk);
-      child.stderr.on('data', handleChunk);
+          const handleChunk = (buf: Buffer) => {
+            output += buf.toString('utf-8');
+          };
 
-      child.on('error', (err) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve({ ok: false, exitCode: 1, output: `${output}\n${err.message}`.trim() });
-      });
+          child.stdout?.on('data', handleChunk);
+          child.stderr?.on('data', handleChunk);
 
-      child.on('close', (code) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve({ ok: code === 0, exitCode: code, output: output.trim() });
-      });
-    });
+          child.on('error', (err) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve({ ok: false, exitCode: 1, output: `${output}\n${err.message}`.trim() });
+          });
+
+          child.on('close', (code) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve({ ok: code === 0, exitCode: code, output: output.trim() });
+          });
+        })
+    );
   }
 
   runTreeViewSync(

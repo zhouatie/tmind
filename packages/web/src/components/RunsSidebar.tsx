@@ -23,6 +23,7 @@ export interface RunsSidebarProps {
   onBrandClick: () => void;
   onCreateWorkflow: () => void;
   onOpenTools: () => void;
+  onOpenSettings: () => void;
   onSelectRun: (item: GlobalRunItem) => void;
   onStopRun: (item: GlobalRunItem) => void;
   onCleanupRun: (item: GlobalRunItem) => void;
@@ -42,6 +43,7 @@ export const RunsSidebar: React.FC<RunsSidebarProps> = ({
   onBrandClick,
   onCreateWorkflow,
   onOpenTools,
+  onOpenSettings,
   onSelectRun,
   onStopRun,
   onCleanupRun,
@@ -167,6 +169,15 @@ export const RunsSidebar: React.FC<RunsSidebarProps> = ({
             onClick={onOpenTools}
           >
             <Icon name="box" />
+          </button>
+          <button
+            type="button"
+            className="node-action-btn"
+            title="设置"
+            aria-label="设置"
+            onClick={onOpenSettings}
+          >
+            <Icon name="settings" />
           </button>
         </div>
       </div>

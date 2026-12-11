@@ -81,58 +81,11 @@
   },
   "checkCommand": "which agent-cli && which t3",
   "installCommand": "if [ -d ./plugins/tools/agent-cli ]; then npm install -g ./plugins/tools/agent-cli; else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/agent-cli' >&2; exit 1; fi",
-  "configure": {
-    "readCommand": "agent-cli config read-form --caller t3-thread",
-    "saveCommand": "agent-cli config write-form --caller t3-thread --profile {{shell:params.profile}} --model {{shell:params.model}} --level {{shell:params.level}}",
-    "params": [
-      {
-        "key": "profile",
-        "label": "默认档位",
-        "type": "select",
-        "default": "coding",
-        "options": [
-          {
-            "label": "轻量快速（fast）",
-            "value": "fast"
-          },
-          {
-            "label": "均衡（balanced）",
-            "value": "balanced"
-          },
-          {
-            "label": "强推理（coding）",
-            "value": "coding"
-          }
-        ],
-        "optionsCommand": "agent-cli profiles --format options --no-default"
-      },
-      {
-        "key": "model",
-        "label": "指定模型",
-        "type": "select",
-        "default": "",
-        "options": [
-          {
-            "label": "跟随档位默认",
-            "value": ""
-          }
-        ],
-        "optionsCommand": "agent-cli models --format options --include-empty --empty-label '跟随档位默认'"
-      },
-      {
-        "key": "level",
-        "label": "推理强度",
-        "type": "select",
-        "default": "",
-        "advanced": true,
-        "options": [
-          { "label": "跟随档位默认", "value": "" },
-          { "label": "low", "value": "low" },
-          { "label": "medium", "value": "medium" },
-          { "label": "high", "value": "high" },
-          { "label": "xhigh", "value": "xhigh" }
-        ]
-      }
-    ]
+  "consumes": ["agent-cli"],
+  "configMeta": {
+    "agent-cli": {
+      "defaultProfile": "coding",
+      "allowedBackends": ["t3"]
+    }
   }
 }

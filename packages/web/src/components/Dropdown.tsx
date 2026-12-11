@@ -22,7 +22,7 @@ export interface DropdownProps {
   deleteOptionTitle?: string;
   placeholder?: string;
   ariaLabel?: string;
-  variant?: 'topbar' | 'field';
+  variant?: 'topbar' | 'field' | 'compact';
   disabled?: boolean;
 }
 
@@ -82,6 +82,29 @@ export const Dropdown: React.FC<DropdownProps> = ({
       spaceBelow < estimatedHeight && spaceAbove > spaceBelow ? 'top' : 'bottom';
 
     const maxViewportWidth = Math.max(160, window.innerWidth - VIEWPORT_PADDING * 2);
+
+    if (variant === 'compact') {
+      const minWidth = Math.min(Math.max(rect.width, 180), maxViewportWidth);
+      const maxWidth = Math.min(360, maxViewportWidth);
+      const left = Math.max(
+        VIEWPORT_PADDING,
+        Math.min(rect.left, window.innerWidth - minWidth - VIEWPORT_PADDING)
+      );
+      setMenuLayout({
+        left,
+        ...(placement === 'bottom'
+          ? { top: rect.bottom + 4 }
+          : { bottom: window.innerHeight - rect.top + 4 }),
+        minWidth,
+        maxWidth,
+        maxHeight: Math.min(
+          MAX_MENU_HEIGHT,
+          Math.max(120, placement === 'bottom' ? spaceBelow : spaceAbove)
+        ),
+        placement,
+      });
+      return;
+    }
 
     if (variant === 'field') {
       const width = Math.min(rect.width, maxViewportWidth);

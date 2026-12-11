@@ -16,6 +16,7 @@ export interface ToolsModalProps {
   onClose: () => void;
   onChanged: () => Promise<void>;
   onRunTool?: (tool: InstalledTool) => void;
+  onOpenSettings?: (toolId?: string) => void;
 }
 
 function renderHighlightedText(text: string, ranges: HighlightRange[]): React.ReactNode {
@@ -31,7 +32,12 @@ function renderHighlightedText(text: string, ranges: HighlightRange[]): React.Re
   );
 }
 
-export const ToolsModal: React.FC<ToolsModalProps> = ({ onClose, onChanged, onRunTool }) => {
+export const ToolsModal: React.FC<ToolsModalProps> = ({
+  onClose,
+  onChanged,
+  onRunTool,
+  onOpenSettings,
+}) => {
   const searchInputRef = useRef<HTMLInputElement>(null);
   const installInputRef = useRef<HTMLInputElement>(null);
   const rowRefs = useRef<(HTMLDivElement | null)[]>([]);
@@ -94,7 +100,17 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ onClose, onChanged, onRu
   }, [activeIndex]);
 
   const handleRun = (item: InstalledTool) => {
-    if (!onRunTool || item.available === false) return;
+    if (item.available === false) return;
+    if (item.manifest.mode === 'config') {
+      if (onOpenSettings) {
+        onClose();
+        onOpenSettings(item.manifest.id);
+      } else if (item.manifest.configure) {
+        setConfiguringTool(item);
+      }
+      return;
+    }
+    if (!onRunTool) return;
     recordRecentToolId(item.manifest.id);
     onRunTool(item);
   };
@@ -179,6 +195,20 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ onClose, onChanged, onRu
         <div className="modal-header">
           <h2 className="modal-title">CLI 工具</h2>
           <div className="modal-header-actions">
+            {onOpenSettings && (
+              <button
+                type="button"
+                className="node-action-btn"
+                title="设置"
+                aria-label="设置"
+                onClick={() => {
+                  onClose();
+                  onOpenSettings();
+                }}
+              >
+                <Icon name="settings" />
+              </button>
+            )}
             <button
               type="button"
               className={`node-action-btn ${installFormVisible ? 'is-active' : ''}`}
@@ -262,7 +292,9 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ onClose, onChanged, onRu
           <div className="tool-list" role="listbox" aria-label="CLI 工具列表">
             {results.map((entry, idx) => {
               const item = entry.tool;
-              const isRunnable = Boolean(onRunTool) && item.available !== false;
+              const isConfigOnly = item.manifest.mode === 'config';
+              const isRunnable =
+                item.available !== false && (isConfigOnly || Boolean(onRunTool));
               const isActive = idx === activeIndex && isRunnable;
               return (
                 <div
@@ -300,7 +332,7 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({ onClose, onChanged, onRu
                   </div>
 
                   <div className="tool-row-actions">
-                    {isRunnable && (
+                    {isRunnable && !isConfigOnly && (
                       <button
                         type="button"
                         className="node-action-btn tool-run-btn"
