@@ -34,6 +34,7 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     onRun,
     onContinue,
     onStop,
+    onEdit,
     onCopy,
     onDelete,
     onOpenExternal,
@@ -262,6 +263,21 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
             }}
           >
             <Icon name="continue" color={isWaiting ? '#0071E3' : undefined} />
+          </button>
+        )}
+
+        {!isRoot && tool && onEdit && (
+          <button
+            type="button"
+            className="node-action-btn"
+            title="编辑"
+            aria-label="编辑"
+            onClick={(e) => {
+              e.stopPropagation();
+              onEdit(node);
+            }}
+          >
+            <Icon name="edit" />
           </button>
         )}
 

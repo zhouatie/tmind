@@ -1476,6 +1476,8 @@ const WorkspaceCanvas: React.FC = () => {
       if (node.kind !== 'tool' || !node.toolId) return;
       const tool = installedById.get(node.toolId);
       if (!tool) return;
+      setContextMenu(null);
+      setNodePicker(null);
       setEditingNode({ node, tool });
     },
     [installedById]
@@ -2125,6 +2127,7 @@ const WorkspaceCanvas: React.FC = () => {
         onRun: (id) => void handleRunNode(id),
         onContinue: (id) => void handleContinueNode(id),
         onStop: (id) => void handleStopNode(id),
+        onEdit: handleStartEditNode,
         onCopy: (id) => {
           handleCopyNodes([id]);
         },
@@ -2161,6 +2164,7 @@ const WorkspaceCanvas: React.FC = () => {
     handleRunNode,
     handleContinueNode,
     handleStopNode,
+    handleStartEditNode,
     handleCopyNodes,
     handleDeleteNode,
     handleOpenExternal,
