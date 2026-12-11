@@ -35,6 +35,7 @@ import {
   mutateTreeViewNode,
   parseOutputJson,
   readTreeViewFile,
+  replaceTreeViewDocument,
   resolveNodeContext,
   resolveWorkflowInputs,
   sanitizeParameterizedBlueprintNodes,
@@ -51,6 +52,7 @@ import {
   type ToolManifest,
   type ToolParamField,
   type ToolRun,
+  type TreeFollowUpTarget,
   type WorkflowNode,
   type WorkflowRun,
 } from '@tmind/core';
@@ -73,6 +75,20 @@ export interface RunningServer {
   templates: TemplateStore;
   runs: RunStore;
   toolRuns: ToolRunStore;
+}
+
+function normalizeTargetTreeNode(raw: unknown): TreeFollowUpTarget | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const obj = raw as Record<string, unknown>;
+  const nodeId = typeof obj.nodeId === 'string' ? obj.nodeId.trim() : '';
+  if (!nodeId) return undefined;
+  const nodeTitle = typeof obj.nodeTitle === 'string' ? obj.nodeTitle.trim() : '';
+  const nodePath = typeof obj.nodePath === 'string' ? obj.nodePath.trim() : '';
+  return {
+    nodeId,
+    ...(nodeTitle ? { nodeTitle } : {}),
+    ...(nodePath ? { nodePath } : {}),
+  };
 }
 
 const MIME_TYPES: Record<string, string> = {
@@ -1016,11 +1032,15 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       return c.json({ error: `Tool run not found: ${runId}` }, 404);
     }
 
-    const body = (await c.req.json().catch(() => ({}))) as { input?: string };
+    const body = (await c.req.json().catch(() => ({}))) as {
+      input?: string;
+      targetTreeNode?: TreeFollowUpTarget;
+    };
     const input = typeof body.input === 'string' ? body.input.trim() : '';
     if (!input) {
       return c.json({ error: 'Follow-up input is required' }, 400);
     }
+    const targetTreeNode = normalizeTargetTreeNode(body.targetTreeNode);
 
     const current = engine.getNodeState(STANDALONE_WORKFLOW_ID, STANDALONE_NODE_ID, runId);
     if (current?.status === 'running') {
@@ -1055,6 +1075,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       .followUpNode(doc, STANDALONE_NODE_ID, input, {
         runId: toolRun.id,
         baseContext,
+        ...(targetTreeNode ? { targetTreeNode } : {}),
       })
       .catch(() => {});
     return c.json({ ok: true });
@@ -1709,11 +1730,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       return c.json({ error: `Workflow not found: ${workflowId}` }, 404);
     }
 
-    const body = (await c.req.json().catch(() => ({}))) as { input?: string };
+    const body = (await c.req.json().catch(() => ({}))) as {
+      input?: string;
+      targetTreeNode?: TreeFollowUpTarget;
+      continueOnSuccess?: boolean;
+    };
     const input = typeof body.input === 'string' ? body.input.trim() : '';
     if (!input) {
       return c.json({ error: 'Follow-up input is required' }, 400);
     }
+    const targetTreeNode = normalizeTargetTreeNode(body.targetTreeNode);
 
     const current = engine.getNodeState(workflowId, nodeId);
     if (current?.status === 'running') {
@@ -1729,7 +1755,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       );
     }
 
-    void engine.followUpNode(doc, nodeId, input).catch(() => {});
+    void engine
+      .followUpNode(doc, nodeId, input, {
+        ...(targetTreeNode ? { targetTreeNode } : {}),
+        ...(typeof body.continueOnSuccess === 'boolean'
+          ? { continueOnSuccess: body.continueOnSuccess }
+          : {}),
+      })
+      .catch(() => {});
     return c.json({ ok: true });
   });
 
@@ -2195,11 +2228,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       return c.json({ error: `Run not found: ${runId}` }, 404);
     }
 
-    const body = (await c.req.json().catch(() => ({}))) as { input?: string };
+    const body = (await c.req.json().catch(() => ({}))) as {
+      input?: string;
+      targetTreeNode?: TreeFollowUpTarget;
+      continueOnSuccess?: boolean;
+    };
     const input = typeof body.input === 'string' ? body.input.trim() : '';
     if (!input) {
       return c.json({ error: 'Follow-up input is required' }, 400);
     }
+    const targetTreeNode = normalizeTargetTreeNode(body.targetTreeNode);
 
     const current = engine.getNodeState(workflowId, nodeId, run.id);
     if (current?.status === 'running') {
@@ -2234,8 +2272,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         inputs: run.inputs,
         paramOverrides: run.paramOverridesByNode?.[nodeId],
         paramOverridesByNode: run.paramOverridesByNode,
-        continueOnSuccess: true,
+        continueOnSuccess:
+          typeof body.continueOnSuccess === 'boolean' ? body.continueOnSuccess : true,
         keepDaemons: true,
+        ...(targetTreeNode ? { targetTreeNode } : {}),
       })
       .catch(() => {});
     return c.json({ ok: true });
@@ -2383,6 +2423,42 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         tree: updated.tree,
         stats: updated.stats,
         affectedNodeId: updated.affectedNodeId,
+      });
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : String(err) },
+        400
+      );
+    }
+  });
+
+  app.put('/api/workflows/:id/nodes/:nodeId/tree', async (c) => {
+    const workflowId = c.req.param('id');
+    const nodeId = c.req.param('nodeId');
+    const runId = c.req.query('runId')?.trim() || undefined;
+    const filePath = await resolveNodeTreeViewFile(workflowId, nodeId, runId);
+    if (!filePath) {
+      return c.json({ error: 'No tree view file bound to this node' }, 404);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as { tree?: unknown };
+    if (!body.tree) {
+      return c.json({ error: 'Missing "tree" document' }, 400);
+    }
+    try {
+      const updated = replaceTreeViewDocument(filePath, body.tree);
+      ensureTreeFileWatched(filePath);
+      broadcast({
+        type: 'tree:updated',
+        payload: {
+          filePath,
+          tree: updated.tree,
+          stats: updated.stats,
+        },
+      });
+      return c.json({
+        filePath,
+        tree: updated.tree,
+        stats: updated.stats,
       });
     } catch (err) {
       return c.json(

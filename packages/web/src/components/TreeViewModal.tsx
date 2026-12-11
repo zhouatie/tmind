@@ -9,13 +9,30 @@ import {
   type NodeTypes,
 } from '@xyflow/react';
 import { api } from '../api';
-import type { TreeViewDocument, TreeViewNode, TreeViewStats } from '../types';
 import {
+  ACCEPTED_IMAGE_INPUT,
+  composeTextWithImages,
+  extractImageFilesFromDataTransfer,
+  isSupportedImageFile,
+  type ImageAttachment,
+} from '../image-attachments';
+import type {
+  ToolFollowUpConfig,
+  TreeFollowUpTarget,
+  TreeViewDocument,
+  TreeViewNode,
+  TreeViewStats,
+} from '../types';
+import {
+  buildTreeNodePath,
   buildTreeViewGraph,
   computeOutlineChildLayout,
+  computeTreeViewDiff,
   formatStepDuration,
   type TreeFlowNodeData,
+  type TreeNodeDiffKind,
   type TreeNodeMeta,
+  type TreeViewDiff,
 } from '../tree-view-utils';
 import { Icon } from './Icon';
 
@@ -28,11 +45,16 @@ interface TreeViewModalProps {
   editable?: boolean;
   isNodeRunning?: boolean;
   activeTreeFilePath?: string;
+  followUp?: ToolFollowUpConfig;
+  canFollowUp?: boolean;
+  liveStatusText?: string;
   liveUpdate?: {
     filePath: string;
     tree: TreeViewDocument;
     stats: TreeViewStats | null;
   } | null;
+  onFollowUp?: (input: string, targetTreeNode?: TreeFollowUpTarget) => Promise<void>;
+  onStop?: () => void;
   onOpenExternal?: (url: string) => void;
   onClose: () => void;
 }
@@ -112,6 +134,7 @@ const TreeStepNode: React.FC<NodeProps> = ({ data }) => {
     hasChildren,
     visibleChildCount,
     showCheckbox,
+    diffKind,
     onSelect,
     onToggleEnabled,
     onToggleCollapse,
@@ -157,6 +180,7 @@ const TreeStepNode: React.FC<NodeProps> = ({ data }) => {
         isSelected ? 'is-selected' : '',
         isDirectProblem ? 'is-direct-problem' : '',
         isDirectRunning ? 'is-direct-running' : '',
+        diffKind ? `is-diff-${diffKind}` : '',
         showCheckbox && checkState === 'unchecked' ? 'is-disabled' : '',
       ]
         .filter(Boolean)
@@ -261,6 +285,8 @@ interface OutlineBranchProps {
   onlyEnabled: boolean;
   showCheckbox: boolean;
   canInlineEdit: boolean;
+  canFollowUpNode?: boolean;
+  nodeDiffById?: Map<string, TreeNodeDiffKind>;
   inlineEditId: string | null;
   inlineEditValue: string;
   inlineAddParentId: string | null;
@@ -289,6 +315,7 @@ interface OutlineBranchProps {
   onCancelInlineAdd: () => void;
   onDeleteNode: (nodeId: string) => void;
   onMoveNode: (nodeId: string, direction: 'up' | 'down') => void;
+  onFocusFollowUpForNode?: (nodeId: string) => void;
 }
 
 const OutlineBranch: React.FC<OutlineBranchProps> = ({
@@ -301,6 +328,8 @@ const OutlineBranch: React.FC<OutlineBranchProps> = ({
   onlyEnabled,
   showCheckbox,
   canInlineEdit,
+  canFollowUpNode,
+  nodeDiffById,
   inlineEditId,
   inlineEditValue,
   inlineAddParentId,
@@ -329,6 +358,7 @@ const OutlineBranch: React.FC<OutlineBranchProps> = ({
   onCancelInlineAdd,
   onDeleteNode,
   onMoveNode,
+  onFocusFollowUpForNode,
 }) => {
   const meta = metaById.get(node.id);
   if (!meta) return null;
@@ -372,6 +402,7 @@ const OutlineBranch: React.FC<OutlineBranchProps> = ({
   const hasDetailInfo = Boolean(
     node.error || node.screenshotPath || node.reportPath || node.description || node.logSnippet
   );
+  const diffKind = nodeDiffById?.get(node.id);
 
   return (
     <div className="tv-outline-group">
@@ -385,6 +416,7 @@ const OutlineBranch: React.FC<OutlineBranchProps> = ({
           isStepLeaf ? 'is-step' : '',
           selectedId === node.id ? 'is-selected' : '',
           isEditingSelf ? 'is-editing' : '',
+          diffKind ? `is-diff-${diffKind}` : '',
           isAssert ? 'is-assert' : '',
           isAssert && nestedUnderStep ? 'is-nested-assert' : '',
           isFirstNestedAssert ? 'is-first-nested' : '',
@@ -521,11 +553,26 @@ const OutlineBranch: React.FC<OutlineBranchProps> = ({
         {!isEditingSelf && (
           <div className="tv-outline-trailing">
             <span className="tv-outline-meta-group">
+              {diffKind && (
+                <span className={`tv-diff-tag is-${diffKind}`}>
+                  {diffKind === 'added' ? '新增' : '已改'}
+                </span>
+              )}
               {countLabel && <span className="tv-outline-time">{countLabel}</span>}
               {durationLabel && <span className="tv-outline-time">{durationLabel}</span>}
             </span>
 
             <div className="tv-outline-hover-actions" onClick={(e) => e.stopPropagation()}>
+              {canFollowUpNode && depth > 0 && onFocusFollowUpForNode && (
+                <button
+                  type="button"
+                  className="tv-hover-icon-btn is-accent"
+                  title="对话修改此分支"
+                  onClick={() => onFocusFollowUpForNode(node.id)}
+                >
+                  <Icon name="sparkles" />
+                </button>
+              )}
               {canAddChild && (
                 <button
                   type="button"
@@ -695,6 +742,8 @@ const OutlineBranch: React.FC<OutlineBranchProps> = ({
                 onlyEnabled={onlyEnabled}
                 showCheckbox={showCheckbox}
                 canInlineEdit={canInlineEdit}
+                canFollowUpNode={canFollowUpNode}
+                nodeDiffById={nodeDiffById}
                 inlineEditId={inlineEditId}
                 inlineEditValue={inlineEditValue}
                 inlineAddParentId={inlineAddParentId}
@@ -723,6 +772,7 @@ const OutlineBranch: React.FC<OutlineBranchProps> = ({
                 onCancelInlineAdd={onCancelInlineAdd}
                 onDeleteNode={onDeleteNode}
                 onMoveNode={onMoveNode}
+                onFocusFollowUpForNode={onFocusFollowUpForNode}
               />
             );
           });
@@ -740,7 +790,12 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
   editable = false,
   isNodeRunning = false,
   activeTreeFilePath,
+  followUp,
+  canFollowUp = false,
+  liveStatusText,
   liveUpdate,
+  onFollowUp,
+  onStop,
   onOpenExternal,
   onClose,
 }) => {
@@ -779,6 +834,27 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
   const [hasUnsyncedChanges, setHasUnsyncedChanges] = useState(false);
   const [syncing, setSyncing] = useState(false);
   const [syncNotice, setSyncNotice] = useState<'synced' | null>(null);
+
+  // Follow-up command bar, node scope, diff & undo state
+  const [draft, setDraft] = useState('');
+  const [attachments, setAttachments] = useState<ImageAttachment[]>([]);
+  const [uploadingCount, setUploadingCount] = useState(0);
+  const [dragOver, setDragOver] = useState(false);
+  const [sendingFollowUp, setSendingFollowUp] = useState(false);
+  const [followUpPending, setFollowUpPending] = useState(false);
+  const [scopeDismissedForId, setScopeDismissedForId] = useState<string | null>(null);
+  const [undoSnapshot, setUndoSnapshot] = useState<TreeViewDocument | null>(null);
+  const [undoWasClean, setUndoWasClean] = useState(false);
+  const [lastDiff, setLastDiff] = useState<TreeViewDiff | null>(null);
+  const [undoing, setUndoing] = useState(false);
+
+  const composerInputRef = useRef<HTMLTextAreaElement>(null);
+  const composerFileInputRef = useRef<HTMLInputElement>(null);
+  const composerDragDepthRef = useRef(0);
+  const mountedRef = useRef(true);
+  const pendingBeforeTreeRef = useRef<TreeViewDocument | null>(null);
+  const pendingWasCleanRef = useRef(false);
+  const prevIsNodeRunningRef = useRef(isNodeRunning);
   const syncNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasInitializedCollapseRef = useRef(false);
   const hasFittedRef = useRef(false);
@@ -791,6 +867,43 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
   );
   const showCheckboxes = effectiveSelecting;
   const canInlineEdit = Boolean(editable && !isRunning && !effectiveSelecting);
+  const showFollowUpBar = Boolean(followUp && canFollowUp && onFollowUp && !effectiveSelecting);
+  const isFollowUpBusy = sendingFollowUp || followUpPending || isNodeRunning;
+
+  const markLocalDirty = useCallback((clearDiff = true) => {
+    setHasUnsyncedChanges(true);
+    setSyncNotice(null);
+    if (clearDiff) {
+      setLastDiff(null);
+      setUndoSnapshot(null);
+    }
+  }, []);
+
+  const applyFollowUpTreeDiff = useCallback(
+    (nextTree: TreeViewDocument | null) => {
+      const before = pendingBeforeTreeRef.current;
+      if (!before || !nextTree) return;
+      const diff = computeTreeViewDiff(before, nextTree);
+      if (diff.hasChanges) {
+        setUndoSnapshot(before);
+        setUndoWasClean(pendingWasCleanRef.current);
+        setLastDiff(diff);
+        markLocalDirty(false);
+        if (diff.ancestorOfDiffIds.size > 0) {
+          setCollapsedIds((prev) => {
+            if (prev.size === 0) return prev;
+            const next = new Set(prev);
+            for (const ancId of diff.ancestorOfDiffIds) {
+              next.delete(ancId);
+            }
+            return next;
+          });
+        }
+        pendingBeforeTreeRef.current = null;
+      }
+    },
+    [markLocalDirty]
+  );
 
   const loadTree = useCallback(async () => {
     setLoading(true);
@@ -800,6 +913,7 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
       setFilePath(res.filePath || '');
       setTree(res.tree);
       setStats(res.stats);
+      applyFollowUpTreeDiff(res.tree);
       setSyncSupported(Boolean(res.syncSupported));
       if (res.syncLabel && res.syncLabel.trim()) {
         setSyncLabel(res.syncLabel.trim());
@@ -826,7 +940,14 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
     } finally {
       setLoading(false);
     }
-  }, [workflowId, nodeId, runId, selectable, isNodeRunning]);
+  }, [workflowId, nodeId, runId, selectable, isNodeRunning, applyFollowUpTreeDiff]);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     void loadTree();
@@ -850,8 +971,29 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
       setTree(liveUpdate.tree);
       setStats(liveUpdate.stats);
       setError(null);
+      applyFollowUpTreeDiff(liveUpdate.tree);
     }
-  }, [liveUpdate, filePath]);
+  }, [liveUpdate, filePath, applyFollowUpTreeDiff]);
+
+  useEffect(() => {
+    const wasRunning = prevIsNodeRunningRef.current;
+    prevIsNodeRunningRef.current = isNodeRunning;
+    if (wasRunning && !isNodeRunning) {
+      setFollowUpPending(false);
+      if (pendingBeforeTreeRef.current) {
+        void loadTree().finally(() => {
+          pendingBeforeTreeRef.current = null;
+        });
+      }
+    }
+  }, [isNodeRunning, loadTree]);
+
+  useEffect(() => {
+    const el = composerInputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 108)}px`;
+  }, [draft]);
 
   useEffect(() => {
     if (!isRunning) return;
@@ -861,9 +1003,16 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k' && showFollowUpBar) {
+        e.preventDefault();
+        composerInputRef.current?.focus();
+        return;
+      }
       if (e.key === 'Escape') {
         if (zoomedImg) {
           setZoomedImg(null);
+        } else if (document.activeElement === composerInputRef.current) {
+          composerInputRef.current?.blur();
         } else if (inlineEditId) {
           setInlineEditId(null);
         } else if (inlineAddParentId) {
@@ -882,7 +1031,15 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [onClose, zoomedImg, inlineEditId, inlineAddParentId, editingNodeId, addingKind]);
+  }, [
+    onClose,
+    zoomedImg,
+    inlineEditId,
+    inlineAddParentId,
+    editingNodeId,
+    addingKind,
+    showFollowUpBar,
+  ]);
 
   const handleToggleEnabled = useCallback(
     async (targetId: string, nextEnabled: boolean) => {
@@ -924,6 +1081,19 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
     });
   }, [tree]);
 
+  const handleSelectNode = useCallback((nextId: string | null) => {
+    setSelectedId(nextId);
+    setScopeDismissedForId(null);
+  }, []);
+
+  const handleFocusFollowUpForNode = useCallback((targetId: string) => {
+    setSelectedId(targetId);
+    setScopeDismissedForId(null);
+    window.requestAnimationFrame(() => {
+      composerInputRef.current?.focus();
+    });
+  }, []);
+
   const graph = useMemo(() => {
     if (!tree) return null;
     return buildTreeViewGraph(tree, {
@@ -931,7 +1101,8 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
       collapsedIds,
       onlyEnabled,
       showCheckboxes,
-      onSelect: setSelectedId,
+      nodeDiffById: lastDiff?.nodeDiffById,
+      onSelect: handleSelectNode,
       onToggleEnabled: handleToggleEnabled,
       onToggleCollapse: handleToggleCollapse,
     });
@@ -941,6 +1112,8 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
     collapsedIds,
     onlyEnabled,
     showCheckboxes,
+    lastDiff,
+    handleSelectNode,
     handleToggleEnabled,
     handleToggleCollapse,
   ]);
@@ -1021,13 +1194,8 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
     };
   }, []);
 
-  const markLocalDirty = useCallback(() => {
-    setHasUnsyncedChanges(true);
-    setSyncNotice(null);
-  }, []);
-
   const handleSyncTree = useCallback(async () => {
-    if (!syncSupported || syncing || mutating) return;
+    if (!syncSupported || syncing || mutating || isFollowUpBusy) return;
     setSyncing(true);
     setError(null);
     setSyncNotice(null);
@@ -1036,6 +1204,8 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
       if (res.tree) setTree(res.tree);
       if (res.stats) setStats(res.stats);
       setHasUnsyncedChanges(false);
+      setLastDiff(null);
+      setUndoSnapshot(null);
       setSyncNotice('synced');
       if (syncNoticeTimerRef.current) {
         clearTimeout(syncNoticeTimerRef.current);
@@ -1048,7 +1218,7 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
     } finally {
       setSyncing(false);
     }
-  }, [syncSupported, syncing, mutating, workflowId, nodeId, runId]);
+  }, [syncSupported, syncing, mutating, isFollowUpBusy, workflowId, nodeId, runId]);
 
   // Inline edit handlers for Outline rows
   const handleStartInlineEdit = useCallback((node: TreeViewNode) => {
@@ -1318,6 +1488,184 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
   }, [selectedMeta, addingKind, newChildTitle, mutating, workflowId, nodeId, runId, markLocalDirty]);
 
   const hasCollapsed = collapsedIds.size > 0;
+  const scopedMeta =
+    selectedMeta &&
+    selectedMeta.depth > 0 &&
+    scopeDismissedForId !== selectedMeta.node.id
+      ? selectedMeta
+      : null;
+
+  const handleUploadComposerFiles = useCallback(
+    async (rawFiles: File[]) => {
+      if (isFollowUpBusy || rawFiles.length === 0) return;
+      const validFiles = rawFiles.filter(isSupportedImageFile);
+      if (validFiles.length === 0) {
+        setError('仅支持 PNG、JPG、GIF、WebP、BMP、AVIF 图片');
+        return;
+      }
+      setError(null);
+      setUploadingCount((c) => c + validFiles.length);
+      try {
+        const results = await Promise.allSettled(
+          validFiles.map((file) => api.uploadImage(file))
+        );
+        if (!mountedRef.current) return;
+        const uploaded: ImageAttachment[] = [];
+        let firstErr: string | null = null;
+        for (const res of results) {
+          if (res.status === 'fulfilled') {
+            const item = res.value.upload;
+            uploaded.push({
+              id: item.id,
+              name: item.name,
+              path: item.path,
+              url: item.url,
+            });
+          } else if (!firstErr) {
+            firstErr =
+              res.reason instanceof Error ? res.reason.message : String(res.reason);
+          }
+        }
+        if (uploaded.length > 0) {
+          setAttachments((prev) => [...prev, ...uploaded]);
+        }
+        if (firstErr) setError(firstErr);
+      } finally {
+        if (mountedRef.current) {
+          setUploadingCount((c) => Math.max(0, c - validFiles.length));
+        }
+      }
+    },
+    [isFollowUpBusy]
+  );
+
+  const handleComposerPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = extractImageFilesFromDataTransfer(e.clipboardData);
+    if (files.length === 0) return;
+    e.preventDefault();
+    void handleUploadComposerFiles(files);
+  };
+
+  const handleComposerDragEnter = (e: React.DragEvent<HTMLFormElement>) => {
+    if (isFollowUpBusy) return;
+    if (!Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    e.preventDefault();
+    composerDragDepthRef.current += 1;
+    setDragOver(true);
+  };
+
+  const handleComposerDragOver = (e: React.DragEvent<HTMLFormElement>) => {
+    if (isFollowUpBusy) return;
+    if (!Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  };
+
+  const handleComposerDragLeave = (e: React.DragEvent<HTMLFormElement>) => {
+    if (isFollowUpBusy) return;
+    if (!Array.from(e.dataTransfer.types || []).includes('Files')) return;
+    e.preventDefault();
+    composerDragDepthRef.current = Math.max(0, composerDragDepthRef.current - 1);
+    if (composerDragDepthRef.current === 0) {
+      setDragOver(false);
+    }
+  };
+
+  const handleComposerDrop = (e: React.DragEvent<HTMLFormElement>) => {
+    if (isFollowUpBusy) return;
+    composerDragDepthRef.current = 0;
+    setDragOver(false);
+    const files = extractImageFilesFromDataTransfer(e.dataTransfer);
+    if (files.length === 0) {
+      if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+        e.preventDefault();
+        setError('仅支持 PNG、JPG、GIF、WebP、BMP、AVIF 图片');
+      }
+      return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+    void handleUploadComposerFiles(files);
+  };
+
+  const handleComposerFileInputChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = e.target.files ? Array.from(e.target.files) : [];
+    e.target.value = '';
+    if (files.length > 0) {
+      void handleUploadComposerFiles(files);
+    }
+  };
+
+  const canSendFollowUp =
+    Boolean(draft.trim() || attachments.length > 0) &&
+    !isFollowUpBusy &&
+    !mutating &&
+    !undoing &&
+    uploadingCount === 0;
+
+  const handleSubmitFollowUp = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!onFollowUp || !canSendFollowUp) return;
+    const payload = composeTextWithImages(draft.trim(), attachments);
+    if (!payload) return;
+
+    const targetTreeNode: TreeFollowUpTarget | undefined =
+      scopedMeta && graph
+        ? {
+            nodeId: scopedMeta.node.id,
+            nodeTitle: scopedMeta.node.title,
+            nodePath: buildTreeNodePath(scopedMeta.node.id, graph.metaById),
+          }
+        : undefined;
+
+    if (tree) {
+      pendingBeforeTreeRef.current = JSON.parse(JSON.stringify(tree)) as TreeViewDocument;
+      pendingWasCleanRef.current = !hasUnsyncedChanges;
+    }
+    setSendingFollowUp(true);
+    setFollowUpPending(true);
+    setLastDiff(null);
+    setUndoSnapshot(null);
+    setError(null);
+    try {
+      await onFollowUp(payload, targetTreeNode);
+      setDraft('');
+      setAttachments([]);
+    } catch (err) {
+      pendingBeforeTreeRef.current = null;
+      setFollowUpPending(false);
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSendingFollowUp(false);
+    }
+  };
+
+  const handleUndoFollowUp = useCallback(async () => {
+    if (!undoSnapshot || undoing || isFollowUpBusy || mutating) return;
+    setUndoing(true);
+    setError(null);
+    try {
+      const res = await api.restoreNodeTree(workflowId, nodeId, undoSnapshot, runId);
+      setTree(res.tree);
+      setStats(res.stats);
+      setHasUnsyncedChanges(!undoWasClean);
+      setUndoSnapshot(null);
+      setLastDiff(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setUndoing(false);
+    }
+  }, [undoSnapshot, undoing, isFollowUpBusy, mutating, workflowId, nodeId, runId, undoWasClean]);
+
+  const diffSummaryParts = useMemo(() => {
+    if (!lastDiff || !lastDiff.hasChanges) return [];
+    const parts: string[] = [];
+    if (lastDiff.addedCount > 0) parts.push(`+${lastDiff.addedCount} 新增`);
+    if (lastDiff.modifiedCount > 0) parts.push(`${lastDiff.modifiedCount} 修改`);
+    if (lastDiff.removedCount > 0) parts.push(`-${lastDiff.removedCount} 删除`);
+    return parts;
+  }, [lastDiff]);
 
   return (
     <div className="modal-backdrop tv-backdrop" onClick={onClose}>
@@ -1470,69 +1818,240 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
 
         <div className="tv-body">
           <div className="tv-main">
-            {error && tree && (
-              <div className="tv-error-banner" role="alert">
-                <span className="tv-error-banner-text">{error}</span>
-                <button
-                  type="button"
-                  className="tv-error-banner-close"
-                  aria-label="关闭错误提示"
-                  onClick={() => setError(null)}
-                >
-                  <Icon name="close" />
-                </button>
-              </div>
-            )}
-            {loading && !tree && <div className="tv-empty">正在加载…</div>}
-            {!loading && error && !tree && <div className="tv-empty">{error}</div>}
-            {tree && graph && viewMode === 'mindmap' && (
-              <ReactFlow
-                nodes={graph.nodes}
-                edges={graph.edges}
-                nodeTypes={NODE_TYPES}
-                onNodeClick={(_e, rfNode) => setSelectedId(rfNode.id)}
-                nodesDraggable={false}
-                nodesConnectable={false}
-                elementsSelectable={false}
-                minZoom={0.25}
-                maxZoom={1.6}
-                proOptions={{ hideAttribution: true }}
-              />
-            )}
-            {tree && graph && viewMode === 'outline' && (
-              <div className="tv-outline-scroll">
-                <OutlineBranch
-                  node={tree.root}
-                  metaById={graph.metaById}
-                  selectedId={selectedId}
-                  collapsedIds={collapsedIds}
-                  depth={0}
-                  nowMs={nowMs}
-                  onlyEnabled={onlyEnabled}
-                  showCheckbox={showCheckboxes}
-                  canInlineEdit={canInlineEdit}
-                  inlineEditId={inlineEditId}
-                  inlineEditValue={inlineEditValue}
-                  inlineAddParentId={inlineAddParentId}
-                  inlineAddAfterId={inlineAddAfterId}
-                  inlineAddKind={inlineAddKind}
-                  inlineAddValue={inlineAddValue}
-                  mutating={mutating}
-                  onSelect={setSelectedId}
-                  onToggleCollapse={handleToggleCollapse}
-                  onToggleEnabled={handleToggleEnabled}
-                  onStartInlineEdit={handleStartInlineEdit}
-                  onChangeInlineEdit={setInlineEditValue}
-                  onCommitInlineEdit={() => void handleCommitInlineEdit()}
-                  onCancelInlineEdit={() => setInlineEditId(null)}
-                  onStartInlineAdd={handleStartInlineAdd}
-                  onChangeInlineAddKind={setInlineAddKind}
-                  onChangeInlineAddValue={setInlineAddValue}
-                  onCommitInlineAdd={() => void handleCommitInlineAdd()}
-                  onCancelInlineAdd={handleCancelInlineAdd}
-                  onDeleteNode={(id) => void handleDeleteNodeById(id)}
-                  onMoveNode={(id, dir) => void handleMoveNode(id, dir)}
+            <div className="tv-main-stage">
+              {error && tree && (
+                <div className="tv-error-banner" role="alert">
+                  <span className="tv-error-banner-text">{error}</span>
+                  <button
+                    type="button"
+                    className="tv-error-banner-close"
+                    aria-label="关闭错误提示"
+                    onClick={() => setError(null)}
+                  >
+                    <Icon name="close" />
+                  </button>
+                </div>
+              )}
+              {loading && !tree && <div className="tv-empty">正在加载…</div>}
+              {!loading && error && !tree && <div className="tv-empty">{error}</div>}
+              {tree && graph && viewMode === 'mindmap' && (
+                <ReactFlow
+                  nodes={graph.nodes}
+                  edges={graph.edges}
+                  nodeTypes={NODE_TYPES}
+                  onNodeClick={(_e, rfNode) => handleSelectNode(rfNode.id)}
+                  nodesDraggable={false}
+                  nodesConnectable={false}
+                  elementsSelectable={false}
+                  minZoom={0.25}
+                  maxZoom={1.6}
+                  proOptions={{ hideAttribution: true }}
                 />
+              )}
+              {tree && graph && viewMode === 'outline' && (
+                <div className="tv-outline-scroll">
+                  <OutlineBranch
+                    node={tree.root}
+                    metaById={graph.metaById}
+                    selectedId={selectedId}
+                    collapsedIds={collapsedIds}
+                    depth={0}
+                    nowMs={nowMs}
+                    onlyEnabled={onlyEnabled}
+                    showCheckbox={showCheckboxes}
+                    canInlineEdit={canInlineEdit}
+                    canFollowUpNode={showFollowUpBar && !isFollowUpBusy}
+                    nodeDiffById={lastDiff?.nodeDiffById}
+                    inlineEditId={inlineEditId}
+                    inlineEditValue={inlineEditValue}
+                    inlineAddParentId={inlineAddParentId}
+                    inlineAddAfterId={inlineAddAfterId}
+                    inlineAddKind={inlineAddKind}
+                    inlineAddValue={inlineAddValue}
+                    mutating={mutating}
+                    onSelect={handleSelectNode}
+                    onToggleCollapse={handleToggleCollapse}
+                    onToggleEnabled={handleToggleEnabled}
+                    onStartInlineEdit={handleStartInlineEdit}
+                    onChangeInlineEdit={setInlineEditValue}
+                    onCommitInlineEdit={() => void handleCommitInlineEdit()}
+                    onCancelInlineEdit={() => setInlineEditId(null)}
+                    onStartInlineAdd={handleStartInlineAdd}
+                    onChangeInlineAddKind={setInlineAddKind}
+                    onChangeInlineAddValue={setInlineAddValue}
+                    onCommitInlineAdd={() => void handleCommitInlineAdd()}
+                    onCancelInlineAdd={handleCancelInlineAdd}
+                    onDeleteNode={(id) => void handleDeleteNodeById(id)}
+                    onMoveNode={(id, dir) => void handleMoveNode(id, dir)}
+                    onFocusFollowUpForNode={handleFocusFollowUpForNode}
+                  />
+                </div>
+              )}
+            </div>
+
+            {showFollowUpBar && tree && (
+              <div className="tv-composer-shell">
+                {lastDiff?.hasChanges && undoSnapshot && !isFollowUpBusy && (
+                  <div className="tv-diff-bar">
+                    <span className="tv-diff-bar-summary">
+                      <span className="tv-diff-bar-dot" aria-hidden="true" />
+                      <span>已更新 · {diffSummaryParts.join(' · ')}</span>
+                    </span>
+                    <div className="tv-diff-bar-actions">
+                      <button
+                        type="button"
+                        className="tv-diff-undo-btn"
+                        disabled={undoing}
+                        onClick={() => void handleUndoFollowUp()}
+                      >
+                        <Icon name="undo" />
+                        <span>{undoing ? '撤销中…' : '撤销本次更新'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="tv-diff-dismiss-btn"
+                        title="收起变更提示"
+                        aria-label="收起变更提示"
+                        onClick={() => {
+                          setLastDiff(null);
+                          setUndoSnapshot(null);
+                        }}
+                      >
+                        <Icon name="close" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {isFollowUpBusy ? (
+                  <div className="tv-composer-running">
+                    <span className="tv-composer-running-dot" aria-hidden="true" />
+                    <span className="tv-composer-running-text" title={liveStatusText || '正在更新内容…'}>
+                      {liveStatusText || '正在更新内容…'}
+                    </span>
+                    {onStop && (
+                      <button
+                        type="button"
+                        className="tv-pill-btn tv-composer-stop-btn"
+                        onClick={onStop}
+                      >
+                        <Icon name="stop" />
+                        <span>停止</span>
+                      </button>
+                    )}
+                  </div>
+                ) : (
+                  <form
+                    className={`tv-composer ${dragOver ? 'is-drag-over' : ''}`}
+                    onSubmit={(e) => void handleSubmitFollowUp(e)}
+                    onDragEnter={handleComposerDragEnter}
+                    onDragOver={handleComposerDragOver}
+                    onDragLeave={handleComposerDragLeave}
+                    onDrop={handleComposerDrop}
+                  >
+                    {(attachments.length > 0 || uploadingCount > 0) && (
+                      <div className="attachment-strip attachment-strip--compact">
+                        {attachments.map((img, idx) => (
+                          <div key={`${img.id}-${idx}`} className="attachment-thumb">
+                            <a
+                              href={img.url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="attachment-thumb-link"
+                              title={img.name}
+                            >
+                              <img src={img.url} alt={img.name} className="attachment-thumb-img" />
+                            </a>
+                            <button
+                              type="button"
+                              className="attachment-remove-btn"
+                              title="移除图片"
+                              aria-label={`移除 ${img.name}`}
+                              onClick={() =>
+                                setAttachments((prev) => prev.filter((_, i) => i !== idx))
+                              }
+                            >
+                              <Icon name="close" color="#FFFFFF" />
+                            </button>
+                          </div>
+                        ))}
+                        {Array.from({ length: uploadingCount }).map((_, idx) => (
+                          <div
+                            key={`uploading-${idx}`}
+                            className="attachment-thumb attachment-thumb--loading"
+                            aria-label="正在上传图片"
+                          />
+                        ))}
+                      </div>
+                    )}
+
+                    <div className="tv-composer-row">
+                      <input
+                        ref={composerFileInputRef}
+                        type="file"
+                        accept={ACCEPTED_IMAGE_INPUT}
+                        multiple
+                        hidden
+                        onChange={handleComposerFileInputChange}
+                      />
+                      <button
+                        type="button"
+                        className="tv-composer-icon-btn"
+                        title="上传图片（支持粘贴或拖拽）"
+                        aria-label="上传图片"
+                        onClick={() => composerFileInputRef.current?.click()}
+                      >
+                        <Icon name="image" />
+                      </button>
+
+                      {scopedMeta && (
+                        <span className="tv-scope-chip" title={scopedMeta.node.title}>
+                          <Icon name="focus-target" color="#0071E3" />
+                          <span className="tv-scope-chip-text">{scopedMeta.node.title}</span>
+                          <button
+                            type="button"
+                            className="tv-scope-chip-clear"
+                            title="切换为修改整棵树"
+                            aria-label="取消局部限定"
+                            onClick={() => setScopeDismissedForId(scopedMeta.node.id)}
+                          >
+                            <Icon name="close" color="#0071E3" />
+                          </button>
+                        </span>
+                      )}
+
+                      <textarea
+                        ref={composerInputRef}
+                        className="tv-composer-input"
+                        rows={1}
+                        value={draft}
+                        placeholder={
+                          scopedMeta
+                            ? '描述对当前分支的修改…'
+                            : followUp?.placeholder || '输入指令更新内容…'
+                        }
+                        onChange={(e) => setDraft(e.target.value)}
+                        onPaste={handleComposerPaste}
+                        onKeyDown={(e) => {
+                          if (e.nativeEvent.isComposing) return;
+                          if (e.key === 'Enter' && !e.shiftKey) {
+                            e.preventDefault();
+                            void handleSubmitFollowUp();
+                          }
+                        }}
+                      />
+
+                      <button
+                        type="submit"
+                        className="tv-composer-send-btn"
+                        title="发送（Enter）"
+                        disabled={!canSendFollowUp}
+                      >
+                        <Icon name="send" color="#FFFFFF" />
+                      </button>
+                    </div>
+                  </form>
+                )}
               </div>
             )}
           </div>

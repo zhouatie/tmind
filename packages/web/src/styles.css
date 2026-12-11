@@ -3662,6 +3662,16 @@ button {
 .tv-main {
   flex: 1;
   min-width: 0;
+  min-height: 0;
+  position: relative;
+  display: flex;
+  flex-direction: column;
+}
+
+.tv-main-stage {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
   position: relative;
 }
 
@@ -4254,6 +4264,310 @@ button {
 .tv-hover-icon-btn.is-danger:hover {
   background: rgba(220, 38, 38, 0.08);
   color: #dc2626;
+}
+
+.tv-hover-icon-btn.is-accent:hover {
+  background: rgba(0, 113, 227, 0.08);
+  color: #0071e3;
+}
+
+.tv-outline-row.is-diff-added,
+.tv-outline-row.is-diff-modified {
+  background: #f5f9ff;
+  box-shadow: inset 2px 0 0 #0071e3;
+}
+
+.tv-outline-row.is-diff-added:hover,
+.tv-outline-row.is-diff-modified:hover {
+  background: #edf5ff;
+}
+
+.tv-node.is-diff-added,
+.tv-node.is-diff-modified {
+  border-color: #0071e3;
+  box-shadow: inset 2px 0 0 #0071e3, 0 1px 2px rgba(0, 113, 227, 0.08);
+}
+
+.tv-diff-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 6px;
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 18px;
+  color: #0071e3;
+  background: rgba(0, 113, 227, 0.1);
+  flex-shrink: 0;
+}
+
+.tv-composer-shell {
+  flex-shrink: 0;
+  background: #ffffff;
+  border-top: 1px solid #f0f0f2;
+}
+
+.tv-diff-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 16px;
+  background: #fafafa;
+  border-bottom: 1px solid #f0f0f2;
+}
+
+.tv-diff-bar-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #181818;
+  min-width: 0;
+}
+
+.tv-diff-bar-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: #0071e3;
+  flex-shrink: 0;
+}
+
+.tv-diff-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.tv-diff-undo-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  padding: 0 8px;
+  border: 1px solid #e5e5ea;
+  border-radius: 6px;
+  background: #ffffff;
+  color: #181818;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.tv-diff-undo-btn:hover:not(:disabled) {
+  background: #f5f5f7;
+  border-color: #d4d4d8;
+}
+
+.tv-diff-undo-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.tv-diff-dismiss-btn {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #6a6a6a;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+
+.tv-diff-dismiss-btn:hover {
+  background: rgba(24, 24, 24, 0.06);
+  color: #181818;
+}
+
+.tv-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 16px;
+  transition: background 0.14s ease;
+}
+
+.tv-composer.is-drag-over {
+  background: #f0f7ff;
+}
+
+.tv-composer-row {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.tv-composer-icon-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: #6a6a6a;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  margin-bottom: 2px;
+}
+
+.tv-composer-icon-btn:hover {
+  background: #f5f5f7;
+  color: #181818;
+}
+
+.tv-scope-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  max-width: 200px;
+  padding: 0 4px 0 8px;
+  border-radius: 8px;
+  background: #f0f7ff;
+  color: #0071e3;
+  font-size: 12px;
+  font-weight: 500;
+  flex-shrink: 0;
+  margin-bottom: 2px;
+}
+
+.tv-scope-chip-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.tv-scope-chip-clear {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: #0071e3;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.tv-scope-chip-clear:hover {
+  background: rgba(0, 113, 227, 0.12);
+}
+
+.tv-composer-input {
+  flex: 1;
+  min-width: 0;
+  min-height: 32px;
+  max-height: 108px;
+  padding: 6px 10px;
+  border: 1px solid #e5e5ea;
+  border-radius: 8px;
+  background: #fafafa;
+  color: #181818;
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 20px;
+  resize: none;
+  outline: none;
+  box-sizing: border-box;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.tv-composer-input::placeholder {
+  color: #8e8e93;
+}
+
+.tv-composer-input:focus {
+  background: #ffffff;
+  border-color: #0071e3;
+}
+
+.tv-composer-send-btn {
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background: #0071e3;
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  margin-bottom: 2px;
+  transition: opacity 0.14s ease, background 0.14s ease;
+}
+
+.tv-composer-send-btn:hover:not(:disabled) {
+  background: #0066cc;
+}
+
+.tv-composer-send-btn:disabled {
+  background: #d2d2d7;
+  cursor: default;
+}
+
+.tv-composer-running {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 48px;
+  padding: 0 16px;
+  background: #ffffff;
+}
+
+.tv-composer-running-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #0071e3;
+  flex-shrink: 0;
+  animation: tv-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes tv-pulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.85);
+  }
+}
+
+.tv-composer-running-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 13px;
+  color: #6a6a6a;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.tv-composer-stop-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
 }
 
 .tv-outline-add-row {

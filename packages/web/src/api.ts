@@ -10,6 +10,7 @@ import type {
   ToolParamOption,
   ToolRun,
   ToolRunSummary,
+  TreeFollowUpTarget,
   TreeViewDocument,
   TreeViewStats,
   WorkflowDocument,
@@ -155,10 +156,17 @@ export const api = {
       body: JSON.stringify({ archived }),
     });
   },
-  followUpToolRun(runId: string, input: string): Promise<{ ok: boolean }> {
+  followUpToolRun(
+    runId: string,
+    input: string,
+    options?: { targetTreeNode?: TreeFollowUpTarget }
+  ): Promise<{ ok: boolean }> {
     return request(`/api/tool-runs/${encodeURIComponent(runId)}/follow-up`, {
       method: 'POST',
-      body: JSON.stringify({ input }),
+      body: JSON.stringify({
+        input,
+        ...(options?.targetTreeNode ? { targetTreeNode: options.targetTreeNode } : {}),
+      }),
     });
   },
   cleanupToolRun(
@@ -360,12 +368,23 @@ export const api = {
       { method: 'POST' }
     );
   },
-  followUpNode(workflowId: string, nodeId: string, input: string): Promise<{ ok: boolean }> {
+  followUpNode(
+    workflowId: string,
+    nodeId: string,
+    input: string,
+    options?: { targetTreeNode?: TreeFollowUpTarget; continueOnSuccess?: boolean }
+  ): Promise<{ ok: boolean }> {
     return request(
       `/api/workflows/${encodeURIComponent(workflowId)}/nodes/${encodeURIComponent(nodeId)}/follow-up`,
       {
         method: 'POST',
-        body: JSON.stringify({ input }),
+        body: JSON.stringify({
+          input,
+          ...(options?.targetTreeNode ? { targetTreeNode: options.targetTreeNode } : {}),
+          ...(typeof options?.continueOnSuccess === 'boolean'
+            ? { continueOnSuccess: options.continueOnSuccess }
+            : {}),
+        }),
       }
     );
   },
@@ -498,13 +517,20 @@ export const api = {
     workflowId: string,
     runId: string,
     nodeId: string,
-    input: string
+    input: string,
+    options?: { targetTreeNode?: TreeFollowUpTarget; continueOnSuccess?: boolean }
   ): Promise<{ ok: boolean }> {
     return request(
       `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/follow-up`,
       {
         method: 'POST',
-        body: JSON.stringify({ input }),
+        body: JSON.stringify({
+          input,
+          ...(options?.targetTreeNode ? { targetTreeNode: options.targetTreeNode } : {}),
+          ...(typeof options?.continueOnSuccess === 'boolean'
+            ? { continueOnSuccess: options.continueOnSuccess }
+            : {}),
+        }),
       }
     );
   },
@@ -578,6 +604,25 @@ export const api = {
       {
         method: 'PATCH',
         body: JSON.stringify(payload),
+      }
+    );
+  },
+  restoreNodeTree(
+    workflowId: string,
+    nodeId: string,
+    tree: TreeViewDocument,
+    runId?: string
+  ): Promise<{
+    filePath: string;
+    tree: TreeViewDocument;
+    stats: TreeViewStats;
+  }> {
+    const query = runId ? `?runId=${encodeURIComponent(runId)}` : '';
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/nodes/${encodeURIComponent(nodeId)}/tree${query}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify({ tree }),
       }
     );
   },

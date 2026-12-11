@@ -508,3 +508,24 @@ export function mutateTreeViewNode(
     affectedNodeId,
   };
 }
+
+export function replaceTreeViewDocument(
+  filePath: string,
+  rawDocument: unknown
+): {
+  tree: TreeViewDocument;
+  stats: TreeViewStats;
+} {
+  const normalized = normalizeTreeViewDocument(rawDocument);
+  if (!normalized) {
+    throw new Error('Invalid tree view document.');
+  }
+  if (normalized.root.children && normalized.root.children.length > 0) {
+    syncAncestorEnabled(normalized.root);
+  }
+  writeTreeViewAtomic(filePath, normalized);
+  return {
+    tree: normalized,
+    stats: computeTreeViewStats(normalized),
+  };
+}

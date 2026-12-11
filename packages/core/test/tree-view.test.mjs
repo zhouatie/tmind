@@ -10,6 +10,8 @@ import {
   extractTreeViewFile,
   mutateTreeViewNode,
   readTreeViewFile,
+  renderTemplate,
+  replaceTreeViewDocument,
   updateTreeViewSelection,
   validateToolManifest,
 } from '../dist/index.js';
@@ -201,7 +203,35 @@ test('readTreeViewFile, updateTreeViewSelection cascade, stats, and referenced a
       nodeId: added.affectedNodeId,
     });
     assert.equal(deleted.tree.root.children[0].children[1].children.length, 1);
+
+    // Replace/restore tree document atomically
+    const restored = replaceTreeViewDocument(filePath, sampleTree(shotPath));
+    assert.equal(restored.stats.totalLeaves, 3);
+    assert.equal(restored.stats.enabledLeaves, 3);
+    assert.equal(restored.tree.root.children[0].children[1].children[0].title, '关闭开关再打开');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('renderTemplate supports tree target scope variables for generic follow-up commands', () => {
+  const cmd = renderTemplate(
+    'tool refine --id {{shell:tree.nodeId}} --title {{shell:tree.nodeTitle}} --path {{shell:tree.nodePath}} --msg {{shell:input}}',
+    {
+      params: {},
+      context: {},
+      parent: { output: '', outputFile: '' },
+      node: { id: 'n1', title: 'Test' },
+      tree: {
+        nodeId: 'entry-1-case-2',
+        nodeTitle: '红点关闭降级',
+        nodePath: '主页面分享浮层 / 红点关闭降级',
+      },
+      input: '补充弱网兜底断言',
+    }
+  );
+  assert.equal(
+    cmd,
+    "tool refine --id 'entry-1-case-2' --title '红点关闭降级' --path '主页面分享浮层 / 红点关闭降级' --msg '补充弱网兜底断言'"
+  );
 });

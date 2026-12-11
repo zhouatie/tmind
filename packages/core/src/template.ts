@@ -18,6 +18,11 @@ export interface TemplateScope {
     id: string;
     title: string;
   };
+  tree?: {
+    nodeId?: string;
+    nodeTitle?: string;
+    nodePath?: string;
+  };
   input?: string;
   output?: TemplateOutputScope;
 }
@@ -130,6 +135,10 @@ function lookupValue(expr: string, scope: TemplateScope): string {
   } else if (rootKey === 'node') {
     if (restKey === 'id') raw = scope.node.id;
     else if (restKey === 'title') raw = scope.node.title;
+  } else if (rootKey === 'tree') {
+    if (restKey === 'nodeId') raw = scope.tree?.nodeId;
+    else if (restKey === 'nodeTitle') raw = scope.tree?.nodeTitle;
+    else if (restKey === 'nodePath') raw = scope.tree?.nodePath;
   } else if (rootKey === 'input' && !restKey) {
     raw = scope.input;
   } else if (rootKey === 'output') {

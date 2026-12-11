@@ -183,3 +183,38 @@ test('computeOutlineChildLayout nests interleaved asserts and prevents false nes
   assert.equal(singleStep[2].nestedUnderStep, true);
   assert.equal(singleStep[2].isLastNestedAssert, true);
 });
+
+test('computeTreeViewDiff detects added/modified/removed nodes and collects ancestors to expand', async () => {
+  const { computeTreeViewDiff, buildTreeNodePath, computeTreeNodeMetaMap, extractLatestProgressLine } =
+    await loadTreeUtils();
+
+  const nextDoc = structuredClone(sampleDoc);
+  // Modify a1 title, remove a3, add a4 under c1
+  const c1 = nextDoc.root.children[0].children[0];
+  c1.children[3].title = '用户昵称显示为配置的彩色纯色';
+  c1.children.pop();
+  c1.children.push({ id: 'a4', kind: 'assert', title: '弱网下展示默认颜色', status: 'pending', enabled: true });
+
+  const diff = computeTreeViewDiff(sampleDoc, nextDoc);
+  assert.equal(diff.hasChanges, true);
+  assert.equal(diff.addedCount, 1);
+  assert.equal(diff.modifiedCount, 1);
+  assert.equal(diff.removedCount, 1);
+  assert.equal(diff.nodeDiffById.get('a4'), 'added');
+  assert.equal(diff.nodeDiffById.get('a1'), 'modified');
+  assert.equal(diff.nodeDiffById.has('s1'), false);
+  assert.equal(diff.ancestorOfDiffIds.has('c1'), true);
+  assert.equal(diff.ancestorOfDiffIds.has('e1'), true);
+  assert.equal(diff.ancestorOfDiffIds.has('root'), true);
+
+  const metaById = computeTreeNodeMetaMap(sampleDoc.root);
+  assert.equal(
+    buildTreeNodePath('c1', metaById),
+    '歌曲播放页 → 歌曲评论区主列表 / SVIP 纯色昵称装扮渲染与跳转交互 (type=0)'
+  );
+
+  assert.equal(
+    extractLatestProgressLine('› 补充弱网场景\n[popo-testcase] 正在增量更新...\n{\n"ok": true\n}'),
+    '[popo-testcase] 正在增量更新...'
+  );
+});

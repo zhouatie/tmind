@@ -54,6 +54,7 @@ import type {
   ToolParamField,
   ToolRun,
   ToolRunSummary,
+  TreeFollowUpTarget,
   TreeViewDocument,
   TreeViewStats,
   WorkflowDocument,
@@ -73,6 +74,7 @@ import { ToolsModal } from './components/ToolsModal';
 import { SaveModal } from './components/SaveModal';
 import { CleanupConfirmModal } from './components/CleanupConfirmModal';
 import { TreeViewModal } from './components/TreeViewModal';
+import { extractLatestProgressLine } from './tree-view-utils';
 import { WorkflowInputsModal } from './components/WorkflowInputsModal';
 import { StartRunModal } from './components/StartRunModal';
 import { Dropdown, type DropdownOption } from './components/Dropdown';
@@ -1216,16 +1218,23 @@ const WorkspaceCanvas: React.FC = () => {
     }
   }, []);
 
-  const handleFollowUpNode = useCallback(async (nodeId: string, input: string) => {
-    const wfId = activeWorkflowIdRef.current;
-    if (!wfId) return;
-    const runId = activeRunIdRef.current;
-    if (runId) {
-      await api.followUpRunNode(wfId, runId, nodeId, input);
-    } else {
-      await api.followUpNode(wfId, nodeId, input);
-    }
-  }, []);
+  const handleFollowUpNode = useCallback(
+    async (
+      nodeId: string,
+      input: string,
+      options?: { targetTreeNode?: TreeFollowUpTarget; continueOnSuccess?: boolean }
+    ) => {
+      const wfId = activeWorkflowIdRef.current;
+      if (!wfId) return;
+      const runId = activeRunIdRef.current;
+      if (runId) {
+        await api.followUpRunNode(wfId, runId, nodeId, input, options);
+      } else {
+        await api.followUpNode(wfId, nodeId, input, options);
+      }
+    },
+    []
+  );
 
   const handleStopActive = useCallback(async () => {
     const wfId = activeWorkflowIdRef.current;
@@ -3928,30 +3937,119 @@ const WorkspaceCanvas: React.FC = () => {
           );
         })()}
 
-      {treeModalTarget && (
-        <TreeViewModal
-          workflowId={treeModalTarget.workflowId}
-          nodeId={treeModalTarget.nodeId}
-          runId={treeModalTarget.runId}
-          nodeTitle={treeModalTarget.title}
-          selectable={treeModalTarget.selectable}
-          editable={treeModalTarget.editable}
-          isNodeRunning={
-            treeModalTarget.workflowId === STANDALONE_WORKFLOW_ID
-              ? activeToolRun?.id === treeModalTarget.runId &&
-                activeToolRun?.state.status === 'running'
-              : states[treeModalTarget.nodeId]?.status === 'running'
+      {treeModalTarget &&
+        (() => {
+          const isStandalone = treeModalTarget.workflowId === STANDALONE_WORKFLOW_ID;
+          const standaloneMatch =
+            isStandalone && activeToolRun?.id === treeModalTarget.runId ? activeToolRun : null;
+          const targetWorkflowNode =
+            !isStandalone && activeWorkflow
+              ? activeWorkflow.nodes.find((n) => n.id === treeModalTarget.nodeId) || null
+              : null;
+          const targetRuntime = isStandalone
+            ? standaloneMatch?.state
+            : states[treeModalTarget.nodeId];
+
+          let treeFollowUp = undefined as
+            | { config?: ReturnType<typeof resolveStandaloneFollowUp>['config']; canFollowUp: boolean }
+            | undefined;
+          if (isStandalone && standaloneMatch) {
+            treeFollowUp = resolveStandaloneFollowUp(
+              standaloneMatch,
+              toolsById.get(standaloneMatch.toolId)
+            );
+          } else if (targetWorkflowNode && targetWorkflowNode.kind === 'tool' && targetWorkflowNode.toolId && activeWorkflow) {
+            const manifest = toolsById.get(targetWorkflowNode.toolId);
+            const config = manifest?.followUp;
+            if (config) {
+              const { context } = resolveClientNodeContext(
+                activeWorkflow,
+                targetWorkflowNode.id,
+                toolsById,
+                states,
+                activeInputValues,
+                Boolean(treeModalTarget.runId)
+              );
+              const requiredKeys = config.requiresContext || [];
+              const hasRequiredContext =
+                requiredKeys.length > 0
+                  ? requiredKeys.every((k) => Boolean(context[k]))
+                  : Boolean(
+                      states[targetWorkflowNode.id] ||
+                        (!treeModalTarget.runId && targetWorkflowNode.resolvedContext)
+                    );
+              treeFollowUp = { config, canFollowUp: hasRequiredContext };
+            }
           }
-          activeTreeFilePath={
-            treeModalTarget.workflowId === STANDALONE_WORKFLOW_ID
-              ? activeToolRun?.state.treeViewFile
-              : states[treeModalTarget.nodeId]?.treeViewFile
-          }
-          liveUpdate={treeLiveUpdate}
-          onOpenExternal={handleOpenExternal}
-          onClose={() => setTreeModalTarget(null)}
-        />
-      )}
+
+          return (
+            <TreeViewModal
+              workflowId={treeModalTarget.workflowId}
+              nodeId={treeModalTarget.nodeId}
+              runId={treeModalTarget.runId}
+              nodeTitle={treeModalTarget.title}
+              selectable={treeModalTarget.selectable}
+              editable={treeModalTarget.editable}
+              isNodeRunning={targetRuntime?.status === 'running'}
+              activeTreeFilePath={targetRuntime?.treeViewFile}
+              followUp={treeFollowUp?.config}
+              canFollowUp={treeFollowUp?.canFollowUp}
+              liveStatusText={
+                targetRuntime?.status === 'running'
+                  ? extractLatestProgressLine(targetRuntime.output)
+                  : undefined
+              }
+              liveUpdate={treeLiveUpdate}
+              onFollowUp={
+                treeFollowUp?.config
+                  ? async (input, targetTreeNode) => {
+                      if (isStandalone && treeModalTarget.runId) {
+                        await api.followUpToolRun(treeModalTarget.runId, input, {
+                          targetTreeNode,
+                        });
+                      } else if (treeModalTarget.runId) {
+                        await api.followUpRunNode(
+                          treeModalTarget.workflowId,
+                          treeModalTarget.runId,
+                          treeModalTarget.nodeId,
+                          input,
+                          { targetTreeNode, continueOnSuccess: false }
+                        );
+                      } else {
+                        await api.followUpNode(
+                          treeModalTarget.workflowId,
+                          treeModalTarget.nodeId,
+                          input,
+                          { targetTreeNode, continueOnSuccess: false }
+                        );
+                      }
+                    }
+                  : undefined
+              }
+              onStop={
+                isStandalone && standaloneMatch
+                  ? () => {
+                      void api
+                        .stopToolRun(standaloneMatch.id)
+                        .then((res) => {
+                          if (activeToolRunIdRef.current === res.toolRun.id) {
+                            setActiveToolRun(res.toolRun);
+                          }
+                          void loadGlobalRuns();
+                        })
+                        .catch((err) => {
+                          showToast(err instanceof Error ? err.message : String(err));
+                        });
+                    }
+                  : !isStandalone
+                    ? () => void handleStopNode(treeModalTarget.nodeId)
+                    : undefined
+              }
+              onOpenExternal={handleOpenExternal}
+              onClose={() => setTreeModalTarget(null)}
+            />
+          );
+        })()}
 
       {showInputsModal && activeWorkflow && (
         <WorkflowInputsModal

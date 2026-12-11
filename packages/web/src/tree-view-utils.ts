@@ -3,6 +3,17 @@ import type { TreeViewDocument, TreeViewNode, TreeViewNodeStatus } from './types
 
 export type TreeCheckState = 'checked' | 'unchecked' | 'indeterminate';
 
+export type TreeNodeDiffKind = 'added' | 'modified';
+
+export interface TreeViewDiff {
+  nodeDiffById: Map<string, TreeNodeDiffKind>;
+  ancestorOfDiffIds: Set<string>;
+  addedCount: number;
+  modifiedCount: number;
+  removedCount: number;
+  hasChanges: boolean;
+}
+
 export interface TreeNodeMeta {
   node: TreeViewNode;
   depth: number;
@@ -37,6 +48,7 @@ export interface TreeFlowNodeData extends Record<string, unknown> {
   showCheckbox: boolean;
   isOnRunningPath: boolean;
   isOnProblemPath: boolean;
+  diffKind?: TreeNodeDiffKind;
   onSelect: (id: string) => void;
   onToggleEnabled: (id: string, nextEnabled: boolean) => void;
   onToggleCollapse: (id: string) => void;
@@ -204,6 +216,7 @@ export function buildTreeViewGraph(
     collapsedIds: Set<string>;
     onlyEnabled?: boolean;
     showCheckboxes?: boolean;
+    nodeDiffById?: Map<string, TreeNodeDiffKind>;
     onSelect: (id: string) => void;
     onToggleEnabled: (id: string, nextEnabled: boolean) => void;
     onToggleCollapse: (id: string) => void;
@@ -353,6 +366,7 @@ export function buildTreeViewGraph(
         showCheckbox,
         isOnRunningPath: runningPathIds.has(id),
         isOnProblemPath: problemPathIds.has(id),
+        diffKind: options.nodeDiffById?.get(id),
         onSelect: options.onSelect,
         onToggleEnabled: options.onToggleEnabled,
         onToggleCollapse: options.onToggleCollapse,
@@ -484,4 +498,111 @@ export function computeOutlineChildLayout(children: TreeViewNode[]): OutlineChil
   }
 
   return layouts;
+}
+
+export function computeTreeViewDiff(
+  prev: TreeViewDocument,
+  next: TreeViewDocument
+): TreeViewDiff {
+  const prevById = new Map<string, TreeViewNode>();
+  const indexPrev = (node: TreeViewNode) => {
+    prevById.set(node.id, node);
+    if (node.children) {
+      for (const child of node.children) {
+        indexPrev(child);
+      }
+    }
+  };
+  indexPrev(prev.root);
+
+  const nodeDiffById = new Map<string, TreeNodeDiffKind>();
+  const ancestorOfDiffIds = new Set<string>();
+  const nextIds = new Set<string>();
+  let addedCount = 0;
+  let modifiedCount = 0;
+
+  const walkNext = (node: TreeViewNode, ancestors: string[]) => {
+    nextIds.add(node.id);
+    const oldNode = prevById.get(node.id);
+    let diff: TreeNodeDiffKind | null = null;
+    if (!oldNode) {
+      diff = 'added';
+      addedCount += 1;
+    } else if (
+      oldNode.title !== node.title ||
+      (oldNode.description || '') !== (node.description || '') ||
+      (oldNode.kind || '') !== (node.kind || '')
+    ) {
+      diff = 'modified';
+      modifiedCount += 1;
+    }
+    if (diff) {
+      nodeDiffById.set(node.id, diff);
+      for (const ancId of ancestors) {
+        ancestorOfDiffIds.add(ancId);
+      }
+    }
+    if (node.children && node.children.length > 0) {
+      const nextAncestors = [...ancestors, node.id];
+      for (const child of node.children) {
+        walkNext(child, nextAncestors);
+      }
+    }
+  };
+  walkNext(next.root, []);
+
+  let removedCount = 0;
+  for (const id of prevById.keys()) {
+    if (!nextIds.has(id)) {
+      removedCount += 1;
+    }
+  }
+
+  return {
+    nodeDiffById,
+    ancestorOfDiffIds,
+    addedCount,
+    modifiedCount,
+    removedCount,
+    hasChanges: addedCount > 0 || modifiedCount > 0 || removedCount > 0,
+  };
+}
+
+export function buildTreeNodePath(
+  nodeId: string,
+  metaById: Map<string, TreeNodeMeta>
+): string {
+  const titles: string[] = [];
+  let cur: string | null = nodeId;
+  while (cur) {
+    const meta = metaById.get(cur);
+    if (!meta) break;
+    if (meta.depth > 0 && meta.node.title) {
+      titles.push(meta.node.title);
+    }
+    cur = meta.parentId;
+  }
+  return titles.reverse().join(' / ');
+}
+
+export function extractLatestProgressLine(output?: string): string {
+  if (!output) return '';
+  const lines = output.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    // Skip raw JSON result lines / braces / turn markers
+    if (
+      trimmed === '{' ||
+      trimmed === '}' ||
+      trimmed === '[' ||
+      trimmed === ']' ||
+      trimmed.startsWith('"') ||
+      trimmed.startsWith('› ')
+    ) {
+      continue;
+    }
+    return trimmed.slice(0, 120);
+  }
+  return '';
 }

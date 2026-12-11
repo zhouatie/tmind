@@ -25,6 +25,7 @@ import type {
   NodeRuntimeState,
   RunWorkflowResult,
   ToolManifest,
+  TreeFollowUpTarget,
   WorkflowDocument,
   WorkflowNode,
 } from './types.js';
@@ -47,6 +48,7 @@ export interface FollowUpNodeOptions {
   baseContext?: Record<string, string>;
   continueOnSuccess?: boolean;
   keepDaemons?: boolean;
+  targetTreeNode?: TreeFollowUpTarget;
 }
 
 export interface RunWorkflowOptions {
@@ -841,18 +843,33 @@ export class ExecutionEngine extends EventEmitter {
     fs.writeFileSync(outputFile, '', 'utf-8');
     fs.rmSync(contextFile, { force: true });
 
+    const targetTreeNode =
+      options.targetTreeNode?.nodeId?.trim()
+        ? {
+            nodeId: options.targetTreeNode.nodeId.trim(),
+            ...(options.targetTreeNode.nodeTitle?.trim()
+              ? { nodeTitle: options.targetTreeNode.nodeTitle.trim() }
+              : {}),
+            ...(options.targetTreeNode.nodePath?.trim()
+              ? { nodePath: options.targetTreeNode.nodePath.trim() }
+              : {}),
+          }
+        : undefined;
+
     const command = renderTemplate(manifest.followUp!.command, {
       params: mergedParams,
       inputs: effectiveInputs,
       context,
       parent: parentScope,
       node: nodeScope,
+      ...(targetTreeNode ? { tree: targetTreeNode } : {}),
       input,
     });
 
     const cwd = context.cwd && fs.existsSync(context.cwd) ? context.cwd : process.cwd();
     const prevOutput = prevState?.output || '';
-    const turnMarker = `${prevOutput ? (prevOutput.endsWith('\n') ? '\n' : '\n\n') : ''}› ${input}\n\n`;
+    const scopePrefix = targetTreeNode?.nodeTitle ? `[${targetTreeNode.nodeTitle}] ` : '';
+    const turnMarker = `${prevOutput ? (prevOutput.endsWith('\n') ? '\n' : '\n\n') : ''}› ${scopePrefix}${input}\n\n`;
     const initialOutput = (prevOutput + turnMarker).slice(-MAX_OUTPUT_CHARS);
 
     if (!fs.existsSync(logFile) && prevOutput) {
@@ -903,6 +920,7 @@ export class ExecutionEngine extends EventEmitter {
           }
         : undefined,
       inputEnv: input,
+      targetTreeNode,
       isFollowUp: true,
     });
 
@@ -956,6 +974,7 @@ export class ExecutionEngine extends EventEmitter {
       'cleanupStatus' | 'cleanupReason' | 'cleanupResourceLabel' | 'cleanedAt'
     >;
     inputEnv?: string;
+    targetTreeNode?: TreeFollowUpTarget;
     isFollowUp?: boolean;
   }): Promise<NodeRuntimeState> {
     const {
@@ -979,6 +998,7 @@ export class ExecutionEngine extends EventEmitter {
       previousResolvedContext,
       preservedCleanup,
       inputEnv,
+      targetTreeNode,
       isFollowUp,
     } = opts;
 
@@ -1021,6 +1041,9 @@ export class ExecutionEngine extends EventEmitter {
           TMIND_PARENT_OUTPUT_FILE: parentOutputFile,
           TMIND_CONTEXT_FILE: contextFile,
           ...(inputEnv !== undefined ? { TMIND_INPUT: inputEnv } : {}),
+          ...(targetTreeNode?.nodeId ? { TMIND_TREE_NODE_ID: targetTreeNode.nodeId } : {}),
+          ...(targetTreeNode?.nodeTitle ? { TMIND_TREE_NODE_TITLE: targetTreeNode.nodeTitle } : {}),
+          ...(targetTreeNode?.nodePath ? { TMIND_TREE_NODE_PATH: targetTreeNode.nodePath } : {}),
         },
         detached: true,
         stdio: ['ignore', 'pipe', 'pipe'],

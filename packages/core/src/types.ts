@@ -43,6 +43,12 @@ export interface ToolFollowUpConfig {
   requiresContext?: string[];
 }
 
+export interface TreeFollowUpTarget {
+  nodeId: string;
+  nodeTitle?: string;
+  nodePath?: string;
+}
+
 export interface ToolCleanupConfig {
   command: string;
   forceCommand?: string;
