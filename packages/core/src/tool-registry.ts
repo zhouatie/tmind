@@ -34,10 +34,18 @@ export function validateToolManifest(raw: unknown): ToolManifest {
   if (typeof obj.category !== 'string' || !obj.category.trim()) {
     throw new Error(`Tool "${obj.id}" requires a non-empty "category"`);
   }
-  if (obj.mode !== 'oneshot' && obj.mode !== 'daemon' && obj.mode !== 'config') {
-    throw new Error(`Tool "${obj.id}" requires "mode" to be "oneshot", "daemon", or "config"`);
+  if (
+    obj.mode !== 'oneshot' &&
+    obj.mode !== 'daemon' &&
+    obj.mode !== 'config' &&
+    obj.mode !== 'supervisor'
+  ) {
+    throw new Error(
+      `Tool "${obj.id}" requires "mode" to be "oneshot", "daemon", "config", or "supervisor"`
+    );
   }
   const isConfigOnly = obj.mode === 'config';
+  const isSupervisor = obj.mode === 'supervisor';
   if (!isConfigOnly && (typeof obj.command !== 'string' || !obj.command.trim())) {
     throw new Error(`Tool "${obj.id}" requires a non-empty "command"`);
   }
@@ -153,6 +161,36 @@ export function validateToolManifest(raw: unknown): ToolManifest {
     throw new Error(`Tool "${obj.id}" with mode "config" requires a "configure" section`);
   }
 
+  let timeouts: ToolManifest['timeouts'];
+  if (obj.timeouts && typeof obj.timeouts === 'object' && !Array.isArray(obj.timeouts)) {
+    const rawTimeouts = obj.timeouts as Record<string, unknown>;
+    const idleMs =
+      typeof rawTimeouts.idleMs === 'number' && Number.isFinite(rawTimeouts.idleMs) && rawTimeouts.idleMs > 0
+        ? Math.floor(rawTimeouts.idleMs)
+        : undefined;
+    const maxDurationMs =
+      typeof rawTimeouts.maxDurationMs === 'number' &&
+      Number.isFinite(rawTimeouts.maxDurationMs) &&
+      rawTimeouts.maxDurationMs > 0
+        ? Math.floor(rawTimeouts.maxDurationMs)
+        : undefined;
+    if (idleMs !== undefined || maxDurationMs !== undefined) {
+      timeouts = {
+        ...(idleMs !== undefined ? { idleMs } : {}),
+        ...(maxDurationMs !== undefined ? { maxDurationMs } : {}),
+      };
+    }
+  }
+
+  const capabilities = Array.isArray(obj.capabilities)
+    ? obj.capabilities
+        .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+        .map((x) => x.trim())
+    : undefined;
+
+  const allowSupervisorContinue =
+    typeof obj.allowSupervisorContinue === 'boolean' ? obj.allowSupervisorContinue : undefined;
+
   return {
     id: obj.id.trim(),
     name: obj.name.trim(),
@@ -163,11 +201,12 @@ export function validateToolManifest(raw: unknown): ToolManifest {
     category: obj.category.trim(),
     icon: typeof obj.icon === 'string' ? obj.icon.trim() : undefined,
     mode: obj.mode,
-    applicableParents: isConfigOnly
-      ? []
-      : Array.isArray(obj.applicableParents)
-        ? obj.applicableParents.filter((x): x is string => typeof x === 'string')
-        : ['*'],
+    applicableParents:
+      isConfigOnly || isSupervisor
+        ? []
+        : Array.isArray(obj.applicableParents)
+          ? obj.applicableParents.filter((x): x is string => typeof x === 'string')
+          : ['*'],
     provides:
       obj.provides && typeof obj.provides === 'object' && !Array.isArray(obj.provides)
         ? Object.fromEntries(
@@ -210,6 +249,9 @@ export function validateToolManifest(raw: unknown): ToolManifest {
     cleanup,
     readyPattern: typeof obj.readyPattern === 'string' ? obj.readyPattern : undefined,
     readyTimeoutMs: typeof obj.readyTimeoutMs === 'number' ? obj.readyTimeoutMs : undefined,
+    ...(timeouts ? { timeouts } : {}),
+    ...(capabilities && capabilities.length > 0 ? { capabilities } : {}),
+    ...(allowSupervisorContinue !== undefined ? { allowSupervisorContinue } : {}),
     checkCommand: typeof obj.checkCommand === 'string' ? obj.checkCommand : undefined,
     installCommand: typeof obj.installCommand === 'string' ? obj.installCommand : undefined,
     configure,
@@ -785,7 +827,7 @@ export function isToolApplicableToParent(
   parentContext: Record<string, string>,
   parentCapabilities?: Set<string>
 ): boolean {
-  if (manifest.mode === 'config') {
+  if (manifest.mode === 'config' || manifest.mode === 'supervisor') {
     return false;
   }
   const rules = manifest.applicableParents;

@@ -5,6 +5,7 @@
   "category": "开发",
   "icon": "server",
   "mode": "daemon",
+  "capabilities": ["dev-server"],
   "applicableParents": ["capability:cwd", "*"],
   "titleTemplate": "{{params.script}}",
   "params": [

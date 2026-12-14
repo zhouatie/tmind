@@ -101,6 +101,9 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
 
   const handleRun = (item: InstalledTool) => {
     if (item.available === false) return;
+    if (item.manifest.mode === 'supervisor') {
+      return;
+    }
     if (item.manifest.mode === 'config') {
       if (onOpenSettings) {
         onClose();

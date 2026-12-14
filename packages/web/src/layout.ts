@@ -32,6 +32,7 @@ export interface MindNodeData extends Record<string, unknown> {
   rootParams?: RootDisplayParamItem[];
   hasWorkflowMemo?: boolean;
   isRunMode?: boolean;
+  isSupervisorActive?: boolean;
   isMultiSelected?: boolean;
   paramHighlightRole?: NodeParamHighlightRole;
   paramHighlightMode?: 'none' | 'param' | 'node';

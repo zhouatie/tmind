@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  ExecutionEngine,
   ToolRegistry,
   collectTreeReferencedAssets,
   computeTreeViewStats,
@@ -12,6 +13,7 @@ import {
   readTreeViewFile,
   renderTemplate,
   replaceTreeViewDocument,
+  settleRunningTreeViewNodes,
   updateTreeViewSelection,
   validateToolManifest,
 } from '../dist/index.js';
@@ -234,4 +236,181 @@ test('renderTemplate supports tree target scope variables for generic follow-up 
     cmd,
     "tool refine --id 'entry-1-case-2' --title '红点关闭降级' --path '主页面分享浮层 / 红点关闭降级' --msg '补充弱网兜底断言'"
   );
+});
+
+test('settleRunningTreeViewNodes reverts stale running leaves, clears startedAt, and recomputes rollups', () => {
+  const tmpDir = makeTmpDir();
+  try {
+    const filePath = path.join(tmpDir, 'stale-running.tree.json');
+    const doc = {
+      version: 1,
+      title: '抽奖任务弹窗 测试用例',
+      customMeta: 'keep-me',
+      root: {
+        id: 'root',
+        kind: 'root',
+        title: '抽奖任务弹窗',
+        status: 'running',
+        enabled: true,
+        children: [
+          {
+            id: 'entry-1',
+            kind: 'entry',
+            title: '话题详情页',
+            status: 'running',
+            enabled: true,
+            children: [
+              {
+                id: 'case-1',
+                kind: 'case',
+                title: '无抽奖机会',
+                status: 'running',
+                enabled: true,
+                children: [
+                  { id: 's1', kind: 'step', title: '前置步骤', status: 'passed', enabled: true, durationMs: 1200 },
+                  {
+                    id: 's2',
+                    kind: 'step',
+                    title: '进入活动话题详情页',
+                    status: 'running',
+                    startedAt: '2026-12-13T14:00:00.000Z',
+                    enabled: true,
+                  },
+                ],
+              },
+              {
+                id: 'case-2',
+                kind: 'case',
+                title: '已失败场景',
+                status: 'failed',
+                enabled: true,
+                children: [
+                  { id: 's3', kind: 'step', title: '点击按钮', status: 'failed', error: 'timeout', enabled: true },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    };
+    fs.writeFileSync(filePath, JSON.stringify(doc, null, 2), 'utf-8');
+
+    const res = settleRunningTreeViewNodes(filePath);
+    assert.equal(res.changed, true);
+    assert.equal(res.exists, true);
+    assert.equal(res.stats.running, 0);
+    assert.equal(res.stats.passed, 1);
+    assert.equal(res.stats.failed, 1);
+    assert.equal(res.stats.pending, 1);
+
+    const disk = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+    assert.equal(disk.customMeta, 'keep-me');
+    assert.equal(disk.root.status, 'failed');
+    assert.equal(disk.root.children[0].status, 'failed');
+    assert.equal(disk.root.children[0].children[0].status, 'pending');
+    assert.equal(disk.root.children[0].children[0].children[0].status, 'passed');
+    assert.equal(disk.root.children[0].children[0].children[1].status, 'pending');
+    assert.equal(disk.root.children[0].children[0].children[1].startedAt, undefined);
+
+    // Second call is an idempotent no-op
+    const prevUpdatedAt = disk.updatedAt;
+    const second = settleRunningTreeViewNodes(filePath);
+    assert.equal(second.changed, false);
+    assert.equal(second.stats.running, 0);
+    assert.equal(JSON.parse(fs.readFileSync(filePath, 'utf-8')).updatedAt, prevUpdatedAt);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('ExecutionEngine.stopNode settles stale running treeView nodes and emits tree:updated', async () => {
+  const prevHome = process.env.TMIND_HOME;
+  const tmpDir = makeTmpDir('tmind-stop-tree-');
+  process.env.TMIND_HOME = tmpDir;
+  const treeFile = path.join(tmpDir, 'live.tree.json');
+  try {
+    fs.writeFileSync(
+      treeFile,
+      JSON.stringify({
+        version: 1,
+        title: 'Live Tree',
+        root: {
+          id: 'root',
+          kind: 'root',
+          title: 'Live Tree',
+          status: 'running',
+          enabled: true,
+          children: [
+            {
+              id: 's1',
+              kind: 'step',
+              title: '步骤一',
+              status: 'running',
+              startedAt: new Date().toISOString(),
+              enabled: true,
+            },
+          ],
+        },
+      }),
+      'utf-8'
+    );
+
+    const registry = new ToolRegistry(tmpDir);
+    registry.installManifest({
+      id: 'slow-tree',
+      name: 'Slow Tree Tool',
+      category: '测试',
+      mode: 'oneshot',
+      treeViewFile: treeFile,
+      command: 'sleep 30',
+    });
+
+    const engine = new ExecutionEngine(registry, tmpDir);
+    const treeEvents = [];
+    engine.on('tree:updated', (payload) => treeEvents.push(payload));
+
+    const workflowDoc = {
+      id: 'wf-stop-tree',
+      name: 'Stop Tree Test',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      nodes: [
+        { id: 'root', parentId: null, kind: 'root', title: 'Root', params: {}, createdAt: '' },
+        {
+          id: 'n1',
+          parentId: 'root',
+          kind: 'tool',
+          toolId: 'slow-tree',
+          title: 'Slow Tree',
+          params: {},
+          createdAt: '',
+        },
+      ],
+    };
+
+    const runPromise = engine.runNode(workflowDoc, 'n1', {
+      baseContext: { treeViewFile: treeFile },
+    });
+
+    await new Promise((r) => setTimeout(r, 150));
+    assert.equal(engine.hasRunningNodeForTreeFile(treeFile), true);
+
+    await engine.stopNode('wf-stop-tree', 'n1');
+    await runPromise;
+
+    assert.equal(engine.hasRunningNodeForTreeFile(treeFile), false);
+    const after = readTreeViewFile(treeFile);
+    assert.equal(after.stats.running, 0);
+    assert.equal(after.stats.pending, 1);
+    assert.equal(after.tree.root.children[0].startedAt, undefined);
+    assert.ok(treeEvents.length >= 1);
+    assert.equal(treeEvents[treeEvents.length - 1].stats.running, 0);
+  } finally {
+    if (prevHome === undefined) {
+      delete process.env.TMIND_HOME;
+    } else {
+      process.env.TMIND_HOME = prevHome;
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

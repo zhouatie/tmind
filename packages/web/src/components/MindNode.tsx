@@ -24,6 +24,7 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     rootParams,
     hasWorkflowMemo,
     isRunMode,
+    isSupervisorActive,
     isMultiSelected,
     paramHighlightRole,
     paramHighlightMode,
@@ -122,7 +123,7 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
 
   const nodePill = (
     <div
-      className={`mind-node ${isRoot ? 'is-root' : ''} ${isVertical ? 'is-vertical' : ''} ${hasDetail ? 'has-detail' : ''} ${isCollapsed ? 'is-collapsed' : ''} ${selected ? 'is-selected' : ''} ${isMultiSelected ? 'is-multi-selected' : ''} ${isWaiting ? 'is-waiting' : ''} ${paramRoleClass}`}
+      className={`mind-node ${isRoot ? 'is-root' : ''} ${isVertical ? 'is-vertical' : ''} ${hasDetail ? 'has-detail' : ''} ${isCollapsed ? 'is-collapsed' : ''} ${selected ? 'is-selected' : ''} ${isMultiSelected ? 'is-multi-selected' : ''} ${isWaiting ? 'is-waiting' : ''} ${isSupervisorActive ? 'is-supervisor-active' : ''} ${paramRoleClass}`}
       data-node-id={node.id}
       onContextMenu={handleContextMenu}
       onDoubleClick={
@@ -155,6 +156,12 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
       {!isRoot && node.pauseAfter && (
         <span className="mind-node-pause" title="执行后暂停">
           <Icon name="pause" color="#6A6A6A" />
+        </span>
+      )}
+
+      {!isRoot && runtime?.attemptCount && runtime.attemptCount > 1 && (
+        <span className="mind-node-attempts" title={`已执行 ${runtime.attemptCount} 次`}>
+          ×{runtime.attemptCount}
         </span>
       )}
 

@@ -50,6 +50,9 @@ import type {
   GlobalRunItem,
   InstalledTool,
   NodeRuntimeState,
+  SupervisorConfig,
+  SupervisorEvent,
+  SupervisorRuntimeState,
   TemplateDocument,
   ToolParamField,
   ToolRun,
@@ -69,6 +72,7 @@ import { ParamModal } from './components/ParamModal';
 import { OutputDrawer } from './components/OutputDrawer';
 import { WorkflowInputsDrawer } from './components/WorkflowInputsDrawer';
 import { WorkflowMemoDrawer } from './components/WorkflowMemoDrawer';
+import { SupervisorDrawer, formatSupervisorStatusLabel } from './components/SupervisorDrawer';
 import { RunsSidebar } from './components/RunsSidebar';
 import { ToolsModal } from './components/ToolsModal';
 import { SettingsModal } from './components/SettingsModal';
@@ -252,6 +256,10 @@ const WorkspaceCanvas: React.FC = () => {
   } | null>(null);
   const [showInputsModal, setShowInputsModal] = useState(false);
   const [showMemoDrawer, setShowMemoDrawer] = useState(false);
+  const [showSupervisorDrawer, setShowSupervisorDrawer] = useState(false);
+  const [supervisorState, setSupervisorState] = useState<SupervisorRuntimeState | null>(null);
+  const [supervisorActive, setSupervisorActive] = useState(false);
+  const [supervisorEvents, setSupervisorEvents] = useState<SupervisorEvent[]>([]);
   const [showStartRunModal, setShowStartRunModal] = useState(false);
   const [showNewWorkflowModal, setShowNewWorkflowModal] = useState(false);
   const [newWorkflowName, setNewWorkflowName] = useState('');
@@ -580,6 +588,36 @@ const WorkspaceCanvas: React.FC = () => {
     }
   }, []);
 
+  useEffect(() => {
+    const wfId = activeWorkflow?.id;
+    const runId = activeRunId;
+    if (!wfId || !runId) {
+      setSupervisorState(null);
+      setSupervisorActive(false);
+      setSupervisorEvents([]);
+      setShowSupervisorDrawer(false);
+      return;
+    }
+    let cancelled = false;
+    void api
+      .getRunSupervisor(wfId, runId)
+      .then((res) => {
+        if (cancelled) return;
+        setSupervisorState(res.state);
+        setSupervisorActive(res.active);
+        setSupervisorEvents(res.events);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        setSupervisorState(null);
+        setSupervisorActive(false);
+        setSupervisorEvents([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeWorkflow?.id, activeRunId]);
+
   const loadWorkflowById = useCallback(
     async (id: string, options: { autoSelectActiveRun?: boolean } = {}) => {
       const res = await api.getWorkflow(id);
@@ -841,6 +879,43 @@ const WorkspaceCanvas: React.FC = () => {
                 setRuns(res.runs);
               }
             });
+          } else if (msg.type === 'supervisor:state') {
+            const payload = msg.payload as {
+              workflowId: string;
+              runId: string;
+              state: SupervisorRuntimeState;
+            };
+            if (
+              payload.workflowId === activeWorkflowIdRef.current &&
+              payload.runId === activeRunIdRef.current
+            ) {
+              setSupervisorState(payload.state);
+              setSupervisorActive(
+                payload.state.status === 'watching' ||
+                  payload.state.status === 'diagnosing' ||
+                  payload.state.status === 'acting'
+              );
+              setActiveRun((prev) =>
+                prev && prev.id === payload.runId
+                  ? { ...prev, supervisor: payload.state }
+                  : prev
+              );
+            }
+          } else if (msg.type === 'supervisor:event') {
+            const payload = msg.payload as {
+              workflowId: string;
+              runId: string;
+              event: SupervisorEvent;
+            };
+            if (
+              payload.workflowId === activeWorkflowIdRef.current &&
+              payload.runId === activeRunIdRef.current
+            ) {
+              setSupervisorEvents((prev) => {
+                if (prev.some((e) => e.id === payload.event.id)) return prev;
+                return [...prev, payload.event];
+              });
+            }
           } else if (msg.type === 'tools:updated') {
             void loadTools();
           } else if (msg.type === 'workflow:updated') {
@@ -1096,6 +1171,7 @@ const WorkspaceCanvas: React.FC = () => {
         name?: string;
         inputs?: Record<string, unknown>;
         paramOverridesByNode?: Record<string, Record<string, unknown>>;
+        supervisor?: Partial<SupervisorConfig>;
       } = {}
     ) => {
       const wfId = activeWorkflowIdRef.current;
@@ -1106,6 +1182,7 @@ const WorkspaceCanvas: React.FC = () => {
           name: payload.name,
           inputs: payload.inputs,
           paramOverridesByNode: payload.paramOverridesByNode,
+          ...(payload.supervisor ? { supervisor: payload.supervisor } : {}),
           start: true,
         });
         const createdSummary: WorkflowRunSummary = {
@@ -1136,6 +1213,11 @@ const WorkspaceCanvas: React.FC = () => {
         setActiveRunId(res.run.id);
         activeRunIdRef.current = res.run.id;
         setActiveRun(res.run);
+        if (res.run.supervisor) {
+          setSupervisorState(res.run.supervisor);
+          setSupervisorActive(true);
+          setShowSupervisorDrawer(true);
+        }
       } finally {
         startingRunRef.current = false;
       }
@@ -2367,6 +2449,7 @@ const WorkspaceCanvas: React.FC = () => {
     const nodeLookup = store.getState().nodeLookup;
     const isMultiSelection = selectedNodeIds.size > 1;
     const isParamFocus = paramHighlight.mode === 'param';
+    const supervisorTargetNodeId = activeRunId ? supervisorState?.activeNodeId : undefined;
 
     return graph.nodes.map((n) => {
       let measured = measuredByIdRef.current.get(n.id);
@@ -2401,6 +2484,7 @@ const WorkspaceCanvas: React.FC = () => {
         data: {
           ...n.data,
           isMultiSelected: isSelected && isMultiSelection,
+          isSupervisorActive: Boolean(supervisorTargetNodeId && supervisorTargetNodeId === n.id),
           ...(isRootNode
             ? {
                 paramHighlightMode: paramHighlight.mode,
@@ -2414,7 +2498,17 @@ const WorkspaceCanvas: React.FC = () => {
         ...(measured ? { measured } : {}),
       };
     });
-  }, [activeWorkflow?.id, layoutDirection, graph.nodes, selectedNodeIds, store, paramHighlight, pinnedParamId]);
+  }, [
+    activeWorkflow?.id,
+    activeRunId,
+    supervisorState?.activeNodeId,
+    layoutDirection,
+    graph.nodes,
+    selectedNodeIds,
+    store,
+    paramHighlight,
+    pinnedParamId,
+  ]);
 
   const flowEdges = useMemo(() => {
     if (paramHighlight.mode !== 'param') {
@@ -3476,6 +3570,54 @@ const WorkspaceCanvas: React.FC = () => {
           {activeWorkflow && activeRunId && (
             <button
               type="button"
+              className={`icon-btn icon-btn--ghost supervisor-topbar-btn ${
+                supervisorState &&
+                (supervisorActive ||
+                  supervisorState.status === 'watching' ||
+                  supervisorState.status === 'diagnosing' ||
+                  supervisorState.status === 'acting')
+                  ? 'is-active'
+                  : supervisorState?.status === 'escalated'
+                    ? 'is-escalated'
+                    : ''
+              }`}
+              title={
+                supervisorState
+                  ? `监工 · ${formatSupervisorStatusLabel(supervisorState.status)}`
+                  : '派监工接管此轮'
+              }
+              onClick={() => {
+                setShowMemoDrawer(false);
+                setShowSupervisorDrawer((prev) => !prev);
+              }}
+            >
+              <Icon
+                name="sparkles"
+                color={
+                  supervisorState &&
+                  (supervisorActive ||
+                    supervisorState.status === 'watching' ||
+                    supervisorState.status === 'diagnosing' ||
+                    supervisorState.status === 'acting')
+                    ? '#0071E3'
+                    : undefined
+                }
+              />
+              <span>
+                {supervisorState
+                  ? `监工 · ${formatSupervisorStatusLabel(supervisorState.status)}${
+                      supervisorState.interventions > 0
+                        ? ` ${supervisorState.interventions}/${supervisorState.maxInterventions}`
+                        : ''
+                    }`
+                  : '派监工'}
+              </span>
+            </button>
+          )}
+
+          {activeWorkflow && activeRunId && (
+            <button
+              type="button"
               className="icon-btn icon-btn--ghost"
               title={isActiveRunArchived ? '取消归档' : '归档此轮'}
               onClick={() => void handleToggleActiveRunArchive()}
@@ -3821,7 +3963,44 @@ const WorkspaceCanvas: React.FC = () => {
         />
       )}
 
-      {!showMemoDrawer &&
+      {showSupervisorDrawer && activeWorkflow && activeRunId && (
+        <SupervisorDrawer
+          state={supervisorState}
+          active={supervisorActive}
+          events={supervisorEvents}
+          onStart={async (cfg) => {
+            const res = await api.startRunSupervisor(activeWorkflow.id, activeRunId, cfg);
+            setSupervisorState(res.state);
+            setSupervisorActive(true);
+            const loaded = await api.getRunSupervisor(activeWorkflow.id, activeRunId);
+            setSupervisorEvents(loaded.events);
+          }}
+          onStop={async () => {
+            const res = await api.stopRunSupervisor(activeWorkflow.id, activeRunId);
+            setSupervisorState(res.state);
+            setSupervisorActive(false);
+          }}
+          onSendGuidance={async (message) => {
+            const res = await api.sendRunSupervisorGuidance(
+              activeWorkflow.id,
+              activeRunId,
+              message
+            );
+            setSupervisorState(res.state);
+            setSupervisorActive(true);
+            setSupervisorEvents((prev) =>
+              prev.some((e) => e.id === res.event.id) ? prev : [...prev, res.event]
+            );
+          }}
+          onFocusNode={(nodeId) => {
+            setShowSupervisorDrawer(false);
+            handleFocusNode(nodeId);
+          }}
+          onClose={() => setShowSupervisorDrawer(false)}
+        />
+      )}
+
+      {!showSupervisorDrawer && !showMemoDrawer &&
         activeToolRun &&
         (() => {
           const standaloneNode = buildStandaloneDrawerNode(activeToolRun);
@@ -3901,7 +4080,7 @@ const WorkspaceCanvas: React.FC = () => {
           );
         })()}
 
-      {!showMemoDrawer && !activeToolRun && selectedNode && selectedNode.kind === 'root' && activeWorkflow && (
+      {!showSupervisorDrawer && !showMemoDrawer && !activeToolRun && selectedNode && selectedNode.kind === 'root' && activeWorkflow && (
         <WorkflowInputsDrawer
           workflow={activeWorkflow}
           toolsById={toolsById}
@@ -3927,7 +4106,7 @@ const WorkspaceCanvas: React.FC = () => {
         />
       )}
 
-      {!showMemoDrawer && !activeToolRun && selectedNode &&
+      {!showSupervisorDrawer && !showMemoDrawer && !activeToolRun && selectedNode &&
         selectedNode.kind === 'tool' &&
         (() => {
           const selectedDisplay = resolveNodeDisplay(

@@ -10,6 +10,7 @@ import {
   TemplateStore,
   ToolRegistry,
   WorkflowStore,
+  getServerInfoFile,
   type NodeLogEvent,
   type NodeRuntimeState,
 } from '@tmind/core';
@@ -455,5 +456,284 @@ toolCmd
     });
     process.exit(res.ok ? 0 : 1);
   });
+
+function resolveControlServerUrl(explicitUrl?: string): string {
+  if (explicitUrl?.trim()) {
+    return explicitUrl.trim().replace(/\/+$/, '');
+  }
+  if (process.env.TMIND_SERVER_URL?.trim()) {
+    return process.env.TMIND_SERVER_URL.trim().replace(/\/+$/, '');
+  }
+  const infoPath = getServerInfoFile();
+  if (fs.existsSync(infoPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(infoPath, 'utf-8')) as { url?: string };
+      if (parsed?.url?.trim()) {
+        return parsed.url.trim().replace(/\/+$/, '');
+      }
+    } catch {
+      // ignore invalid server.json
+    }
+  }
+  return 'http://127.0.0.1:3456';
+}
+
+async function ctlRequest(
+  serverUrl: string,
+  reqPath: string,
+  init?: RequestInit
+): Promise<unknown> {
+  const res = await fetch(`${serverUrl}${reqPath}`, {
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    ...init,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const msg =
+      data && typeof data === 'object' && 'error' in data
+        ? String((data as { error?: unknown }).error || res.statusText)
+        : `HTTP ${res.status}`;
+    throw new Error(msg);
+  }
+  return data;
+}
+
+const ctlCmd = program
+  .command('ctl')
+  .description('Control plane commands for inspecting and steering live workflow runs')
+  .option('--server <url>', 'Target tmind server URL (defaults to TMIND_SERVER_URL or ~/.tmind/server.json)');
+
+ctlCmd
+  .command('inspect <workflowId> <runId>')
+  .description('Inspect full run topology, node statuses, contexts, and tree summaries as JSON')
+  .action(async (workflowId: string, runId: string) => {
+    const serverUrl = resolveControlServerUrl(ctlCmd.opts<{ server?: string }>().server);
+    try {
+      const data = await ctlRequest(
+        serverUrl,
+        `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/inspect`
+      );
+      console.log(JSON.stringify(data, null, 2));
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+  });
+
+ctlCmd
+  .command('logs <workflowId> <runId> <nodeId>')
+  .description('Read tailed logs for a node in a run')
+  .option('--tail <lines>', 'Number of tail lines', '200')
+  .option('--json', 'Output JSON payload', false)
+  .action(async (workflowId: string, runId: string, nodeId: string, opts: { tail: string; json: boolean }) => {
+    const serverUrl = resolveControlServerUrl(ctlCmd.opts<{ server?: string }>().server);
+    try {
+      const data = (await ctlRequest(
+        serverUrl,
+        `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/logs?tail=${encodeURIComponent(opts.tail)}`
+      )) as { logs?: string };
+      if (opts.json) {
+        console.log(JSON.stringify(data, null, 2));
+      } else {
+        process.stdout.write(data.logs || '');
+        if (data.logs && !data.logs.endsWith('\n')) process.stdout.write('\n');
+      }
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+  });
+
+ctlCmd
+  .command('tree <workflowId> <runId> <nodeId>')
+  .description('Read tree view document and stats for a node in a run')
+  .action(async (workflowId: string, runId: string, nodeId: string) => {
+    const serverUrl = resolveControlServerUrl(ctlCmd.opts<{ server?: string }>().server);
+    try {
+      const data = await ctlRequest(
+        serverUrl,
+        `/api/workflows/${encodeURIComponent(workflowId)}/nodes/${encodeURIComponent(nodeId)}/tree?runId=${encodeURIComponent(runId)}`
+      );
+      console.log(JSON.stringify(data, null, 2));
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+  });
+
+ctlCmd
+  .command('run <workflowId> <runId> <nodeId>')
+  .description('Run or rerun a specific node in a run')
+  .option('--cascade', 'Continue running downstream nodes after this node succeeds', false)
+  .option(
+    '--override <key=value>',
+    'Override a node parameter for this run (repeatable)',
+    (v, prev: string[]) => [...prev, v],
+    [] as string[]
+  )
+  .action(
+    async (
+      workflowId: string,
+      runId: string,
+      nodeId: string,
+      opts: { cascade: boolean; override: string[] }
+    ) => {
+      const serverUrl = resolveControlServerUrl(ctlCmd.opts<{ server?: string }>().server);
+      const paramOverrides = parseInputArgs(opts.override);
+      try {
+        const data = await ctlRequest(
+          serverUrl,
+          `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/run`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              cascade: opts.cascade,
+              ...(Object.keys(paramOverrides).length > 0 ? { paramOverrides } : {}),
+            }),
+          }
+        );
+        console.log(JSON.stringify(data, null, 2));
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+    }
+  );
+
+ctlCmd
+  .command('follow-up <workflowId> <runId> <nodeId>')
+  .description('Send follow-up input to a stateful node in a run')
+  .requiredOption('--message <text>', 'Follow-up message to send')
+  .option('--continue', 'Continue downstream nodes after follow-up succeeds', false)
+  .action(
+    async (
+      workflowId: string,
+      runId: string,
+      nodeId: string,
+      opts: { message: string; continue: boolean }
+    ) => {
+      const serverUrl = resolveControlServerUrl(ctlCmd.opts<{ server?: string }>().server);
+      try {
+        const data = await ctlRequest(
+          serverUrl,
+          `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/follow-up`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              input: opts.message,
+              continueOnSuccess: opts.continue,
+            }),
+          }
+        );
+        console.log(JSON.stringify(data, null, 2));
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+    }
+  );
+
+ctlCmd
+  .command('continue <workflowId> <runId> <nodeId>')
+  .description('Continue execution from a waiting/paused or stopped node')
+  .action(async (workflowId: string, runId: string, nodeId: string) => {
+    const serverUrl = resolveControlServerUrl(ctlCmd.opts<{ server?: string }>().server);
+    try {
+      const data = await ctlRequest(
+        serverUrl,
+        `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/continue`,
+        { method: 'POST' }
+      );
+      console.log(JSON.stringify(data, null, 2));
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+  });
+
+ctlCmd
+  .command('stop <workflowId> <runId> <nodeId>')
+  .description('Stop an active or stalled node in a run')
+  .action(async (workflowId: string, runId: string, nodeId: string) => {
+    const serverUrl = resolveControlServerUrl(ctlCmd.opts<{ server?: string }>().server);
+    try {
+      const data = await ctlRequest(
+        serverUrl,
+        `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/stop`,
+        { method: 'POST' }
+      );
+      console.log(JSON.stringify(data, null, 2));
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+  });
+
+ctlCmd
+  .command('supervise <workflowId> <runId>')
+  .description('Attach, guide, inspect, or stop the supervisor on a run')
+  .option('--goal <text>', 'Goal for the supervisor')
+  .option('--max-interventions <n>', 'Max intervention rounds')
+  .option('--max-node-retries <n>', 'Max retries per node')
+  .option('--idle-timeout <seconds>', 'Stall idle timeout in seconds')
+  .option('--no-shell', 'Disable direct shell environment repair')
+  .option('--guidance <text>', 'Send live guidance to the supervisor')
+  .option('--stop', 'Pause/stop the supervisor', false)
+  .option('--status', 'Print current supervisor status and events', false)
+  .action(
+    async (
+      workflowId: string,
+      runId: string,
+      opts: {
+        goal?: string;
+        maxInterventions?: string;
+        maxNodeRetries?: string;
+        idleTimeout?: string;
+        shell: boolean;
+        guidance?: string;
+        stop: boolean;
+        status: boolean;
+      }
+    ) => {
+      const serverUrl = resolveControlServerUrl(ctlCmd.opts<{ server?: string }>().server);
+      const base = `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/supervisor`;
+      try {
+        if (opts.status) {
+          const data = await ctlRequest(serverUrl, base);
+          console.log(JSON.stringify(data, null, 2));
+          return;
+        }
+        if (opts.stop) {
+          const data = await ctlRequest(serverUrl, `${base}/stop`, { method: 'POST' });
+          console.log(JSON.stringify(data, null, 2));
+          return;
+        }
+        if (opts.guidance) {
+          const data = await ctlRequest(serverUrl, `${base}/guidance`, {
+            method: 'POST',
+            body: JSON.stringify({ message: opts.guidance }),
+          });
+          console.log(JSON.stringify(data, null, 2));
+          return;
+        }
+        const payload: Record<string, unknown> = {
+          enabled: true,
+          allowShell: opts.shell,
+        };
+        if (opts.goal) payload.goal = opts.goal;
+        if (opts.maxInterventions) payload.maxInterventions = Number.parseInt(opts.maxInterventions, 10);
+        if (opts.maxNodeRetries) payload.maxNodeRetries = Number.parseInt(opts.maxNodeRetries, 10);
+        if (opts.idleTimeout) payload.idleTimeoutMs = Number.parseInt(opts.idleTimeout, 10) * 1000;
+        const data = await ctlRequest(serverUrl, `${base}/start`, {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        console.log(JSON.stringify(data, null, 2));
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+    }
+  );
 
 program.parseAsync(process.argv);

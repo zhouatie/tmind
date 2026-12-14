@@ -102,7 +102,9 @@ export interface ToolManifest {
   description?: string;
   category: string;
   icon?: string;
-  mode: 'oneshot' | 'daemon' | 'config';
+  mode: 'oneshot' | 'daemon' | 'config' | 'supervisor';
+  capabilities?: string[];
+  allowSupervisorContinue?: boolean;
   applicableParents?: string[];
   provides?: Record<string, string>;
   consumes?: string[];
@@ -201,6 +203,8 @@ export interface NodeRuntimeState {
   cwd?: string;
   startedAt?: string;
   endedAt?: string;
+  stalledAt?: string;
+  attemptCount?: number;
   exitCode?: number | null;
   output: string;
   outputFile?: string;
@@ -263,6 +267,82 @@ export interface TreeViewStats {
   skipped: number;
 }
 
+export type SupervisorStatus =
+  | 'idle'
+  | 'watching'
+  | 'diagnosing'
+  | 'acting'
+  | 'paused'
+  | 'escalated'
+  | 'completed'
+  | 'stopped'
+  | 'failed';
+
+export type SupervisorActionType =
+  | 'inspect'
+  | 'follow_up'
+  | 'run_node'
+  | 'continue_node'
+  | 'stop_node'
+  | 'tree_select'
+  | 'shell'
+  | 'wait'
+  | 'complete'
+  | 'escalate'
+  | 'note'
+  | 'user_guidance';
+
+export interface SupervisorConfig {
+  enabled: boolean;
+  goal?: string;
+  maxInterventions?: number;
+  maxNodeRetries?: number;
+  idleTimeoutMs?: number;
+  maxDurationMs?: number;
+  allowShell?: boolean;
+  supervisorToolId?: string;
+  profile?: string;
+  model?: string;
+}
+
+export interface SupervisorEvent {
+  id: string;
+  timestamp: string;
+  round: number;
+  kind:
+    | 'trigger'
+    | 'diagnosis'
+    | 'action'
+    | 'result'
+    | 'user'
+    | 'escalate'
+    | 'complete'
+    | 'system';
+  trigger?: string;
+  nodeId?: string;
+  nodeTitle?: string;
+  action?: SupervisorActionType;
+  summary: string;
+  detail?: string;
+  ok?: boolean;
+}
+
+export interface SupervisorRuntimeState {
+  status: SupervisorStatus;
+  config: SupervisorConfig;
+  interventions: number;
+  maxInterventions: number;
+  nodeRetries: Record<string, number>;
+  activeNodeId?: string;
+  lastTrigger?: string;
+  summary?: string;
+  escalationReason?: string;
+  startedAt?: string;
+  updatedAt: string;
+  endedAt?: string;
+  pid?: number;
+}
+
 export interface WorkflowRun {
   version: 1;
   id: string;
@@ -271,6 +351,7 @@ export interface WorkflowRun {
   status: RunStatus;
   inputs: Record<string, unknown>;
   paramOverridesByNode?: Record<string, Record<string, unknown>>;
+  supervisor?: SupervisorRuntimeState;
   createdAt: string;
   updatedAt: string;
   startedAt: string;
@@ -287,6 +368,8 @@ export interface WorkflowRunSummary {
   inputs: Record<string, unknown>;
   paramOverridesByNode?: Record<string, Record<string, unknown>>;
   cleanableCount?: number;
+  supervisorStatus?: SupervisorStatus;
+  supervisorInterventions?: number;
   createdAt: string;
   updatedAt: string;
   startedAt: string;
@@ -306,6 +389,8 @@ export interface GlobalRunItem {
   toolName?: string;
   toolIcon?: string;
   cleanableCount?: number;
+  supervisorStatus?: SupervisorStatus;
+  supervisorInterventions?: number;
   createdAt: string;
   updatedAt: string;
   startedAt: string;

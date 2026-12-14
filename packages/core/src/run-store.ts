@@ -139,6 +139,10 @@ export function toRunSummary(run: WorkflowRun): WorkflowRunSummary {
       ? { paramOverridesByNode: run.paramOverridesByNode }
       : {}),
     ...(cleanableCount > 0 ? { cleanableCount } : {}),
+    ...(run.supervisor?.status ? { supervisorStatus: run.supervisor.status } : {}),
+    ...(run.supervisor && run.supervisor.interventions > 0
+      ? { supervisorInterventions: run.supervisor.interventions }
+      : {}),
     createdAt: run.createdAt,
     updatedAt: run.updatedAt,
     startedAt: run.startedAt,
@@ -256,8 +260,26 @@ export class RunStore {
           ? 'stopped'
           : parsed.status;
 
+      let nextSupervisor = parsed.supervisor;
+      if (
+        options.normalizeDeadActive &&
+        nextSupervisor &&
+        (nextSupervisor.status === 'watching' ||
+          nextSupervisor.status === 'diagnosing' ||
+          nextSupervisor.status === 'acting')
+      ) {
+        nextSupervisor = {
+          ...nextSupervisor,
+          status: 'stopped',
+          activeNodeId: undefined,
+          endedAt: nextSupervisor.endedAt || new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        };
+      }
+
       return {
         ...parsed,
+        ...(nextSupervisor ? { supervisor: nextSupervisor } : {}),
         status: nextStatus,
         states: hydratedStates,
       };

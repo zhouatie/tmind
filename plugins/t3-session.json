@@ -5,6 +5,7 @@
   "category": "AI",
   "icon": "chat",
   "mode": "oneshot",
+  "capabilities": ["code-edit", "agent-session"],
   "applicableParents": ["capability:cwd", "*"],
   "provides": {
     "t3ThreadId": "{{output.context.t3ThreadId}}",

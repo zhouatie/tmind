@@ -28,6 +28,7 @@ import {
   createId,
   ensureDir,
   extractTreeViewFile,
+  getServerInfoFile,
   getUploadsDir,
   hasAncestorUsingInputs,
   hasDynamicTemplatePlaceholder,
@@ -39,24 +40,32 @@ import {
   resolveNodeContext,
   resolveWorkflowInputs,
   sanitizeParameterizedBlueprintNodes,
+  settleRunningTreeViewNodes,
   toRunSummary,
   toToolRunSummary,
   updateTreeViewSelection,
   type ClipboardNodeInput,
   type GlobalRunItem,
+  type NodeIssuesEvent,
   type NodeLogEvent,
   type NodeRuntimeState,
+  type NodeStalledEvent,
   type RunStatus,
   type RunWorkflowResult,
+  type SupervisorConfig,
+  type SupervisorEvent,
+  type SupervisorStatus,
   type TemplateOutputScope,
   type ToolManifest,
   type ToolParamField,
   type ToolRun,
   type TreeFollowUpTarget,
+  type TreeViewNode,
   type WorkflowNode,
   type WorkflowRun,
 } from '@tmind/core';
 import { listSubdirectories, pickNativeDirectory } from './system.js';
+import { SupervisorManager } from './supervisor-manager.js';
 
 export interface StartServerOptions {
   port?: number;
@@ -75,6 +84,65 @@ export interface RunningServer {
   templates: TemplateStore;
   runs: RunStore;
   toolRuns: ToolRunStore;
+  supervisors: SupervisorManager;
+}
+
+function collectFailedTreeLeaves(
+  root: TreeViewNode | null | undefined,
+  maxItems = 25
+): Array<{
+  id: string;
+  title: string;
+  path: string;
+  status: string;
+  error?: string;
+  logSnippet?: string;
+  screenshotPath?: string;
+  reportPath?: string;
+}> {
+  if (!root) return [];
+  const results: Array<{
+    id: string;
+    title: string;
+    path: string;
+    status: string;
+    error?: string;
+    logSnippet?: string;
+    screenshotPath?: string;
+    reportPath?: string;
+  }> = [];
+  const walk = (node: TreeViewNode, prefix: string[]) => {
+    if (results.length >= maxItems) return;
+    const nextPath = [...prefix, node.title];
+    const children = Array.isArray(node.children) ? node.children : [];
+    if (children.length === 0) {
+      if (node.status === 'failed' || node.status === 'blocked') {
+        results.push({
+          id: node.id,
+          title: node.title,
+          path: nextPath.join(' / '),
+          status: node.status,
+          ...(node.error ? { error: node.error } : {}),
+          ...(node.logSnippet ? { logSnippet: node.logSnippet.slice(-1500) } : {}),
+          ...(node.screenshotPath ? { screenshotPath: node.screenshotPath } : {}),
+          ...(node.reportPath ? { reportPath: node.reportPath } : {}),
+        });
+      }
+      return;
+    }
+    for (const child of children) {
+      walk(child, nextPath);
+    }
+  };
+  walk(root, []);
+  return results;
+}
+
+function readTailLines(text: string, tailLines: number): string {
+  if (!text) return '';
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  if (lines.length <= tailLines) return text;
+  return lines.slice(-tailLines).join('\n');
 }
 
 function normalizeTargetTreeNode(raw: unknown): TreeFollowUpTarget | undefined {
@@ -226,6 +294,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   const activeRuns = new Map<string, WorkflowRun>();
   const activeToolRuns = new Map<string, ToolRun>();
   const runCacheKey = (workflowId: string, runId: string) => `${workflowId}:${runId}`;
+  let boundServerUrl = `http://${host}:${port}`;
 
   const getOrLoadToolRun = (runId: string): ToolRun | undefined => {
     const cached = activeToolRuns.get(runId);
@@ -678,6 +747,24 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     return meta?.filePath;
   };
 
+  const supervisors = new SupervisorManager({
+    engine,
+    registry,
+    getServerUrl: () => boundServerUrl,
+    getRun: (workflowId, runId) => getOrLoadRun(workflowId, runId),
+    saveRun: (run) => {
+      const saved = runs.save(run);
+      run.updatedAt = saved.updatedAt;
+      broadcast({
+        type: 'run:updated',
+        payload: { workflowId: run.workflowId, run: toRunSummary(run) },
+      });
+    },
+    broadcast,
+  });
+
+  const lastSupervisorObservedNodeStatus = new Map<string, string>();
+
   engine.on('node:state', (state: NodeRuntimeState) => {
     broadcast({ type: 'node:state', payload: state });
     if (state.treeViewFile) {
@@ -687,13 +774,80 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       persistToolRunStateUpdate(state);
     } else if (state.runId) {
       persistRunStateUpdate(state);
+
+      if (supervisors.isRunning(state.workflowId, state.runId)) {
+        const trackKey = `${state.workflowId}:${state.runId}:${state.nodeId}`;
+        const prevStatus = lastSupervisorObservedNodeStatus.get(trackKey);
+        lastSupervisorObservedNodeStatus.set(trackKey, state.status);
+        if (prevStatus !== state.status) {
+          const doc = store.load(state.workflowId);
+          const node = doc?.nodes.find((n) => n.id === state.nodeId);
+          const nodeTitle = state.resolvedTitle || node?.title || state.nodeId;
+          if (state.status === 'failed') {
+            supervisors.enqueueTrigger(state.workflowId, state.runId, {
+              kind: 'node:failed',
+              nodeId: state.nodeId,
+              nodeTitle,
+              summary: `节点「${nodeTitle}」执行失败 (exit=${state.exitCode ?? 1})${state.error ? `：${state.error}` : ''}`,
+              detail: { exitCode: state.exitCode, error: state.error },
+            });
+          } else if (state.status === 'waiting') {
+            supervisors.enqueueTrigger(state.workflowId, state.runId, {
+              kind: 'node:waiting',
+              nodeId: state.nodeId,
+              nodeTitle,
+              summary: `节点「${nodeTitle}」进入等待态 (${state.waitingReason || 'waiting'})`,
+              detail: { waitingReason: state.waitingReason },
+            });
+          }
+        }
+      }
     } else {
       void persistNodeRuntimeContext(state).catch(() => {});
     }
   });
 
+  engine.on('node:stalled', (ev: NodeStalledEvent) => {
+    broadcast({ type: 'node:stalled', payload: ev });
+    if (ev.runId && supervisors.isRunning(ev.workflowId, ev.runId)) {
+      const doc = store.load(ev.workflowId);
+      const node = doc?.nodes.find((n) => n.id === ev.nodeId);
+      const nodeTitle = ev.state.resolvedTitle || node?.title || ev.nodeId;
+      supervisors.enqueueTrigger(ev.workflowId, ev.runId, {
+        kind: 'node:stalled',
+        nodeId: ev.nodeId,
+        nodeTitle,
+        summary:
+          ev.reason === 'max_duration'
+            ? `节点「${nodeTitle}」超过最大运行时长 (${Math.round(ev.elapsedMs / 1000)}s)`
+            : `节点「${nodeTitle}」已静默无输出 ${Math.round(ev.idleMs / 1000)}s，疑似卡住`,
+        detail: { reason: ev.reason, idleMs: ev.idleMs, elapsedMs: ev.elapsedMs },
+      });
+    }
+  });
+
+  engine.on('node:issues', (ev: NodeIssuesEvent) => {
+    broadcast({ type: 'node:issues', payload: ev });
+    if (ev.runId && supervisors.isRunning(ev.workflowId, ev.runId)) {
+      const doc = store.load(ev.workflowId);
+      const node = doc?.nodes.find((n) => n.id === ev.nodeId);
+      const nodeTitle = ev.state.resolvedTitle || node?.title || ev.nodeId;
+      supervisors.enqueueTrigger(ev.workflowId, ev.runId, {
+        kind: 'node:issues',
+        nodeId: ev.nodeId,
+        nodeTitle,
+        summary: `节点「${nodeTitle}」执行完成但存在异常用例（失败 ${ev.stats.failed} / 阻塞 ${ev.stats.blocked}）`,
+        detail: { issueType: ev.issueType, stats: ev.stats },
+      });
+    }
+  });
+
   engine.on('node:log', (log: NodeLogEvent) => {
     broadcast({ type: 'node:log', payload: log });
+  });
+
+  engine.on('tree:updated', (payload: unknown) => {
+    broadcast({ type: 'tree:updated', payload });
   });
 
   engine.on('workflow:done', (result: RunWorkflowResult) => {
@@ -717,6 +871,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       type: 'run:updated',
       payload: { workflowId: run.workflowId, run: toRunSummary(run) },
     });
+    if (supervisors.isRunning(run.workflowId, run.id)) {
+      supervisors.enqueueTrigger(run.workflowId, run.id, {
+        kind: 'run:settled',
+        summary: `流水线阶段性结束 (status=${result.status}, ok=${result.ok}, paused=${Boolean(result.paused)})`,
+        detail: { status: result.status, ok: result.ok, paused: Boolean(result.paused) },
+      });
+    }
   });
 
   // Health
@@ -1835,6 +1996,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           name: r.name,
           status: r.status,
           ...(r.cleanableCount ? { cleanableCount: r.cleanableCount } : {}),
+          ...(r.supervisorStatus ? { supervisorStatus: r.supervisorStatus } : {}),
+          ...(r.supervisorInterventions
+            ? { supervisorInterventions: r.supervisorInterventions }
+            : {}),
           createdAt: r.createdAt,
           updatedAt: r.updatedAt,
           startedAt: r.startedAt,
@@ -1948,6 +2113,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       paramOverridesByNode?: Record<string, Record<string, unknown>>;
       fromNodeId?: string;
       start?: boolean;
+      supervisor?: Partial<SupervisorConfig>;
     };
 
     const run = runs.create(doc, {
@@ -1960,6 +2126,17 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       type: 'run:updated',
       payload: { workflowId: doc.id, run: toRunSummary(run) },
     });
+
+    if (body.supervisor?.enabled) {
+      try {
+        await supervisors.start(doc.id, run.id, body.supervisor);
+      } catch (err) {
+        return c.json(
+          { error: err instanceof Error ? err.message : String(err), run },
+          400
+        );
+      }
+    }
 
     if (body.start !== false) {
       void engine
@@ -2035,6 +2212,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       }
     }
 
+    await supervisors.stop(workflowId, runId, { nextStatus: 'stopped', silent: true });
     await engine.stopRun(workflowId, runId);
     engine.clearRunStates(workflowId, runId);
     activeRuns.delete(runCacheKey(workflowId, runId));
@@ -2091,6 +2269,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     if (!run) {
       return c.json({ error: `Run not found: ${runId}` }, 404);
     }
+    await supervisors.stop(workflowId, runId, { nextStatus: 'stopped' });
     await engine.stopRun(workflowId, runId);
     const liveStates = engine.getWorkflowStates(workflowId, runId);
     run.states = { ...run.states, ...liveStates };
@@ -2119,7 +2298,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         engine.getActiveRunIds(workflowId).has(runId) ||
         run.status === 'running' ||
         run.status === 'ready';
-      if (isLive) {
+      if (isLive || supervisors.isRunning(workflowId, runId)) {
+        await supervisors.stop(workflowId, runId, { nextStatus: 'stopped' });
         await engine.stopRun(workflowId, runId);
         const liveStates = engine.getWorkflowStates(workflowId, runId);
         run.states = { ...run.states, ...liveStates };
@@ -2140,7 +2320,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     return c.json({ ok: true, run });
   });
 
-  app.post('/api/workflows/:id/runs/:runId/nodes/:nodeId/run', (c) => {
+  app.post('/api/workflows/:id/runs/:runId/nodes/:nodeId/run', async (c) => {
     const workflowId = c.req.param('id');
     const runId = c.req.param('runId');
     const nodeId = c.req.param('nodeId');
@@ -2152,6 +2332,23 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     if (!run) {
       return c.json({ error: `Run not found: ${runId}` }, 404);
     }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      paramOverrides?: Record<string, unknown>;
+      cascade?: boolean;
+    };
+    const mergedNodeOverrides =
+      body.paramOverrides && typeof body.paramOverrides === 'object' && !Array.isArray(body.paramOverrides)
+        ? {
+            ...(run.paramOverridesByNode?.[nodeId] || {}),
+            ...body.paramOverrides,
+          }
+        : run.paramOverridesByNode?.[nodeId];
+    const mergedOverridesByNode = mergedNodeOverrides
+      ? {
+          ...(run.paramOverridesByNode || {}),
+          [nodeId]: mergedNodeOverrides,
+        }
+      : run.paramOverridesByNode;
     if (run.archivedAt) {
       run.archivedAt = undefined;
       const saved = runs.save(run);
@@ -2161,13 +2358,25 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         payload: { workflowId, run: toRunSummary(run) },
       });
     }
-    void engine
-      .runNode(doc, nodeId, {
-        runId: run.id,
-        inputs: run.inputs,
-        paramOverrides: run.paramOverridesByNode?.[nodeId],
-      })
-      .catch(() => {});
+    if (body.cascade) {
+      void engine
+        .runWorkflow(doc, {
+          runId: run.id,
+          inputs: run.inputs,
+          fromNodeId: nodeId,
+          paramOverridesByNode: mergedOverridesByNode,
+          keepDaemons: true,
+        })
+        .catch(() => {});
+    } else {
+      void engine
+        .runNode(doc, nodeId, {
+          runId: run.id,
+          inputs: run.inputs,
+          paramOverrides: mergedNodeOverrides,
+        })
+        .catch(() => {});
+    }
     return c.json({ ok: true });
   });
 
@@ -2281,6 +2490,278 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     return c.json({ ok: true });
   });
 
+  // Control Plane & Supervisor APIs
+  app.get('/api/workflows/:id/runs/:runId/inspect', async (c) => {
+    const workflowId = c.req.param('id');
+    const runId = c.req.param('runId');
+    const doc = store.load(workflowId);
+    if (!doc) {
+      return c.json({ error: `Workflow not found: ${workflowId}` }, 404);
+    }
+    const run = getOrLoadRun(workflowId, runId);
+    if (!run) {
+      return c.json({ error: `Run not found: ${runId}` }, 404);
+    }
+    const allTools = await registry.listTools({ checkAvailability: false });
+    const toolsById = new Map(allTools.map((t) => [t.manifest.id, t.manifest]));
+    const liveStates = { ...run.states, ...engine.getWorkflowStates(workflowId, runId) };
+    const effectiveInputs = resolveWorkflowInputs(doc, run.inputs);
+
+    const nodes = doc.nodes.map((node) => {
+      const manifest = node.toolId ? toolsById.get(node.toolId) : undefined;
+      const st = liveStates[node.id];
+      const resolvedContext =
+        node.kind === 'tool'
+          ? resolveNodeContext(doc, node.id, toolsById, true, liveStates, effectiveInputs)
+          : {};
+      const supportsFollowUp = Boolean(manifest?.followUp?.command);
+      const requiredKeys = manifest?.followUp?.requiresContext || [];
+      const canFollowUpNow =
+        supportsFollowUp &&
+        st?.status !== 'running' &&
+        (requiredKeys.length > 0
+          ? requiredKeys.every((k) => Boolean(resolvedContext[k]))
+          : Boolean(st));
+
+      let treeViewSummary:
+        | {
+            filePath: string;
+            stats: ReturnType<typeof readTreeViewFile>['stats'];
+            selectable: boolean;
+            failedItems: ReturnType<typeof collectFailedTreeLeaves>;
+          }
+        | undefined;
+      const treeFile =
+        st?.treeViewFile || st?.resolvedContext?.treeViewFile || resolvedContext.treeViewFile;
+      if (treeFile) {
+        const readRes = readTreeViewFile(treeFile);
+        if (readRes.exists && readRes.tree) {
+          treeViewSummary = {
+            filePath: treeFile,
+            stats: readRes.stats,
+            selectable: Boolean(manifest?.treeViewSelectable),
+            failedItems: collectFailedTreeLeaves(readRes.tree.root),
+          };
+        }
+      }
+
+      const rawOutput = st?.output || '';
+      return {
+        id: node.id,
+        parentId: node.parentId,
+        kind: node.kind,
+        toolId: node.toolId,
+        title: node.title,
+        resolvedTitle: st?.resolvedTitle,
+        pauseAfter: Boolean(node.pauseAfter),
+        ...(manifest
+          ? {
+              toolName: manifest.name,
+              description: manifest.description,
+              mode: manifest.mode,
+              capabilities: manifest.capabilities || [],
+              allowSupervisorContinue: manifest.allowSupervisorContinue !== false,
+            }
+          : {}),
+        supportsFollowUp,
+        ...(manifest?.followUp?.placeholder
+          ? { followUpHint: manifest.followUp.placeholder }
+          : {}),
+        canFollowUpNow,
+        status: st?.status || (node.kind === 'root' ? 'success' : 'idle'),
+        ...(st?.waitingReason ? { waitingReason: st.waitingReason } : {}),
+        ...(st?.attemptCount ? { attemptCount: st.attemptCount } : {}),
+        ...(st?.stalledAt ? { stalledAt: st.stalledAt } : {}),
+        ...(st?.exitCode !== undefined ? { exitCode: st.exitCode } : {}),
+        ...(st?.error ? { error: st.error } : {}),
+        ...(st?.cwd ? { cwd: st.cwd } : resolvedContext.cwd ? { cwd: resolvedContext.cwd } : {}),
+        ...(st?.externalUrl ? { externalUrl: st.externalUrl } : {}),
+        ...(st?.startedAt ? { startedAt: st.startedAt } : {}),
+        ...(st?.endedAt ? { endedAt: st.endedAt } : {}),
+        resolvedContext,
+        ...(treeViewSummary ? { treeViewSummary } : {}),
+        ...(rawOutput ? { outputTail: readTailLines(rawOutput, 40).slice(-2500) } : {}),
+      };
+    });
+
+    return c.json({
+      workflow: {
+        id: doc.id,
+        name: doc.name,
+        ...(doc.note ? { note: doc.note } : {}),
+      },
+      run: {
+        id: run.id,
+        name: run.name,
+        status: computeRunStatus(doc, liveStates),
+        inputs: run.inputs,
+        startedAt: run.startedAt,
+        updatedAt: run.updatedAt,
+        ...(run.endedAt ? { endedAt: run.endedAt } : {}),
+        supervisor: run.supervisor || null,
+      },
+      nodes,
+    });
+  });
+
+  app.get('/api/workflows/:id/runs/:runId/nodes/:nodeId/logs', (c) => {
+    const workflowId = c.req.param('id');
+    const runId = c.req.param('runId');
+    const nodeId = c.req.param('nodeId');
+    const run = getOrLoadRun(workflowId, runId);
+    if (!run) {
+      return c.json({ error: `Run not found: ${runId}` }, 404);
+    }
+    const tailParam = Number.parseInt(c.req.query('tail') || '200', 10);
+    const tail = Number.isFinite(tailParam) && tailParam > 0 ? Math.min(2000, tailParam) : 200;
+    const state = engine.getNodeState(workflowId, nodeId, runId) || run.states[nodeId];
+    if (!state) {
+      return c.json({ nodeId, status: 'idle', logs: '' });
+    }
+    let content = state.output || '';
+    const sourceFile =
+      state.logFile && fs.existsSync(state.logFile)
+        ? state.logFile
+        : state.outputFile && fs.existsSync(state.outputFile)
+          ? state.outputFile
+          : undefined;
+    if (sourceFile) {
+      try {
+        content = fs.readFileSync(sourceFile, 'utf-8');
+      } catch {
+        // fallback to in-memory output
+      }
+    }
+    return c.json({
+      nodeId,
+      status: state.status,
+      ...(state.exitCode !== undefined ? { exitCode: state.exitCode } : {}),
+      ...(state.error ? { error: state.error } : {}),
+      ...(state.logFile ? { logFile: state.logFile } : {}),
+      ...(state.outputFile ? { outputFile: state.outputFile } : {}),
+      logs: readTailLines(content, tail),
+    });
+  });
+
+  app.get('/api/workflows/:id/runs/:runId/supervisor', (c) => {
+    const workflowId = c.req.param('id');
+    const runId = c.req.param('runId');
+    const run = getOrLoadRun(workflowId, runId);
+    if (!run) {
+      return c.json({ error: `Run not found: ${runId}` }, 404);
+    }
+    const limitParam = Number.parseInt(c.req.query('limit') || '500', 10);
+    const limit = Number.isFinite(limitParam) && limitParam > 0 ? Math.min(2000, limitParam) : 500;
+    return c.json({
+      state: run.supervisor || null,
+      active: supervisors.isRunning(workflowId, runId),
+      events: supervisors.listEvents(workflowId, runId, limit),
+    });
+  });
+
+  app.post('/api/workflows/:id/runs/:runId/supervisor/start', async (c) => {
+    const workflowId = c.req.param('id');
+    const runId = c.req.param('runId');
+    const doc = store.load(workflowId);
+    if (!doc) {
+      return c.json({ error: `Workflow not found: ${workflowId}` }, 404);
+    }
+    const run = getOrLoadRun(workflowId, runId);
+    if (!run) {
+      return c.json({ error: `Run not found: ${runId}` }, 404);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as Partial<SupervisorConfig> & {
+      resetBudget?: boolean;
+    };
+    try {
+      const state = await supervisors.start(workflowId, runId, body, {
+        resetBudget: Boolean(body.resetBudget),
+        initialTrigger: {
+          id: createId('trg'),
+          kind: 'manual_attach',
+          timestamp: new Date().toISOString(),
+          summary: body.goal?.trim()
+            ? `人工派驻监工接管 · 目标：${body.goal.trim()}`
+            : '人工派驻监工接管当前轮次',
+        },
+      });
+      return c.json({ ok: true, state });
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : String(err) },
+        400
+      );
+    }
+  });
+
+  app.post('/api/workflows/:id/runs/:runId/supervisor/stop', async (c) => {
+    const workflowId = c.req.param('id');
+    const runId = c.req.param('runId');
+    const run = getOrLoadRun(workflowId, runId);
+    if (!run) {
+      return c.json({ error: `Run not found: ${runId}` }, 404);
+    }
+    await supervisors.stop(workflowId, runId, { nextStatus: 'paused' });
+    return c.json({ ok: true, state: run.supervisor || null });
+  });
+
+  app.post('/api/workflows/:id/runs/:runId/supervisor/guidance', async (c) => {
+    const workflowId = c.req.param('id');
+    const runId = c.req.param('runId');
+    const run = getOrLoadRun(workflowId, runId);
+    if (!run) {
+      return c.json({ error: `Run not found: ${runId}` }, 404);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as { message?: string };
+    try {
+      const result = await supervisors.sendGuidance(workflowId, runId, body.message || '');
+      return c.json({ ok: true, ...result });
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : String(err) },
+        400
+      );
+    }
+  });
+
+  app.get('/api/workflows/:id/runs/:runId/supervisor/next-trigger', async (c) => {
+    const workflowId = c.req.param('id');
+    const runId = c.req.param('runId');
+    const waitMsParam = Number.parseInt(c.req.query('waitMs') || '25000', 10);
+    const waitMs = Number.isFinite(waitMsParam) ? waitMsParam : 25000;
+    const res = await supervisors.waitForNextTriggers(workflowId, runId, waitMs);
+    return c.json(res);
+  });
+
+  app.post('/api/workflows/:id/runs/:runId/supervisor/events', async (c) => {
+    const workflowId = c.req.param('id');
+    const runId = c.req.param('runId');
+    const body = (await c.req.json().catch(() => ({}))) as {
+      status?: SupervisorStatus;
+      interventions?: number;
+      incrementInterventions?: boolean;
+      nodeRetries?: Record<string, number>;
+      incrementNodeRetry?: string;
+      activeNodeId?: string | null;
+      summary?: string;
+      escalationReason?: string | null;
+      event?: Omit<SupervisorEvent, 'id' | 'timestamp' | 'round'> & {
+        id?: string;
+        timestamp?: string;
+        round?: number;
+      };
+    };
+    try {
+      const result = supervisors.applyReport(workflowId, runId, body);
+      return c.json({ ok: true, ...result });
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : String(err) },
+        404
+      );
+    }
+  });
+
   // System utilities (native folder picker & fs browse)
   app.post('/api/system/pick-directory', async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as { initialPath?: string };
@@ -2303,7 +2784,28 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       return c.json({ error: 'No tree view file bound to this node' }, 404);
     }
     ensureTreeFileWatched(meta.filePath);
-    const { exists, tree, stats } = readTreeViewFile(meta.filePath);
+    let { exists, tree, stats } = readTreeViewFile(meta.filePath);
+    if (
+      exists &&
+      tree &&
+      stats &&
+      stats.running > 0 &&
+      !engine.hasRunningNodeForTreeFile(meta.filePath)
+    ) {
+      const settled = settleRunningTreeViewNodes(meta.filePath);
+      if (settled.changed && settled.tree && settled.stats) {
+        tree = settled.tree;
+        stats = settled.stats;
+        broadcast({
+          type: 'tree:updated',
+          payload: {
+            filePath: meta.filePath,
+            tree,
+            stats,
+          },
+        });
+      }
+    }
     const syncSupported = Boolean(meta.manifest?.treeViewSyncCommand?.trim());
     return c.json({
       filePath: meta.filePath,
@@ -2753,6 +3255,18 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         });
 
         const url = `http://${host}:${info.port}`;
+        boundServerUrl = url;
+        const serverInfoPath = getServerInfoFile();
+        try {
+          ensureDir(path.dirname(serverInfoPath));
+          fs.writeFileSync(
+            serverInfoPath,
+            `${JSON.stringify({ url, host, port: info.port, pid: process.pid, startedAt: new Date().toISOString() }, null, 2)}\n`,
+            'utf-8'
+          );
+        } catch {
+          // ignore server info write failure
+        }
         let closingPromise: Promise<void> | null = null;
         resolve({
           url,
@@ -2763,11 +3277,26 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           templates,
           runs,
           toolRuns,
+          supervisors,
           close: () => {
             if (closingPromise) return closingPromise;
             closingPromise = (async () => {
               closeAllTreeWatchers();
+              await supervisors.stopAll();
               await engine.stopAll();
+              try {
+                if (fs.existsSync(serverInfoPath)) {
+                  const raw = JSON.parse(fs.readFileSync(serverInfoPath, 'utf-8')) as {
+                    pid?: number;
+                    url?: string;
+                  };
+                  if (raw.pid === process.pid && raw.url === url) {
+                    fs.unlinkSync(serverInfoPath);
+                  }
+                }
+              } catch {
+                // ignore server info cleanup failure
+              }
               for (const ws of sockets) {
                 ws.terminate();
               }

@@ -31,6 +31,10 @@ export function getUploadsDir(): string {
   return path.join(getTmindHome(), 'uploads');
 }
 
+export function getServerInfoFile(): string {
+  return path.join(getTmindHome(), 'server.json');
+}
+
 export function ensureDir(dirPath: string): void {
   fs.mkdirSync(dirPath, { recursive: true });
 }

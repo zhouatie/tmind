@@ -980,11 +980,9 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
     prevIsNodeRunningRef.current = isNodeRunning;
     if (wasRunning && !isNodeRunning) {
       setFollowUpPending(false);
-      if (pendingBeforeTreeRef.current) {
-        void loadTree().finally(() => {
-          pendingBeforeTreeRef.current = null;
-        });
-      }
+      void loadTree().finally(() => {
+        pendingBeforeTreeRef.current = null;
+      });
     }
   }, [isNodeRunning, loadTree]);
 

@@ -5,6 +5,8 @@
   "category": "工作区",
   "icon": "upload",
   "mode": "oneshot",
+  "capabilities": ["git-push", "remote-publish"],
+  "allowSupervisorContinue": false,
   "applicableParents": ["capability:cwd", "*"],
   "provides": {
     "cwd": "{{output.json.cwd}}",

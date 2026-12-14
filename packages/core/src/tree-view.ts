@@ -529,3 +529,157 @@ export function replaceTreeViewDocument(
     stats: computeTreeViewStats(normalized),
   };
 }
+
+function computeRollupStatus(
+  rawChildren: Record<string, unknown>[],
+  childStatuses: TreeViewNodeStatus[],
+  effectiveEnabled: boolean
+): TreeViewNodeStatus {
+  const enabledIndices: number[] = [];
+  for (let i = 0; i < rawChildren.length; i += 1) {
+    if (rawChildren[i]?.enabled !== false) {
+      enabledIndices.push(i);
+    }
+  }
+  if (!effectiveEnabled || enabledIndices.length === 0) {
+    return 'skipped';
+  }
+  if (childStatuses.includes('running')) {
+    return 'running';
+  }
+  if (childStatuses.includes('blocked')) {
+    return 'blocked';
+  }
+  if (childStatuses.includes('failed')) {
+    return 'failed';
+  }
+  const allPassedOrSkipped = enabledIndices.every(
+    (idx) => childStatuses[idx] === 'passed' || childStatuses[idx] === 'skipped'
+  );
+  const hasPassed = enabledIndices.some((idx) => childStatuses[idx] === 'passed');
+  if (allPassedOrSkipped && hasPassed) {
+    return 'passed';
+  }
+  return 'pending';
+}
+
+/**
+ * Settle any stale `running` nodes in a tree view file (e.g. after a process is
+ * interrupted or exits unexpectedly) by reverting them back to `pending` (or
+ * `skipped` when disabled), clearing `startedAt`, and recomputing ancestor rollups.
+ * No-op (does not write to disk) when no node is currently `running`.
+ */
+export function settleRunningTreeViewNodes(filePath: string): {
+  changed: boolean;
+  exists: boolean;
+  tree: TreeViewDocument | null;
+  stats: TreeViewStats | null;
+} {
+  if (!filePath || !fs.existsSync(filePath)) {
+    return { changed: false, exists: false, tree: null, stats: null };
+  }
+  let rawDoc: Record<string, unknown>;
+  try {
+    const rawText = fs.readFileSync(filePath, 'utf-8');
+    const parsed = JSON.parse(rawText);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      return { changed: false, exists: true, tree: null, stats: null };
+    }
+    rawDoc = parsed as Record<string, unknown>;
+  } catch {
+    return { changed: false, exists: true, tree: null, stats: null };
+  }
+
+  const rootRaw =
+    rawDoc.root && typeof rawDoc.root === 'object' && !Array.isArray(rawDoc.root)
+      ? (rawDoc.root as Record<string, unknown>)
+      : null;
+  if (!rootRaw) {
+    return { changed: false, exists: true, tree: null, stats: null };
+  }
+
+  let changed = false;
+
+  const walk = (
+    node: Record<string, unknown>,
+    ancestorEnabled: boolean
+  ): { status: TreeViewNodeStatus; subtreeChanged: boolean } => {
+    const effectiveEnabled = ancestorEnabled && node.enabled !== false;
+    const rawChildren = Array.isArray(node.children)
+      ? (node.children.filter(
+          (c): c is Record<string, unknown> => Boolean(c && typeof c === 'object' && !Array.isArray(c))
+        ))
+      : [];
+
+    const currentStatus = normalizeStatus(node.status);
+
+    if (rawChildren.length === 0) {
+      if (currentStatus === 'running') {
+        const nextStatus: TreeViewNodeStatus = effectiveEnabled ? 'pending' : 'skipped';
+        node.status = nextStatus;
+        if ('startedAt' in node) {
+          delete node.startedAt;
+        }
+        changed = true;
+        return { status: nextStatus, subtreeChanged: true };
+      }
+      return {
+        status: !effectiveEnabled ? 'skipped' : currentStatus,
+        subtreeChanged: false,
+      };
+    }
+
+    const childStatuses: TreeViewNodeStatus[] = [];
+    let anyChildChanged = false;
+    for (const child of rawChildren) {
+      const res = walk(child, effectiveEnabled);
+      childStatuses.push(res.status);
+      if (res.subtreeChanged) {
+        anyChildChanged = true;
+      }
+    }
+
+    if (currentStatus === 'running' || anyChildChanged) {
+      const nextStatus = computeRollupStatus(rawChildren, childStatuses, effectiveEnabled);
+      let nodeChanged = anyChildChanged;
+      if (node.status !== nextStatus) {
+        node.status = nextStatus;
+        nodeChanged = true;
+      }
+      if (nextStatus !== 'running' && 'startedAt' in node) {
+        delete node.startedAt;
+        nodeChanged = true;
+      }
+      if (nodeChanged) {
+        changed = true;
+      }
+      return { status: nextStatus, subtreeChanged: nodeChanged };
+    }
+
+    return {
+      status: !effectiveEnabled ? 'skipped' : currentStatus,
+      subtreeChanged: false,
+    };
+  };
+
+  walk(rootRaw, true);
+
+  if (changed) {
+    rawDoc.updatedAt = new Date().toISOString();
+    const tmpPath = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(tmpPath, `${JSON.stringify(rawDoc, null, 2)}\n`, 'utf-8');
+    fs.renameSync(tmpPath, filePath);
+  }
+
+  const normalized = normalizeTreeViewDocument(rawDoc);
+  if (!normalized) {
+    return { changed, exists: true, tree: null, stats: null };
+  }
+  return {
+    changed,
+    exists: true,
+    tree: normalized,
+    stats: computeTreeViewStats(normalized),
+  };
+}

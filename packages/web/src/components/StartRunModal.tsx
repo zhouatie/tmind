@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
-import type { ToolParamField } from '../types';
+import type { SupervisorConfig, ToolParamField } from '../types';
 import {
   formatConsumerSummary,
   type MissingNodeParamItem,
@@ -28,6 +28,7 @@ export interface StartRunModalProps {
     name?: string;
     inputs: Record<string, unknown>;
     paramOverridesByNode?: Record<string, Record<string, unknown>>;
+    supervisor?: Partial<SupervisorConfig>;
   }) => Promise<void>;
 }
 
@@ -45,6 +46,13 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
   onSubmit,
 }) => {
   const [runName, setRunName] = useState('');
+  const [superviseEnabled, setSuperviseEnabled] = useState(false);
+  const [supervisorGoal, setSupervisorGoal] = useState('');
+  const [showSupervisorAdvanced, setShowSupervisorAdvanced] = useState(false);
+  const [supervisorMaxInterventions, setSupervisorMaxInterventions] = useState('10');
+  const [supervisorMaxNodeRetries, setSupervisorMaxNodeRetries] = useState('3');
+  const [supervisorIdleSeconds, setSupervisorIdleSeconds] = useState('120');
+  const [supervisorAllowShell, setSupervisorAllowShell] = useState(true);
   const [values, setValues] = useState<Record<string, unknown>>(() => {
     const initial: Record<string, unknown> = {};
     for (const f of inputs) {
@@ -140,10 +148,31 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
     setSubmitting(true);
     setError(null);
     try {
+      const parsedMaxInterventions = Number.parseInt(supervisorMaxInterventions, 10);
+      const parsedMaxRetries = Number.parseInt(supervisorMaxNodeRetries, 10);
+      const parsedIdleSec = Number.parseInt(supervisorIdleSeconds, 10);
       await onSubmit({
         name: runName.trim() || undefined,
         inputs: values,
         ...(Object.keys(paramOverridesByNode).length > 0 ? { paramOverridesByNode } : {}),
+        ...(superviseEnabled
+          ? {
+              supervisor: {
+                enabled: true,
+                ...(supervisorGoal.trim() ? { goal: supervisorGoal.trim() } : {}),
+                ...(Number.isFinite(parsedMaxInterventions) && parsedMaxInterventions > 0
+                  ? { maxInterventions: parsedMaxInterventions }
+                  : {}),
+                ...(Number.isFinite(parsedMaxRetries) && parsedMaxRetries > 0
+                  ? { maxNodeRetries: parsedMaxRetries }
+                  : {}),
+                ...(Number.isFinite(parsedIdleSec) && parsedIdleSec >= 0
+                  ? { idleTimeoutMs: parsedIdleSec * 1000 }
+                  : {}),
+                allowShell: supervisorAllowShell,
+              },
+            }
+          : {}),
       });
       onCancel();
     } catch (err) {
@@ -358,6 +387,101 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
               autoFocus={totalFields === 0}
             />
           </div>
+
+          <div className="field-group">
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={superviseEnabled}
+                onChange={(e) => setSuperviseEnabled(e.target.checked)}
+              />
+              <span>启用监工</span>
+            </label>
+          </div>
+
+          {superviseEnabled && (
+            <>
+              <div className="field-group">
+                <div className="field-label-row">
+                  <label className="field-label" htmlFor="run-supervisor-goal">
+                    目标
+                  </label>
+                  <button
+                    type="button"
+                    className="link-inline-btn"
+                    onClick={() => setShowSupervisorAdvanced((v) => !v)}
+                  >
+                    {showSupervisorAdvanced ? '收起选项' : '更多选项'}
+                  </button>
+                </div>
+                <textarea
+                  id="run-supervisor-goal"
+                  className="text-area supervisor-goal-input"
+                  rows={2}
+                  value={supervisorGoal}
+                  placeholder="留空默认：全部节点成功且无失败用例"
+                  onChange={(e) => setSupervisorGoal(e.target.value)}
+                />
+              </div>
+
+              {showSupervisorAdvanced && (
+                <div className="supervisor-advanced-grid">
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="sup-max-interventions">
+                      最大介入次数
+                    </label>
+                    <input
+                      id="sup-max-interventions"
+                      type="number"
+                      min={1}
+                      max={50}
+                      className="text-input"
+                      value={supervisorMaxInterventions}
+                      onChange={(e) => setSupervisorMaxInterventions(e.target.value)}
+                    />
+                  </div>
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="sup-max-retries">
+                      单节点最大重试
+                    </label>
+                    <input
+                      id="sup-max-retries"
+                      type="number"
+                      min={1}
+                      max={20}
+                      className="text-input"
+                      value={supervisorMaxNodeRetries}
+                      onChange={(e) => setSupervisorMaxNodeRetries(e.target.value)}
+                    />
+                  </div>
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="sup-idle-sec">
+                      卡住判定（秒）
+                    </label>
+                    <input
+                      id="sup-idle-sec"
+                      type="number"
+                      min={0}
+                      max={3600}
+                      className="text-input"
+                      value={supervisorIdleSeconds}
+                      onChange={(e) => setSupervisorIdleSeconds(e.target.value)}
+                    />
+                  </div>
+                  <div className="field-group supervisor-advanced-check">
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={supervisorAllowShell}
+                        onChange={(e) => setSupervisorAllowShell(e.target.checked)}
+                      />
+                      <span>允许 Shell 修环境</span>
+                    </label>
+                  </div>
+                </div>
+              )}
+            </>
+          )}
 
           {error && <p className="error-text">{error}</p>}
 

@@ -5,6 +5,10 @@
   "category": "测试",
   "icon": "checklist",
   "mode": "oneshot",
+  "capabilities": ["ui-test", "automated-test"],
+  "timeouts": {
+    "idleMs": 120000
+  },
   "applicableParents": ["root", "*"],
   "consumes": ["agent-cli"],
   "configMeta": {

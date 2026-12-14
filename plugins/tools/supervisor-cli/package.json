@@ -1,0 +1,15 @@
+{
+  "name": "supervisor-cli",
+  "version": "0.1.0",
+  "description": "Event-driven universal pipeline supervisor CLI for tmind control plane (decoupled from specific workflow plugins).",
+  "type": "module",
+  "bin": {
+    "supervisor-cli": "./bin/supervisor-cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

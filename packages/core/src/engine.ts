@@ -17,12 +17,15 @@ import {
   resolveWorkflowInputs,
 } from './workflow-store.js';
 import { computeRunStatus, getRunDir } from './run-store.js';
+import { readTreeViewFile, settleRunningTreeViewNodes } from './tree-view.js';
 import type {
   CleanupBlockedNode,
   CleanupFailedNode,
   CleanupResult,
+  NodeIssuesEvent,
   NodeLogEvent,
   NodeRuntimeState,
+  NodeStalledEvent,
   RunWorkflowResult,
   ToolManifest,
   TreeFollowUpTarget,
@@ -226,10 +229,45 @@ export class ExecutionEngine extends EventEmitter {
   private readonly states = new Map<string, NodeRuntimeState>();
   private readonly children = new Map<string, ChildProcess>();
   private readonly activeMeta = new Map<string, ActiveNodeMeta>();
+  private readonly runTimeouts = new Map<string, { idleTimeoutMs?: number; maxDurationMs?: number }>();
 
   constructor(registry: ToolRegistry) {
     super();
     this.registry = registry;
+  }
+
+  setRunTimeouts(
+    workflowId: string,
+    runId: string,
+    timeouts: { idleTimeoutMs?: number; maxDurationMs?: number }
+  ): void {
+    const key = `${workflowId}:${normalizeRunId(runId)}`;
+    this.runTimeouts.set(key, {
+      ...(typeof timeouts.idleTimeoutMs === 'number' && timeouts.idleTimeoutMs > 0
+        ? { idleTimeoutMs: Math.floor(timeouts.idleTimeoutMs) }
+        : {}),
+      ...(typeof timeouts.maxDurationMs === 'number' && timeouts.maxDurationMs > 0
+        ? { maxDurationMs: Math.floor(timeouts.maxDurationMs) }
+        : {}),
+    });
+  }
+
+  clearRunTimeouts(workflowId: string, runId?: string): void {
+    this.runTimeouts.delete(`${workflowId}:${normalizeRunId(runId)}`);
+  }
+
+  private getEffectiveTimeouts(
+    workflowId: string,
+    runId: string,
+    manifest: ToolManifest
+  ): { idleTimeoutMs?: number; maxDurationMs?: number } {
+    const runOverride = this.runTimeouts.get(`${workflowId}:${normalizeRunId(runId)}`);
+    const idleTimeoutMs = runOverride?.idleTimeoutMs ?? manifest.timeouts?.idleMs;
+    const maxDurationMs = runOverride?.maxDurationMs ?? manifest.timeouts?.maxDurationMs;
+    return {
+      ...(idleTimeoutMs && idleTimeoutMs > 0 ? { idleTimeoutMs } : {}),
+      ...(maxDurationMs && maxDurationMs > 0 ? { maxDurationMs } : {}),
+    };
   }
 
   private resolveParentScope(
@@ -436,6 +474,71 @@ export class ExecutionEngine extends EventEmitter {
     return changed;
   }
 
+  hasRunningNodeForTreeFile(filePath: string): boolean {
+    if (!filePath || !filePath.trim()) return false;
+    const target = path.resolve(filePath.trim());
+    for (const key of this.children.keys()) {
+      const st = this.states.get(key);
+      if (st && st.status !== 'running' && st.status !== 'ready') {
+        continue;
+      }
+      const meta = this.activeMeta.get(key);
+      const candidates: Array<string | undefined> = [
+        st?.treeViewFile,
+        st?.resolvedContext?.treeViewFile,
+        meta?.baseContext?.treeViewFile,
+      ];
+      if (meta) {
+        const fileCtx = meta.contextFile ? readContextFile(meta.contextFile) : undefined;
+        if (fileCtx?.treeViewFile) {
+          candidates.push(fileCtx.treeViewFile);
+        }
+        const extracted = extractTreeViewFile(
+          meta.manifest,
+          meta.node,
+          meta.mergedParams,
+          meta.baseContext,
+          '',
+          fileCtx,
+          meta.inputs,
+          st?.resolvedContext
+        );
+        if (extracted) {
+          candidates.push(extracted);
+        }
+      }
+      for (const candidate of candidates) {
+        if (typeof candidate === 'string' && candidate.trim() && path.resolve(candidate.trim()) === target) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  private settleTreeViewIfIdle(...candidates: Array<string | undefined>): void {
+    const seen = new Set<string>();
+    for (const raw of candidates) {
+      if (typeof raw !== 'string' || !raw.trim()) continue;
+      const resolved = path.resolve(raw.trim());
+      if (seen.has(resolved)) continue;
+      seen.add(resolved);
+      if (this.hasRunningNodeForTreeFile(resolved)) continue;
+      try {
+        const res = settleRunningTreeViewNodes(resolved);
+        if (res.changed && res.tree && res.stats) {
+          this.emit('tree:updated', {
+            filePath: resolved,
+            tree: res.tree,
+            stats: res.stats,
+          });
+        }
+      } catch {
+        // Ignore tree settle errors during shutdown/exit
+      }
+    }
+  }
+
   async stopNode(workflowId: string, nodeId: string, runId?: string): Promise<void> {
     const normalized = normalizeRunId(runId);
     const key = stateKey(workflowId, normalized, nodeId);
@@ -474,6 +577,7 @@ export class ExecutionEngine extends EventEmitter {
     }
 
     // Re-check contextFile after process exits in case resource creation flushed just before termination
+    let settledTreeFile: string | undefined;
     if (meta) {
       const latest = this.states.get(key);
       if (latest && latest.status === 'stopped') {
@@ -481,8 +585,16 @@ export class ExecutionEngine extends EventEmitter {
         if (this.captureEarlyContext(meta, nextState)) {
           this.emitState(nextState);
         }
+        settledTreeFile = nextState.treeViewFile || nextState.resolvedContext?.treeViewFile;
       }
     }
+
+    this.settleTreeViewIfIdle(
+      settledTreeFile,
+      current?.treeViewFile,
+      current?.resolvedContext?.treeViewFile,
+      meta?.baseContext?.treeViewFile
+    );
   }
 
   async stopRun(workflowId: string, runId?: string): Promise<void> {
@@ -591,14 +703,14 @@ export class ExecutionEngine extends EventEmitter {
       return missingState;
     }
 
-    if (manifest.mode === 'config') {
+    if (manifest.mode === 'config' || manifest.mode === 'supervisor') {
       const nonExecutableState: NodeRuntimeState = {
         workflowId: doc.id,
         ...(publicRunId ? { runId: publicRunId } : {}),
         nodeId: node.id,
         status: 'failed',
         output: '',
-        error: `Tool "${manifest.id}" is configuration-only and cannot run as a workflow node.`,
+        error: `Tool "${manifest.id}" (${manifest.mode}) cannot run as a workflow node.`,
         startedAt: new Date().toISOString(),
         endedAt: new Date().toISOString(),
         exitCode: 1,
@@ -606,6 +718,8 @@ export class ExecutionEngine extends EventEmitter {
       this.emitState(nonExecutableState);
       return nonExecutableState;
     }
+
+    const prevAttemptCount = this.getNodeState(doc.id, node.id, runId)?.attemptCount ?? 0;
 
     // Stop any previous active run on this node in this run scope
     await this.stopNode(doc.id, node.id, runId);
@@ -725,6 +839,7 @@ export class ExecutionEngine extends EventEmitter {
       initialOutput: '',
       initialResolvedTitle,
       initialTreeViewFile,
+      attemptCount: prevAttemptCount + 1,
     });
   }
 
@@ -922,6 +1037,7 @@ export class ExecutionEngine extends EventEmitter {
       inputEnv: input,
       targetTreeNode,
       isFollowUp: true,
+      attemptCount: (prevState?.attemptCount ?? 0) + 1,
     });
 
     if (outcome.status === 'success') {
@@ -976,6 +1092,7 @@ export class ExecutionEngine extends EventEmitter {
     inputEnv?: string;
     targetTreeNode?: TreeFollowUpTarget;
     isFollowUp?: boolean;
+    attemptCount?: number;
   }): Promise<NodeRuntimeState> {
     const {
       doc,
@@ -1000,6 +1117,7 @@ export class ExecutionEngine extends EventEmitter {
       inputEnv,
       targetTreeNode,
       isFollowUp,
+      attemptCount,
     } = opts;
 
     const publicRunId = runId === DEFAULT_RUN_ID ? undefined : runId;
@@ -1014,6 +1132,7 @@ export class ExecutionEngine extends EventEmitter {
       command,
       cwd,
       startedAt: new Date().toISOString(),
+      ...(attemptCount && attemptCount > 0 ? { attemptCount } : {}),
       output: initialOutput,
       outputFile,
       logFile,
@@ -1070,7 +1189,12 @@ export class ExecutionEngine extends EventEmitter {
       let readyBuffer = '';
       let readyTimer: NodeJS.Timeout | undefined;
       let contextPollTimer: NodeJS.Timeout | undefined;
+      let stallCheckTimer: NodeJS.Timeout | undefined;
       let lastContextMtimeMs = 0;
+      let lastTreeMtimeMs = 0;
+      const startedAtMs = Date.now();
+      let lastActivityAtMs = startedAtMs;
+      let stallNotified = false;
       let stdoutText = '';
       const MAX_STDOUT_CHARS = 512_000;
       const MAX_READY_BUFFER_CHARS = 4096;
@@ -1091,17 +1215,52 @@ export class ExecutionEngine extends EventEmitter {
         }
       };
 
+      const clearStallCheckTimer = () => {
+        if (stallCheckTimer) {
+          clearInterval(stallCheckTimer);
+          stallCheckTimer = undefined;
+        }
+      };
+
+      const markActivity = () => {
+        lastActivityAtMs = Date.now();
+        if (stallNotified || state.stalledAt) {
+          stallNotified = false;
+          state.stalledAt = undefined;
+        }
+      };
+
       const syncLiveContextIfChanged = (): boolean => {
         if (this.children.get(key) !== child) return false;
+        let changed = false;
         try {
-          if (!fs.existsSync(contextFile)) return false;
-          const mtimeMs = fs.statSync(contextFile).mtimeMs;
-          if (mtimeMs === lastContextMtimeMs) return false;
-          lastContextMtimeMs = mtimeMs;
+          if (fs.existsSync(contextFile)) {
+            const mtimeMs = fs.statSync(contextFile).mtimeMs;
+            if (mtimeMs !== lastContextMtimeMs) {
+              lastContextMtimeMs = mtimeMs;
+              markActivity();
+              changed = this.captureEarlyContext(nodeMeta, state);
+            }
+          }
         } catch {
-          return false;
+          // ignore
         }
-        return this.captureEarlyContext(nodeMeta, state);
+        const treeFileCandidate =
+          state.treeViewFile || state.resolvedContext?.treeViewFile || baseContext.treeViewFile;
+        if (treeFileCandidate) {
+          try {
+            if (fs.existsSync(treeFileCandidate)) {
+              const mtimeMs = fs.statSync(treeFileCandidate).mtimeMs;
+              if (lastTreeMtimeMs > 0 && mtimeMs !== lastTreeMtimeMs) {
+                markActivity();
+              }
+              lastTreeMtimeMs = mtimeMs;
+            }
+          } catch {
+            // ignore
+          }
+        }
+        return changed;
       };
 
       contextPollTimer = setInterval(() => {
@@ -1110,6 +1269,49 @@ export class ExecutionEngine extends EventEmitter {
         }
       }, 500);
       contextPollTimer.unref?.();
+
+      stallCheckTimer = setInterval(() => {
+        if (this.children.get(key) !== child) {
+          clearStallCheckTimer();
+          return;
+        }
+        if (state.status !== 'running' || (isDaemon && daemonReady)) {
+          return;
+        }
+        const { idleTimeoutMs, maxDurationMs } = this.getEffectiveTimeouts(
+          doc.id,
+          runId,
+          manifest
+        );
+        if (!idleTimeoutMs && !maxDurationMs) {
+          return;
+        }
+        const nowMs = Date.now();
+        const idleMs = nowMs - lastActivityAtMs;
+        const elapsedMs = nowMs - startedAtMs;
+        let reason: 'idle' | 'max_duration' | null = null;
+        if (maxDurationMs && elapsedMs >= maxDurationMs) {
+          reason = 'max_duration';
+        } else if (idleTimeoutMs && idleMs >= idleTimeoutMs) {
+          reason = 'idle';
+        }
+        if (reason && !stallNotified) {
+          stallNotified = true;
+          state.stalledAt = new Date(nowMs).toISOString();
+          this.emitState({ ...state });
+          const stalledEvent: NodeStalledEvent = {
+            workflowId: doc.id,
+            ...(publicRunId ? { runId: publicRunId } : {}),
+            nodeId: node.id,
+            reason,
+            idleMs,
+            elapsedMs,
+            state: { ...state },
+          };
+          this.emit('node:stalled', stalledEvent);
+        }
+      }, 1000);
+      stallCheckTimer.unref?.();
 
       const applyRuntimeProvides = () => {
         const fileContext = readContextFile(contextFile);
@@ -1184,6 +1386,8 @@ export class ExecutionEngine extends EventEmitter {
         if (this.children.get(key) !== child || state.status !== 'running') return;
         daemonReady = true;
         clearReadyTimer();
+        clearStallCheckTimer();
+        state.stalledAt = undefined;
         applyRuntimeProvides();
         state.status = 'ready';
         this.emitState({ ...state });
@@ -1201,6 +1405,7 @@ export class ExecutionEngine extends EventEmitter {
 
       const appendOutput = (stream: 'stdout' | 'stderr', buf: Buffer) => {
         if (this.children.get(key) !== child) return;
+        markActivity();
         const chunk = buf.toString('utf-8');
         if (stream === 'stdout') {
           fs.appendFileSync(outputFile, chunk, 'utf-8');
@@ -1238,12 +1443,21 @@ export class ExecutionEngine extends EventEmitter {
       child.on('error', (err) => {
         clearReadyTimer();
         clearContextPollTimer();
+        clearStallCheckTimer();
+        state.stalledAt = undefined;
         const isCurrentChild = this.children.get(key) === child;
         if (isCurrentChild) {
           this.children.delete(key);
           this.activeMeta.delete(key);
         } else {
           const latest = this.states.get(key);
+          this.settleTreeViewIfIdle(
+            latest?.treeViewFile,
+            latest?.resolvedContext?.treeViewFile,
+            state.treeViewFile,
+            state.resolvedContext?.treeViewFile,
+            baseContext.treeViewFile
+          );
           settle(
             latest && latest.status === 'stopped'
               ? latest
@@ -1262,18 +1476,32 @@ export class ExecutionEngine extends EventEmitter {
         state.endedAt = new Date().toISOString();
         state.exitCode = 1;
         this.emitState({ ...state });
+        this.settleTreeViewIfIdle(
+          state.treeViewFile,
+          state.resolvedContext?.treeViewFile,
+          baseContext.treeViewFile
+        );
         settle({ ...state });
       });
 
       child.on('close', (code) => {
         clearReadyTimer();
         clearContextPollTimer();
+        clearStallCheckTimer();
+        state.stalledAt = undefined;
         const isCurrentChild = this.children.get(key) === child;
         if (isCurrentChild) {
           this.children.delete(key);
           this.activeMeta.delete(key);
         } else {
           const latest = this.states.get(key);
+          this.settleTreeViewIfIdle(
+            latest?.treeViewFile,
+            latest?.resolvedContext?.treeViewFile,
+            state.treeViewFile,
+            state.resolvedContext?.treeViewFile,
+            baseContext.treeViewFile
+          );
           settle(
             latest && latest.status === 'stopped'
               ? latest
@@ -1329,6 +1557,37 @@ export class ExecutionEngine extends EventEmitter {
           }
         }
         this.emitState({ ...state });
+        this.settleTreeViewIfIdle(
+          state.treeViewFile,
+          state.resolvedContext?.treeViewFile,
+          baseContext.treeViewFile
+        );
+        if (state.status === 'success') {
+          const resolvedTreeFile =
+            state.treeViewFile || state.resolvedContext?.treeViewFile || baseContext.treeViewFile;
+          if (resolvedTreeFile) {
+            try {
+              const treeRead = readTreeViewFile(resolvedTreeFile);
+              if (
+                treeRead.exists &&
+                treeRead.stats &&
+                (treeRead.stats.failed > 0 || treeRead.stats.blocked > 0)
+              ) {
+                const issuesEvent: NodeIssuesEvent = {
+                  workflowId: doc.id,
+                  ...(publicRunId ? { runId: publicRunId } : {}),
+                  nodeId: node.id,
+                  issueType: 'tree_failures',
+                  stats: treeRead.stats,
+                  state: { ...state },
+                };
+                this.emit('node:issues', issuesEvent);
+              }
+            } catch {
+              // ignore unreadable tree file
+            }
+          }
+        }
         settle({ ...state });
       });
     });

@@ -5,6 +5,9 @@ import type {
   GlobalRunItem,
   InstalledTool,
   NodeRuntimeState,
+  SupervisorConfig,
+  SupervisorEvent,
+  SupervisorRuntimeState,
   TemplateDocument,
   ToolParamField,
   ToolParamOption,
@@ -438,12 +441,60 @@ export const api = {
       paramOverridesByNode?: Record<string, Record<string, unknown>>;
       fromNodeId?: string;
       start?: boolean;
+      supervisor?: Partial<SupervisorConfig>;
     } = {}
   ): Promise<{ run: WorkflowRun }> {
     return request(`/api/workflows/${encodeURIComponent(workflowId)}/runs`, {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+  getRunSupervisor(
+    workflowId: string,
+    runId: string
+  ): Promise<{
+    state: SupervisorRuntimeState | null;
+    active: boolean;
+    events: SupervisorEvent[];
+  }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/supervisor`
+    );
+  },
+  startRunSupervisor(
+    workflowId: string,
+    runId: string,
+    payload: Partial<SupervisorConfig> & { resetBudget?: boolean } = {}
+  ): Promise<{ ok: boolean; state: SupervisorRuntimeState }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/supervisor/start`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+  stopRunSupervisor(
+    workflowId: string,
+    runId: string
+  ): Promise<{ ok: boolean; state: SupervisorRuntimeState | null }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/supervisor/stop`,
+      { method: 'POST' }
+    );
+  },
+  sendRunSupervisorGuidance(
+    workflowId: string,
+    runId: string,
+    message: string
+  ): Promise<{ ok: boolean; state: SupervisorRuntimeState; event: SupervisorEvent }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/supervisor/guidance`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ message }),
+      }
+    );
   },
   getRun(workflowId: string, runId: string): Promise<{ run: WorkflowRun }> {
     return request(

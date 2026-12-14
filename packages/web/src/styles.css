@@ -5082,3 +5082,232 @@ button {
   padding: 0 8px;
   font-size: 13px;
 }
+
+/* Supervisor */
+.mind-node.is-supervisor-active {
+  box-shadow: 0 0 0 2px rgba(0, 113, 227, 0.28);
+  border-color: var(--accent, #0071e3);
+}
+
+.mind-node-attempts {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary, #6a6a6a);
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.supervisor-topbar-btn.is-active {
+  color: var(--accent, #0071e3);
+}
+
+.supervisor-topbar-btn.is-escalated {
+  color: #c93b2b;
+}
+
+.link-inline-btn {
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--accent, #0071e3);
+  cursor: pointer;
+}
+
+.link-inline-btn:hover {
+  opacity: 0.8;
+}
+
+.supervisor-goal-input {
+  min-height: 56px;
+  resize: vertical;
+}
+
+.supervisor-advanced-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.supervisor-advanced-check {
+  justify-content: flex-end;
+  padding-bottom: 4px;
+}
+
+.supervisor-drawer {
+  display: flex;
+  flex-direction: column;
+}
+
+.supervisor-meta-bar {
+  padding: 12px 16px;
+  border-bottom: 1px solid rgba(24, 24, 24, 0.06);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  font-size: 12px;
+  color: var(--text-secondary, #6a6a6a);
+}
+
+.supervisor-meta-item {
+  font-variant-numeric: tabular-nums;
+}
+
+.supervisor-meta-sep {
+  opacity: 0.45;
+}
+
+.supervisor-goal-row {
+  flex-basis: 100%;
+  margin-top: 4px;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--text-primary, #181818);
+  word-break: break-word;
+}
+
+.supervisor-escalation-note {
+  flex-basis: 100%;
+  margin-top: 4px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #c93b2b;
+  word-break: break-word;
+}
+
+.supervisor-attach-form {
+  padding: 16px;
+  border-bottom: 1px solid rgba(24, 24, 24, 0.06);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.supervisor-attach-btn {
+  align-self: flex-start;
+}
+
+.supervisor-drawer-error {
+  margin: 8px 16px 0;
+}
+
+.supervisor-timeline {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.supervisor-empty {
+  padding: 24px 0;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-secondary, #6a6a6a);
+}
+
+.supervisor-event-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid rgba(24, 24, 24, 0.05);
+}
+
+.supervisor-event-item:last-child {
+  border-bottom: none;
+  padding-bottom: 0;
+}
+
+.supervisor-event-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-secondary, #6a6a6a);
+}
+
+.supervisor-event-time {
+  font-variant-numeric: tabular-nums;
+}
+
+.supervisor-event-tag {
+  font-weight: 500;
+  color: var(--text-primary, #181818);
+}
+
+.supervisor-event-item.is-action .supervisor-event-tag,
+.supervisor-event-item.is-user .supervisor-event-tag {
+  color: var(--accent, #0071e3);
+}
+
+.supervisor-event-item.is-escalate .supervisor-event-tag,
+.supervisor-event-item.is-error .supervisor-event-tag {
+  color: #c93b2b;
+}
+
+.supervisor-node-link {
+  margin-left: auto;
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 12px;
+  color: var(--accent, #0071e3);
+  cursor: pointer;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.supervisor-node-link:hover {
+  text-decoration: underline;
+}
+
+.supervisor-event-summary {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-primary, #181818);
+  word-break: break-word;
+}
+
+.supervisor-detail-toggle {
+  align-self: flex-start;
+  border: none;
+  background: transparent;
+  padding: 0;
+  font-size: 12px;
+  color: var(--text-secondary, #6a6a6a);
+  cursor: pointer;
+}
+
+.supervisor-detail-toggle:hover {
+  color: var(--text-primary, #181818);
+}
+
+.supervisor-event-detail {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-muted, #f5f5f7);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-primary, #181818);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.supervisor-composer {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 12px 16px;
+  border-top: 1px solid rgba(24, 24, 24, 0.06);
+}
