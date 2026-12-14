@@ -1,0 +1,15 @@
+{
+  "name": "smoke-testcase-cli",
+  "version": "0.1.0",
+  "description": "Generate, reuse, and refine local hierarchical smoke test case trees (treeViewFile) via agent-cli without remote sync.",
+  "type": "module",
+  "bin": {
+    "smoke-testcase-cli": "./bin/smoke-testcase-cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

@@ -1,0 +1,275 @@
+{
+  "id": "smoke-testcase",
+  "name": "冒烟测试用例",
+  "description": "结合工作区代码改动、规格文档与上游输出，通过统一 Agent 生成本地分层冒烟测试用例树（入口 → 场景 → 步骤 → 断言），支持导图交互编辑与对话增量更新，不依赖远程同步",
+  "category": "测试",
+  "icon": "hierarchy",
+  "mode": "oneshot",
+  "capabilities": ["testcase", "smoke-test"],
+  "applicableParents": ["root", "*"],
+  "provides": {
+    "cwd": "{{output.json.cwd}}",
+    "treeViewFile": "{{output.json.treeViewFile}}",
+    "testcaseTreeFile": "{{output.json.testcaseTreeFile}}",
+    "smokeName": "{{output.json.name}}",
+    "aiThreadId": "{{output.json.aiThreadId}}",
+    "aiProvider": "{{output.json.aiProvider}}"
+  },
+  "treeViewFile": "{{output.json.treeViewFile || context.treeViewFile}}",
+  "treeViewEditable": true,
+  "titleTemplate": "{{output.json.summary || params.name || '冒烟测试用例'}}",
+  "params": [
+    {
+      "key": "mode",
+      "label": "生成模式",
+      "type": "select",
+      "required": false,
+      "default": "ai",
+      "options": [
+        {
+          "label": "AI 生成冒烟用例树",
+          "value": "ai"
+        },
+        {
+          "label": "复用本地已有用例树",
+          "value": "reuse"
+        }
+      ]
+    },
+    {
+      "key": "name",
+      "label": "功能 / 工具名称",
+      "type": "text",
+      "required": false,
+      "placeholder": "留空默认取工作区目录名，用于导图标题与本地文件名"
+    },
+    {
+      "key": "targetType",
+      "label": "目标形态",
+      "type": "select",
+      "required": false,
+      "default": "auto",
+      "visibleWhen": {
+        "field": "mode",
+        "equals": "ai"
+      },
+      "options": [
+        {
+          "label": "自动识别（根据项目与改动上下文）",
+          "value": "auto"
+        },
+        {
+          "label": "Web / 前端页面",
+          "value": "web"
+        },
+        {
+          "label": "桌面应用（Electron / Native）",
+          "value": "desktop"
+        },
+        {
+          "label": "移动端 App（iOS / Android）",
+          "value": "mobile"
+        },
+        {
+          "label": "CLI 命令行 / 本地工具",
+          "value": "cli"
+        },
+        {
+          "label": "后端服务 / API",
+          "value": "api"
+        }
+      ]
+    },
+    {
+      "key": "prompt",
+      "label": "补充测试重点（可选）",
+      "type": "textarea",
+      "required": false,
+      "placeholder": "可选：补充入口路径、核心流程、关键边界条件或测试数据",
+      "visibleWhen": {
+        "field": "mode",
+        "equals": "ai"
+      }
+    },
+    {
+      "key": "specFile",
+      "label": "需求 / 规格文档",
+      "type": "file",
+      "required": false,
+      "placeholder": "可选：指定 PRD / 设计文档路径（留空自动参考工作区 README/PRD 与 Git 改动）",
+      "advanced": true,
+      "visibleWhen": {
+        "field": "mode",
+        "equals": "ai"
+      }
+    },
+    {
+      "key": "treeFile",
+      "label": "用例树文件路径",
+      "type": "file",
+      "required": false,
+      "placeholder": "留空默认 <cwd>/.tmind-testcases/<名称>.tree.json（reuse 模式可指定已有文件）",
+      "advanced": true
+    },
+    {
+      "key": "resetStatus",
+      "label": "复用时重置所有步骤为待执行",
+      "type": "boolean",
+      "required": false,
+      "default": false,
+      "advanced": true,
+      "visibleWhen": {
+        "field": "mode",
+        "equals": "reuse"
+      }
+    },
+    {
+      "key": "aiProvider",
+      "label": "AI 生成后端",
+      "type": "select",
+      "required": false,
+      "default": "agent",
+      "advanced": true,
+      "visibleWhen": {
+        "field": "mode",
+        "equals": "ai"
+      },
+      "options": [
+        {
+          "label": "统一 Agent（跟随全局设置）",
+          "value": "agent"
+        },
+        {
+          "label": "T3 Code（经由 agent-cli）",
+          "value": "t3"
+        },
+        {
+          "label": "Claude Code（经由 agent-cli）",
+          "value": "claude"
+        },
+        {
+          "label": "Codex（经由 agent-cli）",
+          "value": "codex"
+        },
+        {
+          "label": "自定义命令",
+          "value": "custom"
+        },
+        {
+          "label": "直接转换上游用例（不调用 AI）",
+          "value": "none"
+        }
+      ]
+    },
+    {
+      "key": "aiProfile",
+      "label": "模型档位",
+      "type": "select",
+      "required": false,
+      "default": "",
+      "advanced": true,
+      "optionsCommand": "agent-cli profiles --format options --caller smoke-testcase",
+      "options": [
+        {
+          "label": "默认（balanced）",
+          "value": ""
+        },
+        {
+          "label": "均衡（balanced）",
+          "value": "balanced"
+        },
+        {
+          "label": "强推理（coding）",
+          "value": "coding"
+        },
+        {
+          "label": "轻量快速（fast）",
+          "value": "fast"
+        }
+      ],
+      "visibleWhen": [
+        {
+          "field": "mode",
+          "equals": "ai"
+        },
+        {
+          "field": "aiProvider",
+          "notIn": ["none", "custom"]
+        }
+      ]
+    },
+    {
+      "key": "aiModel",
+      "label": "指定模型",
+      "type": "select",
+      "required": false,
+      "default": "",
+      "advanced": true,
+      "optionsCommand": "agent-cli models --format options --include-empty",
+      "options": [
+        {
+          "label": "跟随档位默认",
+          "value": ""
+        }
+      ],
+      "visibleWhen": [
+        {
+          "field": "mode",
+          "equals": "ai"
+        },
+        {
+          "field": "aiProvider",
+          "notIn": ["none", "custom"]
+        }
+      ]
+    },
+    {
+      "key": "aiCmd",
+      "label": "自定义 AI 命令",
+      "type": "text",
+      "required": true,
+      "placeholder": "stdin 传入提示词，stdout 输出合法冒烟用例树 JSON",
+      "advanced": true,
+      "visibleWhen": [
+        {
+          "field": "mode",
+          "equals": "ai"
+        },
+        {
+          "field": "aiProvider",
+          "equals": "custom"
+        }
+      ]
+    },
+    {
+      "key": "cwd",
+      "label": "工作目录",
+      "type": "directory",
+      "required": false,
+      "placeholder": "留空继承上游 cwd",
+      "advanced": true
+    },
+    {
+      "key": "dryRun",
+      "label": "仅预演（不调用 AI、不写入文件）",
+      "type": "boolean",
+      "required": false,
+      "default": false,
+      "advanced": true
+    }
+  ],
+  "command": "WORK_DIR={{shell:params.cwd || shell:context.cwd}}; [ -n \"$WORK_DIR\" ] || WORK_DIR=\"$PWD\"; MODE={{shell:params.mode}}; [ -n \"$MODE\" ] || MODE=ai; set -- generate --cwd \"$WORK_DIR\" --mode \"$MODE\"; if [ -n {{shell:params.name}} ]; then set -- \"$@\" --name {{shell:params.name}}; fi; if [ -n {{shell:params.targetType}} ]; then set -- \"$@\" --target-type {{shell:params.targetType}}; fi; if [ -n {{shell:params.specFile}} ]; then set -- \"$@\" --spec-file {{shell:params.specFile}}; fi; TREE_FILE={{shell:params.treeFile || shell:context.treeViewFile}}; if [ -n \"$TREE_FILE\" ]; then set -- \"$@\" --tree-file \"$TREE_FILE\"; fi; if [ -n {{shell:params.prompt}} ]; then set -- \"$@\" --prompt {{shell:params.prompt}}; fi; if [ -s {{shell:parent.outputFile}} ]; then set -- \"$@\" --parent-output-file {{shell:parent.outputFile}}; fi; if [ -n {{shell:params.aiProvider}} ]; then set -- \"$@\" --ai-provider {{shell:params.aiProvider}}; fi; if [ -n {{shell:params.aiProfile}} ] && [ {{shell:params.aiProvider}} != \"none\" ] && [ {{shell:params.aiProvider}} != \"custom\" ]; then set -- \"$@\" --ai-profile {{shell:params.aiProfile}}; fi; if [ -n {{shell:params.aiModel}} ] && [ {{shell:params.aiProvider}} != \"none\" ] && [ {{shell:params.aiProvider}} != \"custom\" ]; then set -- \"$@\" --ai-model {{shell:params.aiModel}}; fi; if [ {{shell:params.aiProvider}} = \"custom\" ] && [ -n {{shell:params.aiCmd}} ]; then set -- \"$@\" --ai-cmd {{shell:params.aiCmd}}; fi; if [ {{shell:params.resetStatus}} = \"true\" ]; then set -- \"$@\" --reset-status; fi; if [ {{shell:params.dryRun}} = \"true\" ]; then set -- \"$@\" --dry-run; fi; smoke-testcase-cli \"$@\"",
+  "followUp": {
+    "placeholder": "输入指令更新冒烟用例（支持选中分支局部修改、粘贴截图，⌘K 聚焦）…",
+    "requiresContext": ["treeViewFile"],
+    "command": "WORK_DIR={{shell:params.cwd || shell:context.cwd}}; [ -n \"$WORK_DIR\" ] || WORK_DIR=\"$PWD\"; set -- refine --cwd \"$WORK_DIR\" --tree-file {{shell:context.treeViewFile}} --message {{shell:input}}; if [ -n {{shell:params.name}} ]; then set -- \"$@\" --name {{shell:params.name}}; fi; if [ -n {{shell:params.targetType}} ]; then set -- \"$@\" --target-type {{shell:params.targetType}}; fi; if [ -n {{shell:params.specFile}} ]; then set -- \"$@\" --spec-file {{shell:params.specFile}}; fi; PROVIDER={{shell:params.aiProvider || shell:context.aiProvider}}; if [ -n \"$PROVIDER\" ] && [ \"$PROVIDER\" != \"none\" ]; then set -- \"$@\" --ai-provider \"$PROVIDER\"; fi; if [ -n {{shell:params.aiProfile}} ] && [ \"$PROVIDER\" != \"custom\" ]; then set -- \"$@\" --ai-profile {{shell:params.aiProfile}}; fi; if [ -n {{shell:params.aiModel}} ] && [ \"$PROVIDER\" != \"custom\" ]; then set -- \"$@\" --ai-model {{shell:params.aiModel}}; fi; if [ \"$PROVIDER\" = \"custom\" ] && [ -n {{shell:params.aiCmd}} ]; then set -- \"$@\" --ai-cmd {{shell:params.aiCmd}}; fi; if [ -n {{shell:context.aiThreadId}} ]; then set -- \"$@\" --ai-thread-id {{shell:context.aiThreadId}}; fi; if [ -n {{shell:tree.nodeId}} ]; then set -- \"$@\" --target-node-id {{shell:tree.nodeId}}; fi; if [ -n {{shell:tree.nodeTitle}} ]; then set -- \"$@\" --target-node-title {{shell:tree.nodeTitle}}; fi; if [ -n {{shell:tree.nodePath}} ]; then set -- \"$@\" --target-node-path {{shell:tree.nodePath}}; fi; smoke-testcase-cli \"$@\""
+  },
+  "checkCommand": "which smoke-testcase-cli",
+  "installCommand": "if [ -d ./plugins/tools/smoke-testcase ]; then npm install -g ./plugins/tools/smoke-testcase && (which agent-cli >/dev/null 2>&1 || [ ! -d ./plugins/tools/agent-cli ] || npm install -g ./plugins/tools/agent-cli); else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/smoke-testcase ./plugins/tools/agent-cli' >&2; exit 1; fi",
+  "consumes": ["agent-cli"],
+  "configMeta": {
+    "agent-cli": {
+      "defaultProfile": "balanced"
+    }
+  }
+}
