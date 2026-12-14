@@ -4,6 +4,7 @@ import {
   getCopyShortcutLabel,
   getCutShortcutLabel,
   getDeleteShortcutLabel,
+  getExecuteShortcutLabel,
   getNewRunShortcutLabel,
   getPasteShortcutLabel,
   getToggleCollapseShortcutLabel,
@@ -18,12 +19,15 @@ type MenuItem =
   | { kind: 'edit-memo'; id: string }
   | { kind: 'edit-inputs'; id: string }
   | { kind: 'start-run'; id: string }
+  | { kind: 'run-scope'; id: string }
+  | { kind: 'start-scoped-run'; id: string }
   | { kind: 'continue'; id: string }
   | { kind: 'external'; id: string }
   | { kind: 'edit'; id: string }
   | { kind: 'stop'; id: string }
   | { kind: 'run'; id: string }
   | { kind: 'toggle-pause'; id: string }
+  | { kind: 'toggle-manual'; id: string }
   | { kind: 'copy'; id: string }
   | { kind: 'cut'; id: string }
   | { kind: 'paste'; id: string }
@@ -43,6 +47,8 @@ export interface ContextMenuProps {
   canPaste?: boolean;
   isMultiSelect?: boolean;
   multiSelectToolCount?: number;
+  multiSelectAllManual?: boolean;
+  isRunMode?: boolean;
   onAddChild?: (node: WorkflowNode) => void;
   onToggleCollapse?: (nodeId: string) => void;
   onRenameWorkflow?: () => void;
@@ -50,10 +56,14 @@ export interface ContextMenuProps {
   onEditNode?: (node: WorkflowNode) => void;
   onEditInputs?: () => void;
   onStartRun?: () => void;
+  onRunScope?: (nodeId?: string) => void;
+  onStartScopedRun?: (nodeId?: string) => void;
+  onPreviewScope?: (nodeId?: string | null) => void;
   onRunNode: (nodeId: string) => void;
   onContinueNode?: (nodeId: string) => void;
   onStopNode: (nodeId: string) => void;
   onTogglePauseAfter?: (node: WorkflowNode) => void;
+  onToggleManualOnly?: (node?: WorkflowNode) => void;
   onOpenExternal?: (url: string) => void;
   onCopyNodes?: () => void;
   onCutNodes?: () => void;
@@ -77,6 +87,8 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   canPaste = false,
   isMultiSelect = false,
   multiSelectToolCount = 0,
+  multiSelectAllManual = false,
+  isRunMode = false,
   onAddChild,
   onToggleCollapse,
   onRenameWorkflow,
@@ -84,10 +96,14 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   onEditNode,
   onEditInputs,
   onStartRun,
+  onRunScope,
+  onStartScopedRun,
+  onPreviewScope,
   onRunNode,
   onContinueNode,
   onStopNode,
   onTogglePauseAfter,
+  onToggleManualOnly,
   onOpenExternal,
   onCopyNodes,
   onCutNodes,
@@ -103,6 +119,11 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     const list: MenuItem[] = [];
     if (isMultiSelect) {
       if (multiSelectToolCount > 0) {
+        if (onRunScope) list.push({ kind: 'run-scope', id: 'run-scope' });
+        if (isRunMode && onStartScopedRun) {
+          list.push({ kind: 'start-scoped-run', id: 'start-scoped-run' });
+        }
+        if (onToggleManualOnly) list.push({ kind: 'toggle-manual', id: 'toggle-manual' });
         if (onCopyNodes) list.push({ kind: 'copy', id: 'copy' });
         if (onCutNodes) list.push({ kind: 'cut', id: 'cut' });
         if (onDeleteSelectedNodes) list.push({ kind: 'delete', id: 'delete' });
@@ -142,7 +163,9 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     } else {
       list.push({ kind: 'run', id: 'run' });
     }
+    if (!isRunning && onRunScope) list.push({ kind: 'run-scope', id: 'run-scope' });
     if (onTogglePauseAfter) list.push({ kind: 'toggle-pause', id: 'toggle-pause' });
+    if (onToggleManualOnly) list.push({ kind: 'toggle-manual', id: 'toggle-manual' });
     if (onCopyNodes) list.push({ kind: 'copy', id: 'copy' });
     if (onCutNodes) list.push({ kind: 'cut', id: 'cut' });
     if (canPaste && onPasteNodes) list.push({ kind: 'paste', id: 'paste' });
@@ -151,6 +174,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   }, [
     isMultiSelect,
     multiSelectToolCount,
+    isRunMode,
     targetNode.kind,
     nodeStatus,
     hasChildren,
@@ -164,10 +188,13 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     onOpenMemo,
     onEditInputs,
     onStartRun,
+    onRunScope,
+    onStartScopedRun,
     onContinueNode,
     onOpenExternal,
     onEditNode,
     onTogglePauseAfter,
+    onToggleManualOnly,
     onCopyNodes,
     onCutNodes,
     onPasteNodes,
@@ -228,6 +255,16 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           onStartRun?.();
           onClose();
           break;
+        case 'run-scope':
+          onPreviewScope?.(null);
+          onRunScope?.(isMultiSelect ? undefined : targetNode.id);
+          onClose();
+          break;
+        case 'start-scoped-run':
+          onPreviewScope?.(null);
+          onStartScopedRun?.(isMultiSelect ? undefined : targetNode.id);
+          onClose();
+          break;
         case 'continue':
           onContinueNode?.(targetNode.id);
           onClose();
@@ -250,6 +287,10 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           break;
         case 'toggle-pause':
           onTogglePauseAfter?.(targetNode);
+          onClose();
+          break;
+        case 'toggle-manual':
+          onToggleManualOnly?.(isMultiSelect ? undefined : targetNode);
           onClose();
           break;
         case 'copy':
@@ -286,12 +327,16 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       onOpenMemo,
       onEditInputs,
       onStartRun,
+      onRunScope,
+      onStartScopedRun,
+      onPreviewScope,
       onContinueNode,
       onOpenExternal,
       onEditNode,
       onStopNode,
       onRunNode,
       onTogglePauseAfter,
+      onToggleManualOnly,
       onCopyNodes,
       onCutNodes,
       onPasteNodes,
@@ -344,6 +389,12 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     return () => window.removeEventListener('keydown', handleKeyDown, true);
   }, [items.length, focusedIndex, activateItem, onClose]);
 
+  useEffect(() => {
+    return () => {
+      onPreviewScope?.(null);
+    };
+  }, [onPreviewScope]);
+
   if (items.length === 0) return null;
 
   return (
@@ -351,13 +402,18 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       ref={menuRef}
       className="context-menu"
       style={{ left: clampedPos.left, top: clampedPos.top }}
+      onMouseLeave={() => onPreviewScope?.(null)}
     >
       {items.map((item, idx) => {
         const isFocused = focusedIndex === idx;
         const showSpacer =
-          !isMultiSelect &&
-          ((items[idx - 1]?.kind === 'add-child' && item.kind !== 'toggle-collapse') ||
-            items[idx - 1]?.kind === 'toggle-collapse');
+          (!isMultiSelect &&
+            ((items[idx - 1]?.kind === 'add-child' && item.kind !== 'toggle-collapse') ||
+              items[idx - 1]?.kind === 'toggle-collapse')) ||
+          (isMultiSelect &&
+            (items[idx - 1]?.kind === 'run-scope' ||
+              items[idx - 1]?.kind === 'start-scoped-run') &&
+            item.kind !== 'start-scoped-run');
 
         const iconName =
           item.kind === 'add-child'
@@ -374,25 +430,31 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                 ? 'settings'
               : item.kind === 'start-run'
                 ? 'play'
-                : item.kind === 'continue'
-                  ? 'continue'
-                  : item.kind === 'external'
-                    ? 'external'
-                    : item.kind === 'edit'
-                      ? 'edit'
-                      : item.kind === 'stop'
-                        ? 'stop'
-                        : item.kind === 'run'
-                          ? 'play'
-                          : item.kind === 'toggle-pause'
-                            ? 'pause'
-                            : item.kind === 'copy'
-                              ? 'copy'
-                              : item.kind === 'cut'
-                                ? 'cut'
-                                : item.kind === 'paste'
-                                  ? 'paste'
-                                  : 'trash';
+                : item.kind === 'run-scope'
+                  ? 'route'
+                  : item.kind === 'start-scoped-run'
+                    ? 'play'
+                    : item.kind === 'continue'
+                      ? 'continue'
+                      : item.kind === 'external'
+                        ? 'external'
+                        : item.kind === 'edit'
+                          ? 'edit'
+                          : item.kind === 'stop'
+                            ? 'stop'
+                            : item.kind === 'run'
+                              ? 'play'
+                              : item.kind === 'toggle-pause'
+                                ? 'pause'
+                                : item.kind === 'toggle-manual'
+                                  ? 'hand'
+                                  : item.kind === 'copy'
+                                    ? 'copy'
+                                    : item.kind === 'cut'
+                                      ? 'cut'
+                                      : item.kind === 'paste'
+                                        ? 'paste'
+                                        : 'trash';
 
         const label =
           item.kind === 'add-child'
@@ -411,39 +473,53 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                 ? '配置输入'
               : item.kind === 'start-run'
                 ? '新一轮'
-                : item.kind === 'continue'
-                  ? nodeStatus === 'waiting'
-                    ? hasChildren
-                      ? '完成并继续'
-                      : '标记完成'
-                    : nodeStatus === 'success' || nodeStatus === 'ready'
-                      ? '继续下游'
-                      : '从此继续'
-                  : item.kind === 'external'
-                    ? '外部打开'
-                    : item.kind === 'edit'
-                      ? '编辑'
-                      : item.kind === 'stop'
-                        ? '停止'
-                        : item.kind === 'run'
-                          ? '执行'
-                          : item.kind === 'toggle-pause'
-                            ? targetNode.pauseAfter
-                              ? '取消暂停点'
-                              : '执行后暂停'
-                            : item.kind === 'copy'
-                              ? isMultiSelect
-                                ? `复制 (${multiSelectToolCount})`
-                                : '复制'
-                              : item.kind === 'cut'
-                                ? isMultiSelect
-                                  ? `剪切 (${multiSelectToolCount})`
-                                  : '剪切'
-                                : item.kind === 'paste'
-                                  ? '粘贴'
-                                  : isMultiSelect
-                                    ? `删除 (${multiSelectToolCount})`
-                                    : '删除';
+                : item.kind === 'run-scope'
+                  ? isMultiSelect
+                    ? `执行选中 (${multiSelectToolCount})`
+                    : '仅执行此链路'
+                  : item.kind === 'start-scoped-run'
+                    ? '新一轮 · 仅选中'
+                    : item.kind === 'continue'
+                      ? nodeStatus === 'waiting'
+                        ? hasChildren
+                          ? '完成并继续'
+                          : '标记完成'
+                        : nodeStatus === 'success' || nodeStatus === 'ready'
+                          ? '继续下游'
+                          : '从此继续'
+                      : item.kind === 'external'
+                        ? '外部打开'
+                        : item.kind === 'edit'
+                          ? '编辑'
+                          : item.kind === 'stop'
+                            ? '停止'
+                            : item.kind === 'run'
+                              ? '执行'
+                              : item.kind === 'toggle-pause'
+                                ? targetNode.pauseAfter
+                                  ? '取消暂停点'
+                                  : '执行后暂停'
+                                : item.kind === 'toggle-manual'
+                                  ? isMultiSelect
+                                    ? multiSelectAllManual
+                                      ? '恢复自动执行'
+                                      : '设为手动节点'
+                                    : targetNode.manualOnly
+                                      ? '恢复自动执行'
+                                      : '设为手动节点'
+                                  : item.kind === 'copy'
+                                    ? isMultiSelect
+                                      ? `复制 (${multiSelectToolCount})`
+                                      : '复制'
+                                    : item.kind === 'cut'
+                                      ? isMultiSelect
+                                        ? `剪切 (${multiSelectToolCount})`
+                                        : '剪切'
+                                      : item.kind === 'paste'
+                                        ? '粘贴'
+                                        : isMultiSelect
+                                          ? `删除 (${multiSelectToolCount})`
+                                          : '删除';
 
         const itemTitle =
           item.kind === 'add-child'
@@ -452,18 +528,24 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
               ? `${isCollapsed ? '展开子节点' : '收起子节点'} (${getToggleCollapseShortcutLabel()})`
               : item.kind === 'start-run'
               ? `新一轮 (${getNewRunShortcutLabel()})`
-              : item.kind === 'copy'
-                ? `复制 (${getCopyShortcutLabel()})`
-                : item.kind === 'cut'
-                  ? `剪切 (${getCutShortcutLabel()})`
-                  : item.kind === 'paste'
-                    ? `粘贴 (${getPasteShortcutLabel()})`
-                    : item.kind === 'delete'
-                      ? `删除 (${getDeleteShortcutLabel()})`
-                      : undefined;
+              : item.kind === 'run-scope' && isMultiSelect
+                ? `执行选中 (${getExecuteShortcutLabel()})`
+                : item.kind === 'copy'
+                  ? `复制 (${getCopyShortcutLabel()})`
+                  : item.kind === 'cut'
+                    ? `剪切 (${getCutShortcutLabel()})`
+                    : item.kind === 'paste'
+                      ? `粘贴 (${getPasteShortcutLabel()})`
+                      : item.kind === 'delete'
+                        ? `删除 (${getDeleteShortcutLabel()})`
+                        : undefined;
 
         const isDanger = item.kind === 'delete';
-        const isAccent = item.kind === 'continue' && nodeStatus === 'waiting';
+        const isAccent =
+          (item.kind === 'continue' && nodeStatus === 'waiting') ||
+          (item.kind === 'run-scope' && isMultiSelect);
+        const isScopePreviewItem =
+          item.kind === 'run-scope' || item.kind === 'start-scoped-run';
 
         return (
           <React.Fragment key={item.id}>
@@ -473,7 +555,14 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
               className={`context-menu-item ${isDanger ? 'is-danger' : ''} ${isAccent ? 'is-accent' : ''} ${isFocused ? 'is-focused' : ''}`}
               title={itemTitle}
               aria-keyshortcuts={item.kind === 'start-run' ? NEW_RUN_ARIA_KEYSHORTCUTS : undefined}
-              onMouseEnter={() => setFocusedIndex(idx)}
+              onMouseEnter={() => {
+                setFocusedIndex(idx);
+                if (isScopePreviewItem) {
+                  onPreviewScope?.(isMultiSelect ? undefined : targetNode.id);
+                } else {
+                  onPreviewScope?.(null);
+                }
+              }}
               onClick={() => activateItem(idx)}
             >
               <span className="context-menu-item-left">

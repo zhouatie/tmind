@@ -107,6 +107,14 @@ button {
   left: calc(50% + 120px);
 }
 
+.selection-toolbar.is-drawer-offset {
+  left: calc(50% - 178px);
+}
+
+.app-shell.is-sidebar-docked .selection-toolbar.is-drawer-offset {
+  left: calc(50% - 58px);
+}
+
 .topbar-group {
   display: flex;
   align-items: center;
@@ -550,12 +558,52 @@ button {
   opacity: 0.32;
 }
 
-.mind-node-pause {
+.mind-node-pause,
+.mind-node-manual {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   flex-shrink: 0;
   opacity: 0.72;
+}
+
+.mind-node.is-manual-subtree {
+  background: #fafafa;
+  border-color: rgba(0, 0, 0, 0.08);
+  border-style: dashed;
+}
+
+.mind-node.is-manual-subtree .mind-node-title,
+.mind-node.is-manual-subtree .reicon-box {
+  opacity: 0.68;
+}
+
+.mind-node.is-manual-subtree:hover {
+  background: var(--bg-hover);
+  border-color: rgba(0, 0, 0, 0.14);
+}
+
+.mind-node.is-manual-subtree.is-selected,
+.mind-node.is-manual-subtree.is-param-target {
+  background: var(--bg-canvas);
+  border-style: solid;
+  border-color: var(--accent);
+}
+
+.mind-node.is-manual-subtree.is-selected .mind-node-title,
+.mind-node.is-manual-subtree.is-selected .reicon-box,
+.mind-node.is-manual-subtree.is-param-target .mind-node-title,
+.mind-node.is-manual-subtree.is-param-target .reicon-box {
+  opacity: 1;
+}
+
+.mind-node.is-excluded-from-run {
+  opacity: 0.56;
+}
+
+.mind-node.is-excluded-from-run:hover,
+.mind-node.is-excluded-from-run.is-selected {
+  opacity: 1;
 }
 
 .mind-node.is-root {
@@ -1103,6 +1151,7 @@ button {
   background: var(--bg-canvas);
   border: 1px solid var(--border-subtle);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
+  transition: left 180ms ease;
   animation: selection-toolbar-in 140ms ease;
 }
 

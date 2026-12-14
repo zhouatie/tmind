@@ -33,6 +33,7 @@ export interface ParamModalProps {
   ancestorUsesInputs?: boolean;
   initialValues?: Record<string, unknown>;
   initialPauseAfter?: boolean;
+  initialManualOnly?: boolean;
   initialCwd?: string;
   showStandaloneCwd?: boolean;
   mode?: 'create' | 'edit' | 'standalone' | 'standalone-edit';
@@ -41,7 +42,8 @@ export interface ParamModalProps {
     params: Record<string, unknown>,
     pauseAfter: boolean,
     autoRun: boolean,
-    newWorkflowInputs?: ToolParamField[]
+    newWorkflowInputs?: ToolParamField[],
+    manualOnly?: boolean
   ) => Promise<void>;
   onRunStandalone?: (
     params: Record<string, unknown>,
@@ -58,6 +60,7 @@ export const ParamModal: React.FC<ParamModalProps> = ({
   ancestorUsesInputs = false,
   initialValues,
   initialPauseAfter = false,
+  initialManualOnly = false,
   initialCwd,
   showStandaloneCwd = false,
   mode = 'create',
@@ -75,6 +78,7 @@ export const ParamModal: React.FC<ParamModalProps> = ({
   );
 
   const [pauseAfter, setPauseAfter] = useState<boolean>(initialPauseAfter);
+  const [manualOnly, setManualOnly] = useState<boolean>(initialManualOnly);
   const [advancedOpen, setAdvancedOpen] = useState<boolean>(() => {
     if (mode !== 'edit' && mode !== 'standalone-edit') return false;
     const initial = buildInitialParamValues(fields, initialValues);
@@ -324,7 +328,8 @@ export const ParamModal: React.FC<ParamModalProps> = ({
         submittedValues,
         pauseAfter,
         autoRun,
-        createdInputs.length > 0 ? createdInputs : undefined
+        createdInputs.length > 0 ? createdInputs : undefined,
+        manualOnly
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -560,18 +565,33 @@ export const ParamModal: React.FC<ParamModalProps> = ({
             )}
 
             {!isStandalone && (
-              <label className="toggle-row">
-                <span className="toggle-label">执行后暂停</span>
-                <span className="toggle-control">
-                  <input
-                    type="checkbox"
-                    className="toggle-input"
-                    checked={pauseAfter}
-                    onChange={(e) => setPauseAfter(e.target.checked)}
-                  />
-                  <span className="toggle-track" aria-hidden="true" />
-                </span>
-              </label>
+              <>
+                <label className="toggle-row">
+                  <span className="toggle-label">执行后暂停</span>
+                  <span className="toggle-control">
+                    <input
+                      type="checkbox"
+                      className="toggle-input"
+                      checked={pauseAfter}
+                      onChange={(e) => setPauseAfter(e.target.checked)}
+                    />
+                    <span className="toggle-track" aria-hidden="true" />
+                  </span>
+                </label>
+
+                <label className="toggle-row">
+                  <span className="toggle-label">仅手动执行</span>
+                  <span className="toggle-control">
+                    <input
+                      type="checkbox"
+                      className="toggle-input"
+                      checked={manualOnly}
+                      onChange={(e) => setManualOnly(e.target.checked)}
+                    />
+                    <span className="toggle-track" aria-hidden="true" />
+                  </span>
+                </label>
+              </>
             )}
           </div>
 

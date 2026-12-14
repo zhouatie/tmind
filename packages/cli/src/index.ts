@@ -11,6 +11,7 @@ import {
   ToolRegistry,
   WorkflowStore,
   getServerInfoFile,
+  resolveSelectionExecutionScope,
   type NodeLogEvent,
   type NodeRuntimeState,
 } from '@tmind/core';
@@ -116,6 +117,12 @@ program
   .command('run <workflow>')
   .description('Execute a saved workflow headlessly in the terminal')
   .option('--from <nodeId>', 'Start execution from a specific node ID')
+  .option(
+    '--target <nodeId>',
+    'Run only the path/branch for specific target node ID(s) (repeatable)',
+    (v, prev: string[]) => [...prev, v],
+    [] as string[]
+  )
   .option('--name <runName>', 'Optional label for this run round')
   .option(
     '--input <key=value>',
@@ -136,6 +143,7 @@ program
       workflowRef: string,
       opts: {
         from?: string;
+        target: string[];
         name?: string;
         input: string[];
         set: string[];
@@ -173,10 +181,17 @@ program
 
       const inputs = parseInputArgs(opts.input);
       const overrides = parseSetOverrides(opts.set);
+      const targetScope =
+        opts.target.length > 0 ? resolveSelectionExecutionScope(doc, opts.target) : undefined;
+      if (opts.target.length > 0 && (!targetScope || targetScope.includedNodeIds.length === 0)) {
+        console.error(`No valid target nodes found: ${opts.target.join(', ')}`);
+        process.exit(1);
+      }
       const run = runStore.create(doc, {
         name: opts.name,
         inputs,
         paramOverridesByNode: overrides,
+        ...(targetScope ? { includedNodeIds: targetScope.includedNodeIds } : {}),
       });
 
       let cleaningUp = false;
@@ -253,6 +268,7 @@ program
         runId: run.id,
         inputs: run.inputs,
         fromNodeId: opts.from,
+        ...(run.includedNodeIds ? { includedNodeIds: run.includedNodeIds } : {}),
         paramOverridesByNode: overrides,
         keepDaemons: opts.keepAlive,
       });

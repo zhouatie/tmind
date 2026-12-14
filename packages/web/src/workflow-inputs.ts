@@ -250,13 +250,43 @@ export function analyzeWorkflowRequiredInputs(
   doc: WorkflowDocument | null,
   toolsById: Map<string, ToolManifest>,
   states?: Record<string, NodeRuntimeState>,
-  isRunMode: boolean = false
+  isRunMode: boolean = false,
+  options?: { includedNodeIds?: ReadonlySet<string> }
 ): WorkflowRequiredInputs {
   if (!doc) {
     return { inputs: [], missingNodeParams: [], totalCount: 0 };
   }
 
-  const orderedToolNodes = getOrderedToolNodes(doc);
+  const allOrderedToolNodes = getOrderedToolNodes(doc);
+  const includedSet = options?.includedNodeIds;
+  const isScoped = Boolean(includedSet && includedSet.size < allOrderedToolNodes.length);
+  const orderedToolNodes = includedSet
+    ? allOrderedToolNodes.filter((n) => includedSet.has(n.id))
+    : allOrderedToolNodes;
+  const consumedOutsideScopeKeys = new Set<string>();
+  if (isScoped && includedSet) {
+    for (const node of allOrderedToolNodes) {
+      if (includedSet.has(node.id)) continue;
+      for (const rawVal of Object.values(node.params || {})) {
+        if (typeof rawVal !== 'string' || !rawVal) continue;
+        for (const key of extractReferencedInputKeys(rawVal)) {
+          consumedOutsideScopeKeys.add(key);
+        }
+      }
+      const manifest = node.toolId ? toolsById.get(node.toolId) : undefined;
+      if (manifest) {
+        const tpls = [manifest.command];
+        if (manifest.titleTemplate) tpls.push(manifest.titleTemplate);
+        if (manifest.externalUrl) tpls.push(manifest.externalUrl);
+        if (manifest.provides) tpls.push(...Object.values(manifest.provides));
+        for (const tpl of tpls) {
+          for (const key of extractReferencedInputKeys(tpl)) {
+            consumedOutsideScopeKeys.add(key);
+          }
+        }
+      }
+    }
+  }
   const byId = new Map(doc.nodes.map((n) => [n.id, n]));
 
   const inputItemsByKey = new Map<string, WorkflowInputItem>();
@@ -402,7 +432,18 @@ export function analyzeWorkflowRequiredInputs(
 
   const inputs = orderedInputKeys
     .map((k) => inputItemsByKey.get(k))
-    .filter((item): item is WorkflowInputItem => Boolean(item));
+    .filter((item): item is WorkflowInputItem => {
+      if (!item) return false;
+      if (
+        isScoped &&
+        item.source === 'declared' &&
+        item.usedByNodes.length === 0 &&
+        consumedOutsideScopeKeys.has(item.field.key)
+      ) {
+        return false;
+      }
+      return true;
+    });
 
   return {
     inputs,

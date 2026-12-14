@@ -3,6 +3,7 @@ export * from './paths.js';
 export * from './template.js';
 export * from './tool-registry.js';
 export * from './workflow-store.js';
+export * from './execution-scope.js';
 export * from './run-store.js';
 export * from './supervisor-store.js';
 export * from './tool-run-store.js';

@@ -122,9 +122,15 @@ import {
   shouldClearSelectionOnOpenPicker,
 } from './selection';
 import {
+  buildExecutionPreviewHighlight,
+  resolveDefaultAutoExecutionScope,
+  resolveSelectionExecutionScope,
+} from './execution-scope';
+import {
   getCopyShortcutLabel,
   getCutShortcutLabel,
   getDeleteShortcutLabel,
+  getExecuteShortcutLabel,
   getNewRunShortcutLabel,
   getOpenToolsShortcutLabel,
   getToggleSidebarShortcutLabel,
@@ -269,6 +275,8 @@ const WorkspaceCanvas: React.FC = () => {
   const [supervisorActive, setSupervisorActive] = useState(false);
   const [supervisorEvents, setSupervisorEvents] = useState<SupervisorEvent[]>([]);
   const [showStartRunModal, setShowStartRunModal] = useState(false);
+  const [pendingRunIncludedNodeIds, setPendingRunIncludedNodeIds] = useState<string[] | null>(null);
+  const [previewScopeTargetIds, setPreviewScopeTargetIds] = useState<string[] | null>(null);
   const [showNewWorkflowModal, setShowNewWorkflowModal] = useState(false);
   const [newWorkflowName, setNewWorkflowName] = useState('');
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>('');
@@ -334,6 +342,7 @@ const WorkspaceCanvas: React.FC = () => {
   const copyShortcutLabel = useMemo(() => getCopyShortcutLabel(), []);
   const cutShortcutLabel = useMemo(() => getCutShortcutLabel(), []);
   const deleteShortcutLabel = useMemo(() => getDeleteShortcutLabel(), []);
+  const executeShortcutLabel = useMemo(() => getExecuteShortcutLabel(), []);
   const toggleSidebarShortcutLabel = useMemo(() => getToggleSidebarShortcutLabel(), []);
 
   const showToast = useCallback((message: string) => {
@@ -694,6 +703,8 @@ const WorkspaceCanvas: React.FC = () => {
       setShowSaveModal(false);
       setInputsModalScope(null);
       setShowStartRunModal(false);
+      setPendingRunIncludedNodeIds(null);
+      setPreviewScopeTargetIds(null);
       lastVisitedChildByParentRef.current.clear();
       measuredByIdRef.current.clear();
 
@@ -1225,6 +1236,7 @@ const WorkspaceCanvas: React.FC = () => {
         name?: string;
         inputs?: Record<string, unknown>;
         paramOverridesByNode?: Record<string, Record<string, unknown>>;
+        includedNodeIds?: string[];
         supervisor?: Partial<SupervisorConfig>;
       } = {}
     ) => {
@@ -1236,6 +1248,9 @@ const WorkspaceCanvas: React.FC = () => {
           name: payload.name,
           inputs: payload.inputs,
           paramOverridesByNode: payload.paramOverridesByNode,
+          ...(payload.includedNodeIds && payload.includedNodeIds.length > 0
+            ? { includedNodeIds: payload.includedNodeIds }
+            : {}),
           ...(payload.supervisor ? { supervisor: payload.supervisor } : {}),
           start: true,
         });
@@ -1247,6 +1262,9 @@ const WorkspaceCanvas: React.FC = () => {
           inputs: res.run.inputs,
           ...(res.run.paramOverridesByNode
             ? { paramOverridesByNode: res.run.paramOverridesByNode }
+            : {}),
+          ...(res.run.includedNodeIds?.length
+            ? { includedNodeIds: res.run.includedNodeIds }
             : {}),
           createdAt: res.run.createdAt,
           updatedAt: res.run.updatedAt,
@@ -1267,6 +1285,8 @@ const WorkspaceCanvas: React.FC = () => {
         setActiveRunId(res.run.id);
         activeRunIdRef.current = res.run.id;
         setActiveRun(res.run);
+        setPendingRunIncludedNodeIds(null);
+        setPreviewScopeTargetIds(null);
         if (res.run.supervisor) {
           setSupervisorState(res.run.supervisor);
           setSupervisorActive(true);
@@ -1279,9 +1299,33 @@ const WorkspaceCanvas: React.FC = () => {
     [loadGlobalRuns]
   );
 
+  const blueprintAutoNodeIds = useMemo(
+    () => new Set(resolveDefaultAutoExecutionScope(activeWorkflow, 'root')),
+    [activeWorkflow]
+  );
+
   const blueprintRequiredInputs = useMemo(
-    () => analyzeWorkflowRequiredInputs(activeWorkflow, toolsById, blueprintStates, false),
-    [activeWorkflow, toolsById, blueprintStates]
+    () =>
+      analyzeWorkflowRequiredInputs(activeWorkflow, toolsById, blueprintStates, false, {
+        includedNodeIds: blueprintAutoNodeIds,
+      }),
+    [activeWorkflow, toolsById, blueprintStates, blueprintAutoNodeIds]
+  );
+
+  const startRunScopeSet = useMemo(
+    () =>
+      pendingRunIncludedNodeIds
+        ? new Set(pendingRunIncludedNodeIds)
+        : blueprintAutoNodeIds,
+    [pendingRunIncludedNodeIds, blueprintAutoNodeIds]
+  );
+
+  const startRunRequiredInputs = useMemo(
+    () =>
+      analyzeWorkflowRequiredInputs(activeWorkflow, toolsById, blueprintStates, false, {
+        includedNodeIds: startRunScopeSet,
+      }),
+    [activeWorkflow, toolsById, blueprintStates, startRunScopeSet]
   );
 
   const requiredInputs = useMemo(
@@ -1308,20 +1352,98 @@ const WorkspaceCanvas: React.FC = () => {
 
   const inputConsumersByKey = useMemo(() => {
     const map: Record<string, RootDisplayParamConsumer[]> = {};
-    for (const item of blueprintRequiredInputs.inputs) {
+    for (const item of startRunRequiredInputs.inputs) {
       map[item.field.key] = getUniqueConsumerNodes(item.usedByNodes);
     }
     return map;
-  }, [blueprintRequiredInputs.inputs]);
+  }, [startRunRequiredInputs.inputs]);
 
   const handleTriggerNewRun = useCallback(() => {
     if (!activeWorkflow) return;
+    const hasToolNodes = activeWorkflow.nodes.some((n) => n.kind === 'tool');
+    if (hasToolNodes && blueprintAutoNodeIds.size === 0) {
+      showToast('全部节点均为手动节点，可右键节点选择“仅执行此链路”');
+      return;
+    }
+    setPendingRunIncludedNodeIds(null);
     if (blueprintRequiredInputs.totalCount > 0) {
       setShowStartRunModal(true);
       return;
     }
     void handleCreateAndStartRun();
-  }, [activeWorkflow, blueprintRequiredInputs.totalCount, handleCreateAndStartRun]);
+  }, [
+    activeWorkflow,
+    blueprintAutoNodeIds.size,
+    blueprintRequiredInputs.totalCount,
+    handleCreateAndStartRun,
+    showToast,
+  ]);
+
+  const handleStartScopedRun = useCallback(
+    (targetNodeIds?: string[]) => {
+      if (!activeWorkflow) return;
+      const rawIds =
+        targetNodeIds && targetNodeIds.length > 0
+          ? targetNodeIds
+          : Array.from(selectedNodeIdsRef.current);
+      const scope = resolveSelectionExecutionScope(activeWorkflow, rawIds);
+      if (scope.includedNodeIds.length === 0) {
+        showToast('所选节点仅存在于当前轮次快照中');
+        return;
+      }
+      const scopedRequired = analyzeWorkflowRequiredInputs(
+        activeWorkflow,
+        toolsById,
+        blueprintStates,
+        false,
+        { includedNodeIds: new Set(scope.includedNodeIds) }
+      );
+      setPreviewScopeTargetIds(null);
+      if (scopedRequired.totalCount > 0) {
+        setPendingRunIncludedNodeIds(scope.includedNodeIds);
+        setShowStartRunModal(true);
+        return;
+      }
+      clearSelection();
+      void handleCreateAndStartRun({ includedNodeIds: scope.includedNodeIds });
+    },
+    [
+      activeWorkflow,
+      toolsById,
+      blueprintStates,
+      clearSelection,
+      handleCreateAndStartRun,
+      showToast,
+    ]
+  );
+
+  const handleRunScope = useCallback(
+    async (targetNodeIds?: string[]) => {
+      const wfId = activeWorkflowIdRef.current;
+      if (!wfId || !displayWorkflow) return;
+      const rawIds =
+        targetNodeIds && targetNodeIds.length > 0
+          ? targetNodeIds
+          : Array.from(selectedNodeIdsRef.current);
+      const runId = activeRunIdRef.current;
+      setPreviewScopeTargetIds(null);
+
+      if (!runId) {
+        handleStartScopedRun(rawIds);
+        return;
+      }
+
+      const scope = resolveSelectionExecutionScope(displayWorkflow, rawIds);
+      if (scope.includedNodeIds.length === 0) return;
+
+      clearSelection();
+      await api.runRun(wfId, runId, {
+        includedNodeIds: scope.includedNodeIds,
+        reuseCompletedNodeIds: scope.autoAncestorIds,
+      });
+    },
+    [displayWorkflow, handleStartScopedRun, clearSelection]
+  );
 
   const handleRunNode = useCallback(
     async (nodeId: string) => {
@@ -1753,6 +1875,52 @@ const WorkspaceCanvas: React.FC = () => {
       }
     },
     [applyUpdatedRun]
+  );
+
+  const handleToggleManualOnly = useCallback(
+    async (node?: WorkflowNode) => {
+      const wfId = activeWorkflowIdRef.current;
+      if (!wfId || !displayWorkflow) return;
+      const runId = activeRunIdRef.current;
+      if (node) {
+        if (node.kind !== 'tool') return;
+        const nextManual = !node.manualOnly;
+        if (runId) {
+          const res = await api.updateRunNode(wfId, runId, node.id, {
+            manualOnly: nextManual,
+          });
+          applyUpdatedRun(res.run);
+        } else {
+          const res = await api.updateNode(wfId, node.id, {
+            manualOnly: nextManual,
+          });
+          setActiveWorkflow(res.workflow);
+        }
+        return;
+      }
+
+      const targetNodes = displayWorkflow.nodes.filter(
+        (n) => n.kind === 'tool' && selectedNodeIdsRef.current.has(n.id)
+      );
+      if (targetNodes.length === 0) return;
+      const allManual = targetNodes.every((n) => Boolean(n.manualOnly));
+      const nextManual = !allManual;
+      const targetIds = targetNodes.map((n) => n.id);
+      if (runId) {
+        const res = await api.batchUpdateRunNodes(wfId, runId, {
+          nodeIds: targetIds,
+          manualOnly: nextManual,
+        });
+        applyUpdatedRun(res.run);
+      } else {
+        const res = await api.batchUpdateNodes(wfId, {
+          nodeIds: targetIds,
+          manualOnly: nextManual,
+        });
+        setActiveWorkflow(res.workflow);
+      }
+    },
+    [displayWorkflow, applyUpdatedRun]
   );
 
   const handleStartEditNode = useCallback(
@@ -2481,6 +2649,7 @@ const WorkspaceCanvas: React.FC = () => {
     handleOpenMenu,
     handleOpenPicker,
     handleRunNode,
+    handleRunScope,
     handleContinueNode,
     handleStopNode,
     handleStartEditNode,
@@ -2652,6 +2821,27 @@ const WorkspaceCanvas: React.FC = () => {
     ]
   );
 
+  const executionPreview = useMemo(() => {
+    if (!previewScopeTargetIds || previewScopeTargetIds.length === 0 || !displayWorkflow) {
+      return null;
+    }
+    const scope = resolveSelectionExecutionScope(displayWorkflow, previewScopeTargetIds);
+    return buildExecutionPreviewHighlight(displayWorkflow, scope);
+  }, [displayWorkflow, previewScopeTargetIds]);
+
+  const activeRunIncludedSet = useMemo(() => {
+    if (!activeRunId || !activeRun?.includedNodeIds?.length) {
+      return null;
+    }
+    return new Set(activeRun.includedNodeIds);
+  }, [activeRunId, activeRun?.includedNodeIds]);
+
+  useEffect(() => {
+    if (selectedNodeIds.size === 0 && !contextMenu) {
+      setPreviewScopeTargetIds(null);
+    }
+  }, [selectedNodeIds.size, contextMenu]);
+
   const flowNodes = useMemo(() => {
     const contextKey = `${activeWorkflow?.id ?? ''}:${activeRunId ?? 'blueprint'}:${layoutDirection}`;
     const isSameMeasureContext = measureContextKeyRef.current === contextKey;
@@ -2668,6 +2858,7 @@ const WorkspaceCanvas: React.FC = () => {
     const nodeLookup = store.getState().nodeLookup;
     const isMultiSelection = selectedNodeIds.size > 1;
     const isParamFocus = paramHighlight.mode === 'param';
+    const isPreviewActive = Boolean(executionPreview);
     const supervisorTargetNodeId = activeRunId ? supervisorState?.activeNodeId : undefined;
 
     return graph.nodes.map((n) => {
@@ -2688,7 +2879,13 @@ const WorkspaceCanvas: React.FC = () => {
       const isSelected = selectedNodeIds.has(n.id);
       const isRootNode = n.data.node.kind === 'root';
       let paramHighlightRole: NodeParamHighlightRole | undefined;
-      if (isParamFocus && !isRootNode) {
+      if (isPreviewActive && !isRootNode && executionPreview) {
+        if (executionPreview.includedNodeIds.has(n.id)) {
+          paramHighlightRole = 'target';
+        } else {
+          paramHighlightRole = 'dimmed';
+        }
+      } else if (isParamFocus && !isRootNode) {
         if (paramHighlight.targetNodeIds.has(n.id)) {
           paramHighlightRole = 'target';
         } else if (paramHighlight.pathNodeIds.has(n.id)) {
@@ -2697,12 +2894,20 @@ const WorkspaceCanvas: React.FC = () => {
           paramHighlightRole = 'dimmed';
         }
       }
+      const runtimeStatus = n.data.runtime?.status || 'idle';
+      const isExcludedFromRun = Boolean(
+        !isRootNode &&
+          activeRunIncludedSet &&
+          !activeRunIncludedSet.has(n.id) &&
+          runtimeStatus === 'idle'
+      );
       return {
         ...n,
         selected: isSelected,
         data: {
           ...n.data,
           isMultiSelected: isSelected && isMultiSelection,
+          isExcludedFromRun,
           isSupervisorActive: Boolean(supervisorTargetNodeId && supervisorTargetNodeId === n.id),
           ...(isRootNode
             ? {
@@ -2720,44 +2925,89 @@ const WorkspaceCanvas: React.FC = () => {
   }, [
     activeWorkflow?.id,
     activeRunId,
+    activeRunIncludedSet,
     supervisorState?.activeNodeId,
     layoutDirection,
     graph.nodes,
     selectedNodeIds,
     store,
+    executionPreview,
     paramHighlight,
     pinnedParamId,
   ]);
 
   const flowEdges = useMemo(() => {
-    if (paramHighlight.mode !== 'param') {
-      return graph.edges;
-    }
-    return graph.edges.map((edge) => {
-      const isHighlighted = paramHighlight.highlightedEdgeIds.has(edge.id);
-      if (isHighlighted) {
+    if (executionPreview) {
+      return graph.edges.map((edge) => {
+        const isHighlighted = executionPreview.highlightedEdgeIds.has(edge.id);
+        if (isHighlighted) {
+          return {
+            ...edge,
+            zIndex: 2,
+            style: {
+              ...edge.style,
+              stroke: '#0071E3',
+              strokeWidth: 2,
+              strokeDasharray: undefined,
+              opacity: 1,
+            },
+          };
+        }
         return {
           ...edge,
-          zIndex: 2,
+          zIndex: 0,
           style: {
             ...edge.style,
-            stroke: '#0071E3',
-            strokeWidth: 2,
-            opacity: 1,
+            strokeWidth: 1.5,
+            opacity: 0.22,
           },
         };
-      }
-      return {
-        ...edge,
-        zIndex: 0,
-        style: {
-          ...edge.style,
-          strokeWidth: 1.5,
-          opacity: 0.25,
-        },
-      };
-    });
-  }, [graph.edges, paramHighlight]);
+      });
+    }
+    if (paramHighlight.mode === 'param') {
+      return graph.edges.map((edge) => {
+        const isHighlighted = paramHighlight.highlightedEdgeIds.has(edge.id);
+        if (isHighlighted) {
+          return {
+            ...edge,
+            zIndex: 2,
+            style: {
+              ...edge.style,
+              stroke: '#0071E3',
+              strokeWidth: 2,
+              opacity: 1,
+            },
+          };
+        }
+        return {
+          ...edge,
+          zIndex: 0,
+          style: {
+            ...edge.style,
+            strokeWidth: 1.5,
+            opacity: 0.25,
+          },
+        };
+      });
+    }
+    if (activeRunIncludedSet) {
+      return graph.edges.map((edge) => {
+        const targetStatus = states[edge.target]?.status || 'idle';
+        if (!activeRunIncludedSet.has(edge.target) && targetStatus === 'idle') {
+          return {
+            ...edge,
+            style: {
+              ...edge.style,
+              strokeDasharray: '4 4',
+              opacity: 0.72,
+            },
+          };
+        }
+        return edge;
+      });
+    }
+    return graph.edges;
+  }, [graph.edges, executionPreview, paramHighlight, activeRunIncludedSet, states]);
 
   const handleNodeClick: NodeMouseHandler = (e, node) => {
     setContextMenu(null);
@@ -2850,7 +3100,8 @@ const WorkspaceCanvas: React.FC = () => {
     params: Record<string, unknown>,
     pauseAfter: boolean,
     autoRun: boolean,
-    newWorkflowInputs?: ToolParamField[]
+    newWorkflowInputs?: ToolParamField[],
+    manualOnly?: boolean
   ) => {
     if (!pendingTool || !displayWorkflow) return;
     if (newWorkflowInputs?.length) {
@@ -2863,6 +3114,7 @@ const WorkspaceCanvas: React.FC = () => {
         toolId: pendingTool.tool.manifest.id,
         params,
         pauseAfter,
+        ...(manualOnly ? { manualOnly: true } : {}),
         autoRun,
       });
       const nextDoc = resolveDisplayedWorkflow(activeWorkflow, runId, res.run);
@@ -2880,6 +3132,7 @@ const WorkspaceCanvas: React.FC = () => {
       toolId: pendingTool.tool.manifest.id,
       params,
       pauseAfter,
+      ...(manualOnly ? { manualOnly: true } : {}),
       autoRun,
     });
     expandParentBranch(res.workflow, pendingTool.parentNode.id);
@@ -2892,7 +3145,8 @@ const WorkspaceCanvas: React.FC = () => {
     params: Record<string, unknown>,
     pauseAfter: boolean,
     autoRun: boolean,
-    newWorkflowInputs?: ToolParamField[]
+    newWorkflowInputs?: ToolParamField[],
+    manualOnly?: boolean
   ) => {
     if (!editingNode || !displayWorkflow) return;
     if (newWorkflowInputs?.length) {
@@ -2904,6 +3158,7 @@ const WorkspaceCanvas: React.FC = () => {
       const res = await api.updateRunNode(displayWorkflow.id, runId, targetId, {
         params,
         pauseAfter,
+        ...(manualOnly !== undefined ? { manualOnly } : {}),
         autoRun,
       });
       applyUpdatedRun(res.run);
@@ -2915,6 +3170,7 @@ const WorkspaceCanvas: React.FC = () => {
     const res = await api.updateNode(displayWorkflow.id, targetId, {
       params,
       pauseAfter,
+      ...(manualOnly !== undefined ? { manualOnly } : {}),
       autoRun,
     });
     setActiveWorkflow(res.workflow);
@@ -2928,6 +3184,8 @@ const WorkspaceCanvas: React.FC = () => {
     setPinnedParamId(null);
     setHoveredParamId(null);
     setHoveredToolNodeId(null);
+    setPreviewScopeTargetIds(null);
+    setPendingRunIncludedNodeIds(null);
     setContextMenu(null);
     setNodePicker(null);
     lastVisitedChildByParentRef.current.clear();
@@ -2958,6 +3216,8 @@ const WorkspaceCanvas: React.FC = () => {
     setPinnedParamId(null);
     setHoveredParamId(null);
     setHoveredToolNodeId(null);
+    setPreviewScopeTargetIds(null);
+    setPendingRunIncludedNodeIds(null);
     lastVisitedChildByParentRef.current.clear();
     setNewWorkflowName('');
     setSelectedTemplateId('');
@@ -3171,6 +3431,12 @@ const WorkspaceCanvas: React.FC = () => {
       .map((n) => n.id);
   }, [displayWorkflow, selectedNodeIds]);
 
+  const multiSelectAllManual = useMemo(() => {
+    if (!displayWorkflow || selectedToolNodeIds.length === 0) return false;
+    const byId = new Map(displayWorkflow.nodes.map((n) => [n.id, n]));
+    return selectedToolNodeIds.every((id) => Boolean(byId.get(id)?.manualOnly));
+  }, [displayWorkflow, selectedToolNodeIds]);
+
   const hasClipboardNodes = Boolean(clipboard && clipboard.nodes.length > 0);
 
   const hasChildrenById = useMemo(() => {
@@ -3275,6 +3541,13 @@ const WorkspaceCanvas: React.FC = () => {
         } else if (st !== 'running' && st !== 'ready') {
           void handleRunNode(selectedNode.id);
         }
+        return;
+      }
+
+      if (shortcutAction === 'execute-multi-selected') {
+        e.preventDefault();
+        e.stopPropagation();
+        void handleRunScope();
         return;
       }
 
@@ -3475,6 +3748,7 @@ const WorkspaceCanvas: React.FC = () => {
     clearSelection,
     handleOpenPicker,
     handleRunNode,
+    handleRunScope,
     handleContinueNode,
     handleTriggerNewRun,
     handleCopyNodes,
@@ -3605,6 +3879,14 @@ const WorkspaceCanvas: React.FC = () => {
     () => getGlobalRunsTooltip(globalSummary, toggleSidebarShortcutLabel),
     [globalSummary, toggleSidebarShortcutLabel]
   );
+
+  const hasRightDrawer = Boolean(
+    showMemoDrawer ||
+      (showSupervisorDrawer && activeWorkflow && activeRunId) ||
+      activeToolRun ||
+      (selectedNode && displayWorkflow)
+  );
+  const isSingleToolSelection = selectedNodeIds.size === 1 && selectedToolNodeIds.length === 1;
 
   const hasWaiting = waitingNodeIds.length > 0;
   const runActionLabel =
@@ -4023,40 +4305,81 @@ const WorkspaceCanvas: React.FC = () => {
         )}
       </div>
 
-      {selectedNodeIds.size > 1 && (
-        <div className="selection-toolbar" role="toolbar" aria-label="多选操作">
+      {!activeToolRun && selectedToolNodeIds.length > 0 && (
+        <div
+          className={`selection-toolbar ${hasRightDrawer ? 'is-drawer-offset' : ''}`}
+          role="toolbar"
+          aria-label="节点操作"
+        >
           <span className="selection-toolbar-count">已选 {selectedNodeIds.size}</span>
-          {selectedToolNodeIds.length > 0 && (
-            <>
-              <button
-                type="button"
-                className="icon-btn"
-                title={`复制 (${copyShortcutLabel})`}
-                onClick={() => handleCopyNodes()}
-              >
-                <Icon name="copy" />
-                <span>复制</span>
-              </button>
-              <button
-                type="button"
-                className="icon-btn"
-                title={`剪切 (${cutShortcutLabel})`}
-                onClick={() => void handleCutNodes()}
-              >
-                <Icon name="cut" />
-                <span>剪切</span>
-              </button>
-              <button
-                type="button"
-                className="icon-btn selection-toolbar-danger"
-                title={`删除 (${deleteShortcutLabel})`}
-                onClick={() => void handleBatchDeleteNodes(selectedToolNodeIds)}
-              >
-                <Icon name="trash" color="#D70015" />
-                <span>删除</span>
-              </button>
-            </>
+          <button
+            type="button"
+            className="primary-btn"
+            title={
+              isSingleToolSelection
+                ? '仅执行此链路'
+                : `执行选中 (${executeShortcutLabel})`
+            }
+            onMouseEnter={() => setPreviewScopeTargetIds(selectedToolNodeIds)}
+            onMouseLeave={() => setPreviewScopeTargetIds(null)}
+            onClick={() => void handleRunScope()}
+          >
+            <Icon name="route" color="#FFFFFF" />
+            <span>{isSingleToolSelection ? '仅执行此链路' : '执行选中'}</span>
+          </button>
+          {activeRunId && (
+            <button
+              type="button"
+              className="icon-btn"
+              title={
+                isSingleToolSelection
+                  ? '基于此链路新开一轮'
+                  : '基于选中节点新开一轮'
+              }
+              onMouseEnter={() => setPreviewScopeTargetIds(selectedToolNodeIds)}
+              onMouseLeave={() => setPreviewScopeTargetIds(null)}
+              onClick={() => handleStartScopedRun()}
+            >
+              <Icon name="play" />
+              <span>新一轮</span>
+            </button>
           )}
+          <button
+            type="button"
+            className="icon-btn"
+            title={multiSelectAllManual ? '恢复自动执行' : '设为手动节点'}
+            onClick={() => void handleToggleManualOnly()}
+          >
+            <Icon name="hand" />
+            <span>{multiSelectAllManual ? '恢复自动' : '设为手动'}</span>
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            title={`复制 (${copyShortcutLabel})`}
+            onClick={() => handleCopyNodes()}
+          >
+            <Icon name="copy" />
+            <span>复制</span>
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
+            title={`剪切 (${cutShortcutLabel})`}
+            onClick={() => void handleCutNodes()}
+          >
+            <Icon name="cut" />
+            <span>剪切</span>
+          </button>
+          <button
+            type="button"
+            className="icon-btn selection-toolbar-danger"
+            title={`删除 (${deleteShortcutLabel})`}
+            onClick={() => void handleBatchDeleteNodes(selectedToolNodeIds)}
+          >
+            <Icon name="trash" color="#D70015" />
+            <span>删除</span>
+          </button>
           <button
             type="button"
             className="node-action-btn"
@@ -4125,6 +4448,8 @@ const WorkspaceCanvas: React.FC = () => {
           canPaste={hasClipboardNodes}
           isMultiSelect={Boolean(contextMenu.isMultiSelect)}
           multiSelectToolCount={selectedToolNodeIds.length}
+          multiSelectAllManual={multiSelectAllManual}
+          isRunMode={Boolean(activeRunId)}
           onAddChild={(node) => handleOpenPicker(node)}
           onToggleCollapse={handleToggleCollapseNode}
           onRenameWorkflow={activeRunId ? undefined : handleOpenRenameActiveWorkflow}
@@ -4132,10 +4457,22 @@ const WorkspaceCanvas: React.FC = () => {
           onEditNode={handleStartEditNode}
           onEditInputs={() => setInputsModalScope('current')}
           onStartRun={handleTriggerNewRun}
+          onRunScope={(nodeId) => void handleRunScope(nodeId ? [nodeId] : undefined)}
+          onStartScopedRun={(nodeId) => handleStartScopedRun(nodeId ? [nodeId] : undefined)}
+          onPreviewScope={(nodeId) => {
+            if (nodeId === null) {
+              setPreviewScopeTargetIds(null);
+            } else if (nodeId) {
+              setPreviewScopeTargetIds([nodeId]);
+            } else {
+              setPreviewScopeTargetIds(selectedToolNodeIds);
+            }
+          }}
           onRunNode={(id) => void handleRunNode(id)}
           onContinueNode={(id) => void handleContinueNode(id)}
           onStopNode={(id) => void handleStopNode(id)}
           onTogglePauseAfter={(node) => void handleTogglePauseAfter(node)}
+          onToggleManualOnly={(node) => void handleToggleManualOnly(node)}
           onOpenExternal={handleOpenExternal}
           onCopyNodes={() => {
             if (contextMenu.isMultiSelect) {
@@ -4190,6 +4527,7 @@ const WorkspaceCanvas: React.FC = () => {
           )}
           initialValues={getEffectiveRunNodeParams(editingNode.node, activeRunId, activeRun)}
           initialPauseAfter={Boolean(editingNode.node.pauseAfter)}
+          initialManualOnly={Boolean(editingNode.node.manualOnly)}
           mode="edit"
           onCancel={() => setEditingNode(null)}
           onSave={handleSaveEditNode}
@@ -4529,13 +4867,26 @@ const WorkspaceCanvas: React.FC = () => {
       {showStartRunModal && activeWorkflow && (
         <StartRunModal
           workflowName={activeWorkflow.name}
-          inputs={blueprintRequiredInputs.inputs.map((i) => i.field)}
+          inputs={startRunRequiredInputs.inputs.map((i) => i.field)}
           inputConsumersByKey={inputConsumersByKey}
-          missingNodeParams={blueprintRequiredInputs.missingNodeParams}
+          missingNodeParams={startRunRequiredInputs.missingNodeParams}
+          scopedNodeCount={pendingRunIncludedNodeIds?.length}
           nextRunIndex={runs.length + 1}
-          onCancel={() => setShowStartRunModal(false)}
+          onCancel={() => {
+            setShowStartRunModal(false);
+      setPendingRunIncludedNodeIds(null);
+      setPreviewScopeTargetIds(null);
+            setPendingRunIncludedNodeIds(null);
+          }}
           onOpenInputsConfig={() => setInputsModalScope('blueprint')}
-          onSubmit={handleCreateAndStartRun}
+          onSubmit={(payload) =>
+            handleCreateAndStartRun({
+              ...payload,
+              ...(pendingRunIncludedNodeIds?.length
+                ? { includedNodeIds: pendingRunIncludedNodeIds }
+                : {}),
+            })
+          }
         />
       )}
 

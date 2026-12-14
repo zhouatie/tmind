@@ -1,6 +1,7 @@
 import { hierarchy, type HierarchyNode } from 'd3-hierarchy';
 import type { Edge, Node } from '@xyflow/react';
 import { summarizeHiddenSubtree } from './node-collapse';
+import { getManualBlockedNodeIds } from './execution-scope';
 import { resolveNodeDisplay } from './node-display';
 import { resolveContextCwdClient } from './directory-path';
 import type {
@@ -34,6 +35,8 @@ export interface MindNodeData extends Record<string, unknown> {
   isRunMode?: boolean;
   isSupervisorActive?: boolean;
   isMultiSelected?: boolean;
+  isManualSubtree?: boolean;
+  isExcludedFromRun?: boolean;
   paramHighlightRole?: NodeParamHighlightRole;
   paramHighlightMode?: 'none' | 'param' | 'node';
   highlightedRootParamIds?: Set<string>;
@@ -198,8 +201,11 @@ export function estimateNodeWidth(
   direction: LayoutDirection = 'horizontal'
 ): number {
   const isRoot = node.kind === 'root';
-  // padding (24) + border (2) + icon (20) + gap (8) + reserved status-dot space (14 for non-root) + optional pause icon (28)
-  const chromeWidth = isRoot ? 54 : 68 + (node.pauseAfter ? 28 : 0);
+  // padding (24) + border (2) + icon (20) + gap (8) + reserved status-dot space (14 for non-root) + optional pause/manual icons (28 each)
+  const chromeWidth =
+    isRoot
+      ? 54
+      : 68 + (node.pauseAfter ? 28 : 0) + (node.manualOnly ? 28 : 0);
   const maxBaseWidth =
     direction === 'vertical'
       ? isRoot
@@ -403,6 +409,7 @@ export function buildMindmapGraph(
     };
   };
 
+  const manualBlockedIds = getManualBlockedNodeIds(doc);
   const rootHierarchy = hierarchy<TreeItem>(buildItem(rootNode), (d) => d.children);
   const flowNodes: Node<MindNodeData>[] = [];
   const flowEdges: Edge[] = [];
@@ -505,6 +512,7 @@ export function buildMindmapGraph(
           estimatedHeight: visualH,
           tool: wfNode.toolId ? toolsById.get(wfNode.toolId) : undefined,
           runtime: states[wfNode.id],
+          isManualSubtree: manualBlockedIds.has(wfNode.id),
           ...(wfNode.kind === 'root'
             ? {
                 rootParams: options.rootParams,
@@ -518,21 +526,24 @@ export function buildMindmapGraph(
     }
 
     for (const link of rootHierarchy.links()) {
-      const targetRuntime = states[link.target.data.node.id];
+      const targetId = link.target.data.node.id;
+      const targetRuntime = states[targetId];
+      const isManualEdge = manualBlockedIds.has(targetId);
       const isActive =
         targetRuntime?.status === 'running' ||
         targetRuntime?.status === 'ready' ||
         targetRuntime?.status === 'waiting';
 
       flowEdges.push({
-        id: `${link.source.data.node.id}->${link.target.data.node.id}`,
+        id: `${link.source.data.node.id}->${targetId}`,
         source: link.source.data.node.id,
-        target: link.target.data.node.id,
+        target: targetId,
         type: 'default',
         animated: targetRuntime?.status === 'running',
         style: {
           stroke: isActive ? '#0071E3' : '#D2D2D7',
           strokeWidth: 1.5,
+          ...(isManualEdge ? { strokeDasharray: '4 4' } : {}),
         },
       });
     }
@@ -667,6 +678,7 @@ export function buildMindmapGraph(
         estimatedHeight: estimatedH,
         tool: wfNode.toolId ? toolsById.get(wfNode.toolId) : undefined,
         runtime: states[wfNode.id],
+        isManualSubtree: manualBlockedIds.has(wfNode.id),
         ...(wfNode.kind === 'root'
           ? {
               rootParams: options.rootParams,
@@ -680,21 +692,24 @@ export function buildMindmapGraph(
   }
 
   for (const link of rootHierarchy.links()) {
-    const targetRuntime = states[link.target.data.node.id];
+    const targetId = link.target.data.node.id;
+    const targetRuntime = states[targetId];
+    const isManualEdge = manualBlockedIds.has(targetId);
     const isActive =
       targetRuntime?.status === 'running' ||
       targetRuntime?.status === 'ready' ||
       targetRuntime?.status === 'waiting';
 
     flowEdges.push({
-      id: `${link.source.data.node.id}->${link.target.data.node.id}`,
+      id: `${link.source.data.node.id}->${targetId}`,
       source: link.source.data.node.id,
-      target: link.target.data.node.id,
+      target: targetId,
       type: 'default',
       animated: targetRuntime?.status === 'running',
       style: {
         stroke: isActive ? '#0071E3' : '#D2D2D7',
         strokeWidth: 1.5,
+        ...(isManualEdge ? { strokeDasharray: '4 4' } : {}),
       },
     });
   }

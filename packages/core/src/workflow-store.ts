@@ -709,6 +709,7 @@ export interface ClipboardNodeInput {
   title?: string;
   params?: Record<string, unknown>;
   pauseAfter?: boolean;
+  manualOnly?: boolean;
 }
 
 function cloneParamsRecord(params?: Record<string, unknown>): Record<string, unknown> {
@@ -744,6 +745,7 @@ export function instantiatePastedSubtrees(
       title: typeof item.title === 'string' ? item.title : undefined,
       params: item.params,
       pauseAfter: Boolean(item.pauseAfter),
+      manualOnly: Boolean(item.manualOnly),
     });
   }
 
@@ -790,6 +792,7 @@ export function instantiatePastedSubtrees(
       title,
       params: cloneParamsRecord(entry.params),
       ...(entry.pauseAfter ? { pauseAfter: true } : {}),
+      ...(entry.manualOnly ? { manualOnly: true } : {}),
       createdAt: now,
     });
 
@@ -980,6 +983,7 @@ function cloneNodesWithFreshIds(
     title: n.kind === 'root' ? rootTitle : n.title,
     params: n.kind === 'root' || clearParams ? {} : { ...n.params },
     ...(n.pauseAfter ? { pauseAfter: true } : {}),
+    ...(n.manualOnly ? { manualOnly: true } : {}),
     ...(clearRuntimeContext || clearParams || !n.resolvedTitle
       ? {}
       : { resolvedTitle: n.resolvedTitle }),

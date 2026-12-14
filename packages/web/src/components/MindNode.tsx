@@ -26,6 +26,8 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     isRunMode,
     isSupervisorActive,
     isMultiSelected,
+    isManualSubtree,
+    isExcludedFromRun,
     paramHighlightRole,
     paramHighlightMode,
     highlightedRootParamIds,
@@ -123,7 +125,7 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
 
   const nodePill = (
     <div
-      className={`mind-node ${isRoot ? 'is-root' : ''} ${isVertical ? 'is-vertical' : ''} ${hasDetail ? 'has-detail' : ''} ${isCollapsed ? 'is-collapsed' : ''} ${selected ? 'is-selected' : ''} ${isMultiSelected ? 'is-multi-selected' : ''} ${isWaiting ? 'is-waiting' : ''} ${isSupervisorActive ? 'is-supervisor-active' : ''} ${paramRoleClass}`}
+      className={`mind-node ${isRoot ? 'is-root' : ''} ${isVertical ? 'is-vertical' : ''} ${hasDetail ? 'has-detail' : ''} ${isCollapsed ? 'is-collapsed' : ''} ${selected ? 'is-selected' : ''} ${isMultiSelected ? 'is-multi-selected' : ''} ${isWaiting ? 'is-waiting' : ''} ${isSupervisorActive ? 'is-supervisor-active' : ''} ${!isRoot && node.manualOnly ? 'is-manual-only' : ''} ${!isRoot && isManualSubtree ? 'is-manual-subtree' : ''} ${!isRoot && isExcludedFromRun ? 'is-excluded-from-run' : ''} ${paramRoleClass}`}
       data-node-id={node.id}
       onContextMenu={handleContextMenu}
       onDoubleClick={
@@ -152,6 +154,12 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
           </span>
         )}
       </span>
+
+      {!isRoot && node.manualOnly && (
+        <span className="mind-node-manual" title="仅手动执行">
+          <Icon name="hand" color="#6A6A6A" />
+        </span>
+      )}
 
       {!isRoot && node.pauseAfter && (
         <span className="mind-node-pause" title="执行后暂停">

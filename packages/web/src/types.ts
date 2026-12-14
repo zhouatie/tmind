@@ -143,6 +143,7 @@ export interface WorkflowNode {
   title: string;
   params: Record<string, unknown>;
   pauseAfter?: boolean;
+  manualOnly?: boolean;
   resolvedTitle?: string;
   resolvedContext?: Record<string, string>;
   createdAt: string;
@@ -360,6 +361,7 @@ export interface WorkflowRun {
   status: RunStatus;
   inputs: Record<string, unknown>;
   paramOverridesByNode?: Record<string, Record<string, unknown>>;
+  includedNodeIds?: string[];
   snapshot?: WorkflowRunSnapshot;
   supervisor?: SupervisorRuntimeState;
   createdAt: string;
@@ -377,6 +379,7 @@ export interface WorkflowRunSummary {
   status: RunStatus;
   inputs: Record<string, unknown>;
   paramOverridesByNode?: Record<string, Record<string, unknown>>;
+  includedNodeIds?: string[];
   cleanableCount?: number;
   supervisorStatus?: SupervisorStatus;
   supervisorInterventions?: number;

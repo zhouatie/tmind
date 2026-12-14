@@ -21,6 +21,7 @@ export interface StartRunModalProps {
   inputs: ToolParamField[];
   inputConsumersByKey?: Record<string, RootDisplayParamConsumer[]>;
   missingNodeParams?: MissingNodeParamItem[];
+  scopedNodeCount?: number;
   nextRunIndex: number;
   onCancel: () => void;
   onOpenInputsConfig: () => void;
@@ -40,6 +41,7 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
   inputs,
   inputConsumersByKey,
   missingNodeParams = [],
+  scopedNodeCount,
   nextRunIndex,
   onCancel,
   onOpenInputsConfig,
@@ -302,7 +304,9 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
     <div className="modal-backdrop" onMouseDown={onCancel}>
       <div className="modal-panel" onMouseDown={(e) => e.stopPropagation()}>
         <div className="modal-header">
-          <h2 className="modal-title">新一轮</h2>
+          <h2 className="modal-title">
+            {scopedNodeCount ? `新一轮 · ${scopedNodeCount} 节点` : '新一轮'}
+          </h2>
           <div className="drawer-actions">
             <button
               type="button"

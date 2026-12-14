@@ -35,6 +35,7 @@ import {
   hasDynamicTemplatePlaceholder,
   instantiatePastedSubtrees,
   mutateTreeViewNode,
+  normalizeIncludedNodeIds,
   normalizeWorkflowNote,
   parseOutputJson,
   readTreeViewFile,
@@ -455,7 +456,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     };
 
     const doc = getRunDoc(run);
-    const nextRunStatus = computeRunStatus(doc, run.states);
+    const nextRunStatus = computeRunStatus(doc, run.states, run.includedNodeIds);
     const nextCleanableCount = countCleanableStates(run.states);
     run.status = nextRunStatus;
     if (nextRunStatus === 'success' || nextRunStatus === 'failed' || nextRunStatus === 'stopped') {
@@ -1606,6 +1607,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       title?: string;
       params?: Record<string, unknown>;
       pauseAfter?: boolean;
+      manualOnly?: boolean;
       autoRun?: boolean;
     };
 
@@ -1656,6 +1658,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       title,
       params,
       ...(body.pauseAfter ? { pauseAfter: true } : {}),
+      ...(body.manualOnly ? { manualOnly: true } : {}),
       createdAt: new Date().toISOString(),
     };
 
@@ -1690,6 +1693,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       title?: string;
       params?: Record<string, unknown>;
       pauseAfter?: boolean;
+      manualOnly?: boolean;
       autoRun?: boolean;
     };
 
@@ -1721,6 +1725,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
 
     const nextPauseAfter =
       body.pauseAfter !== undefined ? Boolean(body.pauseAfter) : target.pauseAfter;
+    const nextManualOnly =
+      body.manualOnly !== undefined ? Boolean(body.manualOnly) : target.manualOnly;
 
     const updatedNodes = doc.nodes.map((n) =>
       n.id === nodeId
@@ -1729,6 +1735,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
             title: nextTitle,
             params: nextParams,
             ...(nextPauseAfter ? { pauseAfter: true } : { pauseAfter: undefined }),
+            ...(nextManualOnly ? { manualOnly: true } : { manualOnly: undefined }),
             ...(body.params ? { resolvedTitle: undefined, resolvedContext: undefined } : {}),
           }
         : n
@@ -1746,6 +1753,44 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       void engine.runNode(saved, nodeId).catch(() => {});
     }
 
+    return c.json({ workflow: saved });
+  });
+
+  app.post('/api/workflows/:id/nodes/batch-update', async (c) => {
+    const workflowId = c.req.param('id');
+    const doc = store.load(workflowId);
+    if (!doc) {
+      return c.json({ error: `Workflow not found: ${workflowId}` }, 404);
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      nodeIds?: unknown;
+      manualOnly?: boolean;
+      pauseAfter?: boolean;
+    };
+    const rawIds = Array.isArray(body.nodeIds)
+      ? body.nodeIds.filter((id): id is string => typeof id === 'string')
+      : [];
+    const targetIds = new Set(rawIds);
+    if (targetIds.size === 0) {
+      return c.json({ error: 'No nodes specified' }, 400);
+    }
+
+    const updatedNodes = doc.nodes.map((n) => {
+      if (n.kind !== 'tool' || !targetIds.has(n.id)) return n;
+      const nextPauseAfter =
+        body.pauseAfter !== undefined ? Boolean(body.pauseAfter) : n.pauseAfter;
+      const nextManualOnly =
+        body.manualOnly !== undefined ? Boolean(body.manualOnly) : n.manualOnly;
+      return {
+        ...n,
+        ...(nextPauseAfter ? { pauseAfter: true } : { pauseAfter: undefined }),
+        ...(nextManualOnly ? { manualOnly: true } : { manualOnly: undefined }),
+      };
+    });
+
+    const saved = store.save({ ...doc, nodes: updatedNodes });
+    broadcast({ type: 'workflow:updated', payload: { workflowId: saved.id, name: saved.name } });
     return c.json({ workflow: saved });
   });
 
@@ -2007,11 +2052,21 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     const body = (await c.req.json().catch(() => ({}))) as {
       fromNodeId?: string;
       inputs?: Record<string, unknown>;
+      includedNodeIds?: string[];
+      reuseCompletedNodeIds?: string[];
     };
+    const includedNodeIds = Array.isArray(body.includedNodeIds)
+      ? body.includedNodeIds.filter((id): id is string => typeof id === 'string')
+      : undefined;
+    const reuseCompletedNodeIds = Array.isArray(body.reuseCompletedNodeIds)
+      ? body.reuseCompletedNodeIds.filter((id): id is string => typeof id === 'string')
+      : undefined;
     void engine
       .runWorkflow(doc, {
         fromNodeId: body.fromNodeId,
         inputs: body.inputs,
+        ...(includedNodeIds !== undefined ? { includedNodeIds } : {}),
+        ...(reuseCompletedNodeIds !== undefined ? { reuseCompletedNodeIds } : {}),
         keepDaemons: true,
       })
       .catch(() => {});
@@ -2171,15 +2226,21 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       name?: string;
       inputs?: Record<string, unknown>;
       paramOverridesByNode?: Record<string, Record<string, unknown>>;
+      includedNodeIds?: string[];
       fromNodeId?: string;
       start?: boolean;
       supervisor?: Partial<SupervisorConfig>;
     };
 
+    const includedNodeIds = Array.isArray(body.includedNodeIds)
+      ? body.includedNodeIds.filter((id): id is string => typeof id === 'string')
+      : undefined;
+
     const run = runs.create(doc, {
       name: body.name,
       inputs: body.inputs,
       paramOverridesByNode: body.paramOverridesByNode,
+      ...(includedNodeIds !== undefined ? { includedNodeIds } : {}),
     });
     activeRuns.set(runCacheKey(doc.id, run.id), run);
     broadcast({
@@ -2205,6 +2266,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           runId: run.id,
           inputs: run.inputs,
           paramOverridesByNode: run.paramOverridesByNode,
+          ...(run.includedNodeIds ? { includedNodeIds: run.includedNodeIds } : {}),
           fromNodeId: body.fromNodeId,
           keepDaemons: true,
         })
@@ -2300,6 +2362,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       title?: string;
       params?: Record<string, unknown>;
       pauseAfter?: boolean;
+      manualOnly?: boolean;
       autoRun?: boolean;
     };
 
@@ -2351,6 +2414,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       title,
       params,
       ...(body.pauseAfter ? { pauseAfter: true } : {}),
+      ...(body.manualOnly ? { manualOnly: true } : {}),
       createdAt: new Date().toISOString(),
     };
 
@@ -2393,6 +2457,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       title?: string;
       params?: Record<string, unknown>;
       pauseAfter?: boolean;
+      manualOnly?: boolean;
       autoRun?: boolean;
     };
 
@@ -2425,6 +2490,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
 
     const nextPauseAfter =
       body.pauseAfter !== undefined ? Boolean(body.pauseAfter) : target.pauseAfter;
+    const nextManualOnly =
+      body.manualOnly !== undefined ? Boolean(body.manualOnly) : target.manualOnly;
 
     run.snapshot!.nodes = run.snapshot!.nodes.map((n) =>
       n.id === nodeId
@@ -2433,6 +2500,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
             title: nextTitle,
             params: nextParams,
             ...(nextPauseAfter ? { pauseAfter: true } : { pauseAfter: undefined }),
+            ...(nextManualOnly ? { manualOnly: true } : { manualOnly: undefined }),
           }
         : n
     );
@@ -2461,6 +2529,51 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         .catch(() => {});
     }
 
+    return c.json({ run });
+  });
+
+  app.post('/api/workflows/:id/runs/:runId/nodes/batch-update', async (c) => {
+    const workflowId = c.req.param('id');
+    const runId = c.req.param('runId');
+    const editable = getEditableRun(workflowId, runId);
+    if ('error' in editable) {
+      return c.json({ error: editable.error }, editable.status);
+    }
+    const { run } = editable;
+    const body = (await c.req.json().catch(() => ({}))) as {
+      nodeIds?: unknown;
+      manualOnly?: boolean;
+      pauseAfter?: boolean;
+    };
+    const rawIds = Array.isArray(body.nodeIds)
+      ? body.nodeIds.filter((id): id is string => typeof id === 'string')
+      : [];
+    const targetIds = new Set(rawIds);
+    if (targetIds.size === 0) {
+      return c.json({ error: 'No nodes specified' }, 400);
+    }
+
+    run.snapshot!.nodes = run.snapshot!.nodes.map((n) => {
+      if (n.kind !== 'tool' || !targetIds.has(n.id)) return n;
+      const nextPauseAfter =
+        body.pauseAfter !== undefined ? Boolean(body.pauseAfter) : n.pauseAfter;
+      const nextManualOnly =
+        body.manualOnly !== undefined ? Boolean(body.manualOnly) : n.manualOnly;
+      return {
+        ...n,
+        ...(nextPauseAfter ? { pauseAfter: true } : { pauseAfter: undefined }),
+        ...(nextManualOnly ? { manualOnly: true } : { manualOnly: undefined }),
+      };
+    });
+
+    const updatedDoc = getRunDoc(run);
+    run.status = computeRunStatus(updatedDoc, run.states, run.includedNodeIds);
+    const saved = runs.save(run);
+    run.updatedAt = saved.updatedAt;
+    broadcast({
+      type: 'run:updated',
+      payload: { workflowId, run: toRunSummary(run), snapshotUpdated: true },
+    });
     return c.json({ run });
   });
 
@@ -2542,8 +2655,12 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     }
 
     run.snapshot!.nodes = run.snapshot!.nodes.filter((n) => !toRemove.has(n.id));
+    if (run.includedNodeIds) {
+      const nextIncluded = run.includedNodeIds.filter((id) => !toRemove.has(id));
+      run.includedNodeIds = nextIncluded.length > 0 ? nextIncluded : undefined;
+    }
     const updatedDoc = getRunDoc(run);
-    run.status = computeRunStatus(updatedDoc, run.states);
+    run.status = computeRunStatus(updatedDoc, run.states, run.includedNodeIds);
     if (run.status === 'success' || run.status === 'failed' || run.status === 'stopped') {
       run.endedAt = run.endedAt || new Date().toISOString();
     } else {
@@ -2681,8 +2798,12 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     }
 
     run.snapshot!.nodes = run.snapshot!.nodes.filter((n) => !toRemove.has(n.id));
+    if (run.includedNodeIds) {
+      const nextIncluded = run.includedNodeIds.filter((id) => !toRemove.has(id));
+      run.includedNodeIds = nextIncluded.length > 0 ? nextIncluded : undefined;
+    }
     const updatedDoc = getRunDoc(run);
-    run.status = computeRunStatus(updatedDoc, run.states);
+    run.status = computeRunStatus(updatedDoc, run.states, run.includedNodeIds);
     if (run.status === 'success' || run.status === 'failed' || run.status === 'stopped') {
       run.endedAt = run.endedAt || new Date().toISOString();
     } else {
@@ -2714,7 +2835,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           force,
         });
         run.states = { ...run.states, ...cleanupRes.states };
-        run.status = computeRunStatus(doc, run.states);
+        run.status = computeRunStatus(doc, run.states, run.includedNodeIds);
         runs.save(run);
         broadcast({
           type: 'run:updated',
@@ -2785,7 +2906,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       force: Boolean(body.force),
     });
     run.states = { ...run.states, ...result.states };
-    run.status = computeRunStatus(doc, run.states);
+    run.status = computeRunStatus(doc, run.states, run.includedNodeIds);
     if (run.status === 'success' || run.status === 'failed' || run.status === 'stopped') {
       run.endedAt = run.endedAt || new Date().toISOString();
     }
@@ -2808,7 +2929,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     await engine.stopRun(workflowId, runId);
     const liveStates = engine.getWorkflowStates(workflowId, runId);
     run.states = { ...run.states, ...liveStates };
-    run.status = computeRunStatus(getRunDoc(run), run.states);
+    run.status = computeRunStatus(getRunDoc(run), run.states, run.includedNodeIds);
     run.endedAt = new Date().toISOString();
     runs.save(run);
     broadcast({
@@ -2838,7 +2959,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         await engine.stopRun(workflowId, runId);
         const liveStates = engine.getWorkflowStates(workflowId, runId);
         run.states = { ...run.states, ...liveStates };
-        run.status = computeRunStatus(getRunDoc(run), run.states);
+        run.status = computeRunStatus(getRunDoc(run), run.states, run.includedNodeIds);
         run.endedAt = run.endedAt || new Date().toISOString();
       }
       run.archivedAt = run.archivedAt || new Date().toISOString();
@@ -2853,6 +2974,71 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       payload: { workflowId, run: toRunSummary(run) },
     });
     return c.json({ ok: true, run });
+  });
+
+  app.post('/api/workflows/:id/runs/:runId/run', async (c) => {
+    const workflowId = c.req.param('id');
+    const runId = c.req.param('runId');
+    const run = getOrLoadRun(workflowId, runId);
+    if (!run) {
+      return c.json({ error: `Run not found: ${runId}` }, 404);
+    }
+    const doc = getRunDoc(run);
+    if (!doc) {
+      return c.json({ error: `Workflow not found: ${workflowId}` }, 404);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      fromNodeId?: string;
+      includedNodeIds?: string[];
+      reuseCompletedNodeIds?: string[];
+    };
+    const rawIncluded = Array.isArray(body.includedNodeIds)
+      ? body.includedNodeIds.filter((id): id is string => typeof id === 'string')
+      : undefined;
+    const normalizedIncluded =
+      rawIncluded !== undefined ? normalizeIncludedNodeIds(doc, rawIncluded) : undefined;
+    const reuseCompletedNodeIds = Array.isArray(body.reuseCompletedNodeIds)
+      ? body.reuseCompletedNodeIds.filter((id): id is string => typeof id === 'string')
+      : undefined;
+
+    let runMetaChanged = false;
+    if (run.archivedAt) {
+      run.archivedAt = undefined;
+      runMetaChanged = true;
+    }
+    if (run.includedNodeIds && normalizedIncluded && normalizedIncluded.length > 0) {
+      const merged = normalizeIncludedNodeIds(doc, [...run.includedNodeIds, ...normalizedIncluded]);
+      if (merged && merged.length !== run.includedNodeIds.length) {
+        run.includedNodeIds = merged;
+        runMetaChanged = true;
+      }
+    }
+    if (runMetaChanged) {
+      const saved = runs.save(run);
+      run.updatedAt = saved.updatedAt;
+      broadcast({
+        type: 'run:updated',
+        payload: { workflowId, run: toRunSummary(run) },
+      });
+    }
+
+    void engine
+      .runWorkflow(doc, {
+        runId: run.id,
+        inputs: run.inputs,
+        paramOverridesByNode: run.paramOverridesByNode,
+        fromNodeId: body.fromNodeId,
+        ...(normalizedIncluded !== undefined
+          ? { includedNodeIds: normalizedIncluded }
+          : run.includedNodeIds
+            ? { includedNodeIds: run.includedNodeIds }
+            : {}),
+        ...(reuseCompletedNodeIds?.length ? { reuseCompletedNodeIds } : {}),
+        keepDaemons: true,
+      })
+      .catch(() => {});
+
+    return c.json({ ok: true });
   });
 
   app.post('/api/workflows/:id/runs/:runId/nodes/:nodeId/run', async (c) => {
@@ -2894,11 +3080,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       });
     }
     if (body.cascade) {
+      const scopedIncluded =
+        run.includedNodeIds && run.includedNodeIds.includes(nodeId)
+          ? run.includedNodeIds
+          : undefined;
       void engine
         .runWorkflow(doc, {
           runId: run.id,
           inputs: run.inputs,
           fromNodeId: nodeId,
+          ...(scopedIncluded ? { includedNodeIds: scopedIncluded } : {}),
           paramOverridesByNode: mergedOverridesByNode,
           keepDaemons: true,
         })
@@ -2940,10 +3131,15 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         payload: { workflowId, run: toRunSummary(run) },
       });
     }
+    const scopedIncluded =
+      run.includedNodeIds && run.includedNodeIds.includes(nodeId)
+        ? run.includedNodeIds
+        : undefined;
     void engine
       .continueFromNode(doc, nodeId, {
         runId: run.id,
         inputs: run.inputs,
+        ...(scopedIncluded ? { includedNodeIds: scopedIncluded } : {}),
         paramOverridesByNode: run.paramOverridesByNode,
         keepDaemons: true,
       })
@@ -3010,12 +3206,17 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       });
     }
 
+    const scopedIncluded =
+      run.includedNodeIds && run.includedNodeIds.includes(nodeId)
+        ? run.includedNodeIds
+        : undefined;
     void engine
       .followUpNode(doc, nodeId, input, {
         runId: run.id,
         inputs: run.inputs,
         paramOverrides: run.paramOverridesByNode?.[nodeId],
         paramOverridesByNode: run.paramOverridesByNode,
+        ...(scopedIncluded ? { includedNodeIds: scopedIncluded } : {}),
         continueOnSuccess:
           typeof body.continueOnSuccess === 'boolean' ? body.continueOnSuccess : true,
         keepDaemons: true,
@@ -3090,6 +3291,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         title: node.title,
         resolvedTitle: st?.resolvedTitle,
         pauseAfter: Boolean(node.pauseAfter),
+        manualOnly: Boolean(node.manualOnly),
         ...(manifest
           ? {
               toolName: manifest.name,
@@ -3129,8 +3331,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       run: {
         id: run.id,
         name: run.name,
-        status: computeRunStatus(doc, liveStates),
+        status: computeRunStatus(doc, liveStates, run.includedNodeIds),
         inputs: run.inputs,
+        ...(run.includedNodeIds?.length ? { includedNodeIds: run.includedNodeIds } : {}),
         startedAt: run.startedAt,
         updatedAt: run.updatedAt,
         ...(run.endedAt ? { endedAt: run.endedAt } : {}),

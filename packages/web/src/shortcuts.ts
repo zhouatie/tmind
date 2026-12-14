@@ -16,6 +16,7 @@ export interface TargetElementLike {
 export type CanvasShortcutAction =
   | 'new-run'
   | 'execute-selected'
+  | 'execute-multi-selected'
   | 'toggle-collapse'
   | 'copy'
   | 'cut'
@@ -260,7 +261,7 @@ export function resolveCanvasShortcutAction(
   if (isExecuteShortcut(e)) {
     const selectedCount = ctx.selectedCount ?? (ctx.selectedNodeKind ? 1 : 0);
     if (selectedCount > 1) {
-      return null;
+      return ctx.hasSelectedToolNodes ? 'execute-multi-selected' : null;
     }
     if (!ctx.selectedNodeKind || ctx.selectedNodeKind === 'root') {
       return 'new-run';

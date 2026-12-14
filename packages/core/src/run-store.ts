@@ -1,6 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { ensureDir, getRunsDir } from './paths.js';
+import {
+  normalizeIncludedNodeIds,
+  resolveDefaultAutoExecutionScope,
+} from './execution-scope.js';
 import { createId, normalizeWorkflowNote, resolveWorkflowInputs } from './workflow-store.js';
 import type {
   NodeRuntimeState,
@@ -32,12 +36,24 @@ export function getRunDir(workflowId: string, runId?: string): string {
 
 export function computeRunStatus(
   doc: WorkflowDocument | undefined,
-  states: Record<string, NodeRuntimeState>
+  states: Record<string, NodeRuntimeState>,
+  includedNodeIds?: readonly string[]
 ): RunStatus {
-  const toolNodes = doc ? doc.nodes.filter((n) => n.kind === 'tool') : [];
+  const allToolNodes = doc ? doc.nodes.filter((n) => n.kind === 'tool') : [];
+  let expectedToolNodes = allToolNodes;
+  if (doc) {
+    if (includedNodeIds !== undefined) {
+      const includedSet = new Set(normalizeIncludedNodeIds(doc, includedNodeIds) || []);
+      expectedToolNodes = allToolNodes.filter((n) => includedSet.has(n.id));
+    } else {
+      const autoSet = new Set(resolveDefaultAutoExecutionScope(doc, 'root'));
+      expectedToolNodes = allToolNodes.filter((n) => autoSet.has(n.id));
+    }
+  }
+
   const relevantStates =
-    toolNodes.length > 0
-      ? toolNodes.map((n) => states[n.id]).filter((s): s is NodeRuntimeState => Boolean(s))
+    allToolNodes.length > 0
+      ? allToolNodes.map((n) => states[n.id]).filter((s): s is NodeRuntimeState => Boolean(s))
       : Object.values(states);
 
   if (relevantStates.some((s) => s.status === 'running')) {
@@ -55,8 +71,8 @@ export function computeRunStatus(
   if (relevantStates.some((s) => s.status === 'ready')) {
     return 'ready';
   }
-  if (toolNodes.length > 0) {
-    const allCompleted = toolNodes.every((n) => {
+  if (expectedToolNodes.length > 0) {
+    const allCompleted = expectedToolNodes.every((n) => {
       const st = states[n.id]?.status;
       return st === 'success' || st === 'ready';
     });
@@ -153,6 +169,7 @@ export function createWorkflowRunSnapshot(doc: WorkflowDocument): WorkflowRunSna
       title: node.title,
       params: clonedParams,
       ...(node.pauseAfter ? { pauseAfter: true } : {}),
+      ...(node.manualOnly ? { manualOnly: true } : {}),
       createdAt: node.createdAt,
     };
   });
@@ -212,6 +229,9 @@ export function toRunSummary(run: WorkflowRun): WorkflowRunSummary {
     inputs: run.inputs,
     ...(run.paramOverridesByNode && Object.keys(run.paramOverridesByNode).length > 0
       ? { paramOverridesByNode: run.paramOverridesByNode }
+      : {}),
+    ...(run.includedNodeIds && run.includedNodeIds.length > 0
+      ? { includedNodeIds: run.includedNodeIds }
       : {}),
     ...(cleanableCount > 0 ? { cleanableCount } : {}),
     ...(run.supervisor?.status ? { supervisorStatus: run.supervisor.status } : {}),
@@ -330,7 +350,7 @@ export class RunStore {
 
       const effectiveDoc = resolveRunWorkflowDocument(parsed, options.doc);
       const nextStatus = mutated
-        ? computeRunStatus(effectiveDoc, hydratedStates)
+        ? computeRunStatus(effectiveDoc, hydratedStates, parsed.includedNodeIds)
         : options.normalizeDeadActive &&
             (parsed.status === 'running' || parsed.status === 'ready')
           ? 'stopped'
@@ -370,6 +390,7 @@ export class RunStore {
       name?: string;
       inputs?: Record<string, unknown>;
       paramOverridesByNode?: Record<string, Record<string, unknown>>;
+      includedNodeIds?: string[];
     } = {}
   ): WorkflowRun {
     const now = new Date().toISOString();
@@ -389,6 +410,10 @@ export class RunStore {
         }
       }
     }
+    const normalizedIncluded =
+      options.includedNodeIds !== undefined
+        ? normalizeIncludedNodeIds(doc, options.includedNodeIds)
+        : undefined;
     const existing = this.list(doc.id);
     const run: WorkflowRun = {
       version: 1,
@@ -399,6 +424,9 @@ export class RunStore {
       inputs: resolvedInputs,
       ...(Object.keys(cleanedOverrides).length > 0
         ? { paramOverridesByNode: cleanedOverrides }
+        : {}),
+      ...(normalizedIncluded && normalizedIncluded.length > 0
+        ? { includedNodeIds: normalizedIncluded }
         : {}),
       snapshot: createWorkflowRunSnapshot(doc),
       createdAt: now,

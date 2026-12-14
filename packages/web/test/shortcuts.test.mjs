@@ -312,12 +312,22 @@ test('copy, cut, paste, select-all, and delete shortcuts respect selection and f
     null
   );
 
-  // Multi-select disables Cmd+Enter single-node execute
+  // Multi-select maps Cmd+Enter to execute-multi-selected when tool nodes are selected
   assert.equal(
     mod.resolveCanvasShortcutAction(makeKeyEvent({ key: 'Enter', metaKey: true }), {
       ...ctx,
       selectedNodeKind: null,
       selectedCount: 3,
+      hasSelectedToolNodes: true,
+    }),
+    'execute-multi-selected'
+  );
+  assert.equal(
+    mod.resolveCanvasShortcutAction(makeKeyEvent({ key: 'Enter', metaKey: true }), {
+      ...ctx,
+      selectedNodeKind: null,
+      selectedCount: 2,
+      hasSelectedToolNodes: false,
     }),
     null
   );

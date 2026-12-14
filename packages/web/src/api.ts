@@ -285,6 +285,7 @@ export const api = {
       title?: string;
       params?: Record<string, unknown>;
       pauseAfter?: boolean;
+      manualOnly?: boolean;
       autoRun?: boolean;
     }
   ): Promise<{ workflow: WorkflowDocument; node: WorkflowNode }> {
@@ -300,6 +301,7 @@ export const api = {
       title?: string;
       params?: Record<string, unknown>;
       pauseAfter?: boolean;
+      manualOnly?: boolean;
       autoRun?: boolean;
     }
   ): Promise<{ workflow: WorkflowDocument }> {
@@ -310,6 +312,19 @@ export const api = {
         body: JSON.stringify(payload),
       }
     );
+  },
+  batchUpdateNodes(
+    workflowId: string,
+    payload: {
+      nodeIds: string[];
+      manualOnly?: boolean;
+      pauseAfter?: boolean;
+    }
+  ): Promise<{ workflow: WorkflowDocument }> {
+    return request(`/api/workflows/${encodeURIComponent(workflowId)}/nodes/batch-update`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
   },
   deleteNode(
     workflowId: string,
@@ -350,6 +365,7 @@ export const api = {
         title: string;
         params: Record<string, unknown>;
         pauseAfter?: boolean;
+        manualOnly?: boolean;
       }>;
     }
   ): Promise<{
@@ -400,10 +416,22 @@ export const api = {
       }
     );
   },
-  runWorkflow(workflowId: string, fromNodeId?: string): Promise<{ ok: boolean }> {
+  runWorkflow(
+    workflowId: string,
+    fromNodeId?: string,
+    options?: { includedNodeIds?: string[]; reuseCompletedNodeIds?: string[] }
+  ): Promise<{ ok: boolean }> {
     return request(`/api/workflows/${encodeURIComponent(workflowId)}/run`, {
       method: 'POST',
-      body: JSON.stringify({ fromNodeId }),
+      body: JSON.stringify({
+        fromNodeId,
+        ...(options?.includedNodeIds !== undefined
+          ? { includedNodeIds: options.includedNodeIds }
+          : {}),
+        ...(options?.reuseCompletedNodeIds !== undefined
+          ? { reuseCompletedNodeIds: options.reuseCompletedNodeIds }
+          : {}),
+      }),
     });
   },
   stopWorkflow(workflowId: string): Promise<{ ok: boolean }> {
@@ -447,6 +475,7 @@ export const api = {
       name?: string;
       inputs?: Record<string, unknown>;
       paramOverridesByNode?: Record<string, Record<string, unknown>>;
+      includedNodeIds?: string[];
       fromNodeId?: string;
       start?: boolean;
       supervisor?: Partial<SupervisorConfig>;
@@ -535,6 +564,7 @@ export const api = {
       title?: string;
       params?: Record<string, unknown>;
       pauseAfter?: boolean;
+      manualOnly?: boolean;
       autoRun?: boolean;
     }
   ): Promise<{ run: WorkflowRun; node: WorkflowNode }> {
@@ -554,6 +584,7 @@ export const api = {
       title?: string;
       params?: Record<string, unknown>;
       pauseAfter?: boolean;
+      manualOnly?: boolean;
       autoRun?: boolean;
     }
   ): Promise<{ run: WorkflowRun }> {
@@ -561,6 +592,23 @@ export const api = {
       `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}`,
       {
         method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+  batchUpdateRunNodes(
+    workflowId: string,
+    runId: string,
+    payload: {
+      nodeIds: string[];
+      manualOnly?: boolean;
+      pauseAfter?: boolean;
+    }
+  ): Promise<{ run: WorkflowRun }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/batch-update`,
+      {
+        method: 'POST',
         body: JSON.stringify(payload),
       }
     );
@@ -610,6 +658,7 @@ export const api = {
         title: string;
         params: Record<string, unknown>;
         pauseAfter?: boolean;
+        manualOnly?: boolean;
       }>;
     }
   ): Promise<{
@@ -665,6 +714,23 @@ export const api = {
   ): Promise<CleanupResult> {
     return request(
       `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/cleanup`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+  runRun(
+    workflowId: string,
+    runId: string,
+    payload: {
+      fromNodeId?: string;
+      includedNodeIds?: string[];
+      reuseCompletedNodeIds?: string[];
+    } = {}
+  ): Promise<{ ok: boolean }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/run`,
       {
         method: 'POST',
         body: JSON.stringify(payload),
