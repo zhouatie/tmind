@@ -92,6 +92,7 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
   onClose,
 }) => {
   const listRef = useRef<HTMLDivElement>(null);
+  const guidanceInputRef = useRef<HTMLTextAreaElement>(null);
   const [goalDraft, setGoalDraft] = useState(state?.config?.goal || '');
   const [allowShell, setAllowShell] = useState(state?.config?.allowShell !== false);
   const [guidanceDraft, setGuidanceDraft] = useState('');
@@ -114,6 +115,13 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
       el.scrollTop = el.scrollHeight;
     }
   }, [events.length]);
+
+  useEffect(() => {
+    const el = guidanceInputRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
+  }, [guidanceDraft, state]);
 
   const status = state?.status;
   const isLive =
@@ -181,7 +189,7 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
   return (
     <aside className="output-drawer supervisor-drawer" aria-label="流水线监工">
       <div className="drawer-header">
-        <div className="drawer-title-wrap">
+        <div className="supervisor-title-wrap">
           <span
             className={`status-dot ${
               isLive
@@ -195,10 +203,10 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
                       : 'stopped'
             }`}
           />
-          <span className="drawer-title-group">
-            <span className="drawer-title">监工</span>
-            <span className="drawer-detail">{statusLabel}</span>
-          </span>
+          <h2 className="drawer-title">
+            <span>监工</span>
+            <span className="drawer-title-detail">{statusLabel}</span>
+          </h2>
         </div>
         <div className="drawer-actions">
           {isLive ? (
@@ -328,29 +336,42 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
       </div>
 
       {state && (
-        <form className="drawer-composer supervisor-composer" onSubmit={(e) => void handleGuidanceSubmit(e)}>
-          <textarea
-            className="drawer-composer-input"
-            rows={2}
-            value={guidanceDraft}
-            placeholder="向监工发指令…"
-            disabled={busy}
-            onChange={(e) => setGuidanceDraft(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
-                e.preventDefault();
-                void handleGuidanceSubmit();
-              }
-            }}
-          />
-          <button
-            type="submit"
-            className="node-action-btn accent"
-            title="发送指令"
-            disabled={busy || !guidanceDraft.trim()}
-          >
-            <Icon name="send" color={guidanceDraft.trim() ? '#0071E3' : undefined} />
-          </button>
+        <form
+          className="drawer-composer supervisor-composer"
+          onSubmit={(e) => void handleGuidanceSubmit(e)}
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) {
+              e.preventDefault();
+              guidanceInputRef.current?.focus();
+            }
+          }}
+        >
+          <div className="drawer-composer-row">
+            <textarea
+              ref={guidanceInputRef}
+              className="drawer-composer-input supervisor-composer-input"
+              rows={1}
+              value={guidanceDraft}
+              placeholder="向监工发指令…"
+              disabled={busy}
+              onChange={(e) => setGuidanceDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  void handleGuidanceSubmit();
+                }
+              }}
+            />
+            <button
+              type="submit"
+              className="drawer-send-btn"
+              title="发送指令"
+              aria-label="发送指令"
+              disabled={busy || !guidanceDraft.trim()}
+            >
+              <Icon name="send" color="#FFFFFF" />
+            </button>
+          </div>
         </form>
       )}
     </aside>
