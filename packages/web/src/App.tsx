@@ -166,6 +166,7 @@ import {
   getEffectiveRunNodeParams,
   resolveDisplayedWorkflow,
 } from './run-snapshot';
+import { createViewSwitchGuard, shouldSkipRunSwitch } from './view-switch';
 
 const nodeTypes = {
   mindNode: MindNode,
@@ -328,6 +329,9 @@ const WorkspaceCanvas: React.FC = () => {
   workflowsRef.current = workflows;
   const activeRunIdRef = useRef<string | null>(null);
   activeRunIdRef.current = activeRunId;
+  const activeRunLoadedIdRef = useRef<string | null>(null);
+  activeRunLoadedIdRef.current = activeRun?.id ?? null;
+  const viewSwitchGuardRef = useRef(createViewSwitchGuard());
   const sidebarOpenRef = useRef<boolean>(sidebarOpen);
   sidebarOpenRef.current = sidebarOpen;
   const selectedNodeIdsRef = useRef<Set<string>>(selectedNodeIds);
@@ -607,19 +611,27 @@ const WorkspaceCanvas: React.FC = () => {
     }
   }, []);
 
-  const loadRunDetail = useCallback(async (workflowId: string, runId: string) => {
-    try {
-      const res = await api.getRun(workflowId, runId);
-      if (activeWorkflowIdRef.current === workflowId && activeRunIdRef.current === runId) {
-        setActiveRun(res.run);
+  const loadRunDetail = useCallback(
+    async (workflowId: string, runId: string, options: { switchToken?: number } = {}) => {
+      const isStillTarget = () =>
+        options.switchToken !== undefined
+          ? viewSwitchGuardRef.current.isCurrent(options.switchToken)
+          : activeWorkflowIdRef.current === workflowId && activeRunIdRef.current === runId;
+      try {
+        const res = await api.getRun(workflowId, runId);
+        if (isStillTarget()) {
+          setActiveRun(res.run);
+        }
+      } catch {
+        if (isStillTarget()) {
+          setActiveRunId(null);
+          activeRunIdRef.current = null;
+          setActiveRun(null);
+        }
       }
-    } catch {
-      if (activeWorkflowIdRef.current === workflowId && activeRunIdRef.current === runId) {
-        setActiveRunId(null);
-        setActiveRun(null);
-      }
-    }
-  }, []);
+    },
+    []
+  );
 
   const activeSupervisorSession = useMemo(() => {
     if (supervisorSessions.length === 0) return null;
@@ -721,19 +733,38 @@ const WorkspaceCanvas: React.FC = () => {
   );
 
   const loadWorkflowById = useCallback(
-    async (id: string, options: { autoSelectActiveRun?: boolean } = {}) => {
+    async (
+      id: string,
+      options: { autoSelectActiveRun?: boolean; switchToken?: number } = {}
+    ): Promise<boolean> => {
+      const baseToken = options.switchToken ?? viewSwitchGuardRef.current.current();
+      const isStillValid = () =>
+        options.switchToken !== undefined
+          ? viewSwitchGuardRef.current.isCurrent(options.switchToken)
+          : viewSwitchGuardRef.current.isBackgroundCurrent(
+              baseToken,
+              id,
+              activeWorkflowIdRef.current
+            );
+
       const res = await api.getWorkflow(id);
+      setWorkflows((prev) =>
+        prev.map((w) => (w.id === res.workflow.id ? res.workflow : w))
+      );
+      if (!isStillValid()) return false;
+
       const isBackgroundRefreshWhileInRun =
         !options.autoSelectActiveRun &&
         activeWorkflowIdRef.current === res.workflow.id &&
         Boolean(activeRunIdRef.current);
       if (!isBackgroundRefreshWhileInRun) {
-        applyWorkflowLayoutDirection(res.workflow, options.autoSelectActiveRun ? null : activeRunIdRef.current);
+        applyWorkflowLayoutDirection(
+          res.workflow,
+          options.autoSelectActiveRun ? null : activeRunIdRef.current
+        );
       }
       setActiveWorkflow(res.workflow);
-      setWorkflows((prev) =>
-        prev.map((w) => (w.id === res.workflow.id ? res.workflow : w))
-      );
+      activeWorkflowIdRef.current = res.workflow.id;
       setBlueprintStates(res.states);
       setRuns(res.runs);
 
@@ -746,7 +777,7 @@ const WorkspaceCanvas: React.FC = () => {
           activeRunIdRef.current = inProgress.id;
           setActiveRun(null);
           const runDetail = await api.getRun(id, inProgress.id).catch(() => null);
-          if (runDetail && activeWorkflowIdRef.current === id) {
+          if (runDetail && isStillValid()) {
             setActiveRun(runDetail.run);
           }
         } else {
@@ -755,6 +786,7 @@ const WorkspaceCanvas: React.FC = () => {
           setActiveRun(null);
         }
       }
+      return isStillValid();
     },
     [applyWorkflowLayoutDirection]
   );
@@ -785,15 +817,22 @@ const WorkspaceCanvas: React.FC = () => {
       measuredByIdRef.current.clear();
 
       const next = listRes.workflows[0];
+      const switchToken = viewSwitchGuardRef.current.begin();
       if (next) {
-        activeWorkflowIdRef.current = next.id;
-        await loadWorkflowById(next.id, { autoSelectActiveRun: true });
-        scheduleSmartViewport('smart', { duration: 200 });
+        const committed = await loadWorkflowById(next.id, {
+          autoSelectActiveRun: true,
+          switchToken,
+        });
+        if (committed) {
+          scheduleSmartViewport('smart', { duration: 200 });
+        }
       } else {
         setActiveWorkflow(null);
+        activeWorkflowIdRef.current = null;
         setBlueprintStates({});
         setRuns([]);
         setActiveRunId(null);
+        activeRunIdRef.current = null;
         setActiveRun(null);
       }
     }
@@ -812,9 +851,14 @@ const WorkspaceCanvas: React.FC = () => {
     setGlobalRuns(allRunsRes.runs);
     if (wfRes.workflows.length > 0) {
       const first = wfRes.workflows[0];
-      activeWorkflowIdRef.current = first.id;
-      await loadWorkflowById(first.id, { autoSelectActiveRun: true });
-      scheduleSmartViewport('smart', { duration: 0, delayMs: 60 });
+      const switchToken = viewSwitchGuardRef.current.begin();
+      const committed = await loadWorkflowById(first.id, {
+        autoSelectActiveRun: true,
+        switchToken,
+      });
+      if (committed) {
+        scheduleSmartViewport('smart', { duration: 0, delayMs: 60 });
+      }
     }
   }, [loadWorkflowById, scheduleSmartViewport]);
 
@@ -1385,10 +1429,6 @@ const WorkspaceCanvas: React.FC = () => {
           startedAt: res.run.startedAt,
           endedAt: res.run.endedAt,
         };
-        setRuns((prev) => {
-          const filtered = prev.filter((r) => r.id !== res.run.id);
-          return [createdSummary, ...filtered];
-        });
         const wfName =
           workflowsRef.current.find((w) => w.id === wfId)?.name || '';
         if (wfName) {
@@ -1396,20 +1436,27 @@ const WorkspaceCanvas: React.FC = () => {
         } else {
           void loadGlobalRuns();
         }
-        setActiveRunId(res.run.id);
-        activeRunIdRef.current = res.run.id;
-        setActiveRun(res.run);
         setPendingRunIncludedNodeIds(null);
         setPendingRunTargetNodeIds(null);
         setPendingRunSupervise(false);
         setPreviewScopeTargetIds(null);
-        const startedSup = res.supervisor || res.run.supervisor;
-        if (startedSup) {
-          const sid = startedSup.id || 'default';
-          setSupervisorSessions(res.run.supervisors || [startedSup]);
-          setActiveSupervisorIds([sid]);
-          setSelectedSupervisorId(sid);
-          setShowSupervisorDrawer(true);
+        if (activeWorkflowIdRef.current === wfId) {
+          viewSwitchGuardRef.current.begin();
+          setRuns((prev) => {
+            const filtered = prev.filter((r) => r.id !== res.run.id);
+            return [createdSummary, ...filtered];
+          });
+          setActiveRunId(res.run.id);
+          activeRunIdRef.current = res.run.id;
+          setActiveRun(res.run);
+          const startedSup = res.supervisor || res.run.supervisor;
+          if (startedSup) {
+            const sid = startedSup.id || 'default';
+            setSupervisorSessions(res.run.supervisors || [startedSup]);
+            setActiveSupervisorIds([sid]);
+            setSelectedSupervisorId(sid);
+            setShowSupervisorDrawer(true);
+          }
         }
       } finally {
         startingRunRef.current = false;
@@ -2335,7 +2382,8 @@ const WorkspaceCanvas: React.FC = () => {
   );
 
   const handleSwitchRunView = useCallback(
-    async (value: string) => {
+    async (value: string, existingSwitchToken?: number) => {
+      const switchToken = existingSwitchToken ?? viewSwitchGuardRef.current.begin();
       const wfId = activeWorkflowIdRef.current;
       if (!wfId) return;
       setPinnedParamId(null);
@@ -2347,11 +2395,13 @@ const WorkspaceCanvas: React.FC = () => {
         setActiveRun(null);
         return;
       }
-      if (value === activeRunIdRef.current) return;
+      if (shouldSkipRunSwitch(value, activeRunIdRef.current, activeRunLoadedIdRef.current)) {
+        return;
+      }
       setActiveRunId(value);
       activeRunIdRef.current = value;
       setActiveRun(null);
-      await loadRunDetail(wfId, value);
+      await loadRunDetail(wfId, value, { switchToken });
     },
     [loadRunDetail]
   );
@@ -2499,6 +2549,7 @@ const WorkspaceCanvas: React.FC = () => {
 
   const handleOpenStandaloneToolRun = useCallback(
     (run: ToolRun) => {
+      viewSwitchGuardRef.current.begin();
       setShowMemoDrawer(false);
       setContextMenu(null);
       setNodePicker(null);
@@ -2598,12 +2649,17 @@ const WorkspaceCanvas: React.FC = () => {
 
   const handleSelectGlobalRun = useCallback(
     async (item: GlobalRunItem) => {
+      const switchToken = viewSwitchGuardRef.current.begin();
+
       if (item.isStandaloneTool) {
         try {
           const res = await api.getToolRun(item.id);
+          if (!viewSwitchGuardRef.current.isCurrent(switchToken)) return;
           handleOpenStandaloneToolRun(res.toolRun);
         } catch (err) {
-          showToast(err instanceof Error ? err.message : String(err));
+          if (viewSwitchGuardRef.current.isCurrent(switchToken)) {
+            showToast(err instanceof Error ? err.message : String(err));
+          }
         }
         return;
       }
@@ -2612,7 +2668,10 @@ const WorkspaceCanvas: React.FC = () => {
       activeToolRunIdRef.current = null;
 
       if (item.workflowId === activeWorkflowIdRef.current) {
-        await handleSwitchRunView(item.isBlueprint ? BLUEPRINT_VIEW_VALUE : item.id);
+        await handleSwitchRunView(
+          item.isBlueprint ? BLUEPRINT_VIEW_VALUE : item.id,
+          switchToken
+        );
       } else {
         clearSelection();
         setPinnedParamId(null);
@@ -2621,26 +2680,33 @@ const WorkspaceCanvas: React.FC = () => {
         setContextMenu(null);
         setNodePicker(null);
         lastVisitedChildByParentRef.current.clear();
-        activeWorkflowIdRef.current = item.workflowId;
 
-        const res = await api.getWorkflow(item.workflowId);
-        if (activeWorkflowIdRef.current !== item.workflowId) return;
-        applyWorkflowLayoutDirection(res.workflow);
-        setActiveWorkflow(res.workflow);
-        setBlueprintStates(res.states);
-        setRuns(res.runs);
+        try {
+          const res = await api.getWorkflow(item.workflowId);
+          if (!viewSwitchGuardRef.current.isCurrent(switchToken)) return;
+          applyWorkflowLayoutDirection(res.workflow);
+          setActiveWorkflow(res.workflow);
+          activeWorkflowIdRef.current = res.workflow.id;
+          setBlueprintStates(res.states);
+          setRuns(res.runs);
 
-        if (item.isBlueprint) {
-          setActiveRunId(null);
-          activeRunIdRef.current = null;
-          setActiveRun(null);
-        } else {
-          setActiveRunId(item.id);
-          activeRunIdRef.current = item.id;
-          setActiveRun(null);
-          await loadRunDetail(item.workflowId, item.id);
+          if (item.isBlueprint) {
+            setActiveRunId(null);
+            activeRunIdRef.current = null;
+            setActiveRun(null);
+          } else {
+            setActiveRunId(item.id);
+            activeRunIdRef.current = item.id;
+            setActiveRun(null);
+            await loadRunDetail(item.workflowId, item.id, { switchToken });
+            if (!viewSwitchGuardRef.current.isCurrent(switchToken)) return;
+          }
+          scheduleSmartViewport('smart', { duration: 200 });
+        } catch (err) {
+          if (viewSwitchGuardRef.current.isCurrent(switchToken)) {
+            showToast(err instanceof Error ? err.message : String(err));
+          }
         }
-        scheduleSmartViewport('smart', { duration: 200 });
       }
     },
     [
@@ -3532,6 +3598,7 @@ const WorkspaceCanvas: React.FC = () => {
   };
 
   const handleSwitchWorkflow = async (id: string) => {
+    const switchToken = viewSwitchGuardRef.current.begin();
     if (id === activeWorkflow?.id) return;
     clearSelection();
     setPinnedParamId(null);
@@ -3542,9 +3609,19 @@ const WorkspaceCanvas: React.FC = () => {
     setContextMenu(null);
     setNodePicker(null);
     lastVisitedChildByParentRef.current.clear();
-    activeWorkflowIdRef.current = id;
-    await loadWorkflowById(id, { autoSelectActiveRun: true });
-    scheduleSmartViewport('smart', { duration: 200 });
+    try {
+      const committed = await loadWorkflowById(id, {
+        autoSelectActiveRun: true,
+        switchToken,
+      });
+      if (committed) {
+        scheduleSmartViewport('smart', { duration: 200 });
+      }
+    } catch (err) {
+      if (viewSwitchGuardRef.current.isCurrent(switchToken)) {
+        showToast(err instanceof Error ? err.message : String(err));
+      }
+    }
   };
 
   const handleCreateWorkflow = async (e: React.FormEvent) => {
@@ -3556,6 +3633,7 @@ const WorkspaceCanvas: React.FC = () => {
       ? await api.useTemplate(selectedTemplateId, name)
       : await api.createWorkflow(name);
 
+    viewSwitchGuardRef.current.begin();
     setWorkflows((prev) => [res.workflow, ...prev]);
     applyWorkflowLayoutDirection(res.workflow);
     setActiveWorkflow(res.workflow);
@@ -3601,6 +3679,7 @@ const WorkspaceCanvas: React.FC = () => {
     if (!activeWorkflow) return;
     const runId = activeRunIdRef.current || undefined;
     const res = await api.saveWorkflowAs(activeWorkflow.id, name, { runId });
+    viewSwitchGuardRef.current.begin();
     setWorkflows((prev) => [res.workflow, ...prev]);
     applyWorkflowLayoutDirection(res.workflow);
     setActiveWorkflow(res.workflow);
