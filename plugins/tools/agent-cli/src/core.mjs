@@ -201,7 +201,34 @@ export function writeContextFile(contextFilePath, metadata, fsImpl = fs) {
     return;
   }
   fsImpl.mkdirSync(path.dirname(contextFilePath), { recursive: true });
-  fsImpl.writeFileSync(contextFilePath, `${JSON.stringify(metadata, null, 2)}\n`, 'utf-8');
+  let existing = {};
+  if (typeof fsImpl.existsSync === 'function' && fsImpl.existsSync(contextFilePath)) {
+    try {
+      const parsed = JSON.parse(fsImpl.readFileSync(contextFilePath, 'utf-8'));
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        existing = parsed;
+      }
+    } catch {
+      // ignore malformed existing context file
+    }
+  }
+  const merged = { ...existing, ...metadata };
+  const content = `${JSON.stringify(merged, null, 2)}\n`;
+  if (typeof fsImpl.renameSync === 'function') {
+    const tmpPath = `${contextFilePath}.tmp.${process.pid}.${Date.now()}`;
+    try {
+      fsImpl.writeFileSync(tmpPath, content, 'utf-8');
+      fsImpl.renameSync(tmpPath, contextFilePath);
+      return;
+    } catch {
+      try {
+        fsImpl.rmSync?.(tmpPath, { force: true });
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
+  fsImpl.writeFileSync(contextFilePath, content, 'utf-8');
 }
 
 function defaultReadStdin() {
@@ -389,6 +416,104 @@ async function fetchLatestT3ReplyFallback(threadId, execCmd, env) {
     };
   } catch {
     return { metadata: {}, reply: '' };
+  }
+}
+
+const DEFAULT_THREAD_DISCOVERY_DELAYS_MS = [
+  400, 700, 1000, 1500, 2000, 2500, 3000, 3000, 3000, 3000,
+];
+
+function normalizeThreadTitle(text) {
+  return String(text || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+function getExpectedThreadTitle(request = {}) {
+  const explicit = normalizeThreadTitle(request.title);
+  if (explicit) return explicit;
+  const prompt = typeof request.prompt === 'string' ? request.prompt : '';
+  const firstNonEmptyLine = prompt
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .find(Boolean);
+  return normalizeThreadTitle(firstNonEmptyLine || '');
+}
+
+function threadTitleMatches(candidateTitle, expectedTitle) {
+  if (!candidateTitle || !expectedTitle) return false;
+  if (candidateTitle === expectedTitle) return true;
+  if (candidateTitle.length >= 8 && expectedTitle.startsWith(candidateTitle)) return true;
+  if (expectedTitle.length >= 8 && candidateTitle.startsWith(expectedTitle)) return true;
+  return false;
+}
+
+export function selectNewlyStartedT3Thread(threads, knownThreadIds, request = {}) {
+  if (!Array.isArray(threads) || threads.length === 0) {
+    return null;
+  }
+  const known = knownThreadIds instanceof Set ? knownThreadIds : new Set();
+  const newItems = threads.filter((item) => {
+    if (!item || typeof item !== 'object') return false;
+    const id = extractThreadMetadata(item).t3ThreadId;
+    if (!id || known.has(id)) return false;
+    return item.creationSource !== 'web';
+  });
+
+  if (newItems.length === 0) return null;
+  if (newItems.length === 1) return newItems[0];
+
+  let pool = newItems;
+  const expectedTitle = getExpectedThreadTitle(request);
+  if (expectedTitle) {
+    const titleMatched = pool.filter((item) => {
+      const candidateTitle = normalizeThreadTitle(extractThreadMetadata(item).t3ThreadTitle);
+      return threadTitleMatches(candidateTitle, expectedTitle);
+    });
+    if (titleMatched.length === 1) return titleMatched[0];
+    if (titleMatched.length > 1) pool = titleMatched;
+  }
+
+  if (request.provider || request.model) {
+    const modelMatched = pool.filter((item) => {
+      const meta = extractThreadMetadata(item);
+      if (request.provider && meta.providerInstanceId && meta.providerInstanceId !== request.provider) {
+        return false;
+      }
+      if (request.model && meta.model && meta.model !== request.model) {
+        return false;
+      }
+      return Boolean(
+        (request.provider && meta.providerInstanceId === request.provider) ||
+          (request.model && meta.model === request.model)
+      );
+    });
+    if (modelMatched.length === 1) return modelMatched[0];
+    if (modelMatched.length > 1) pool = modelMatched;
+  }
+
+  const runningMatched = pool.filter((item) => item.status === 'running' || Boolean(item.activeRunId));
+  if (runningMatched.length === 1) return runningMatched[0];
+
+  return null;
+}
+
+async function listProjectT3Threads(cwd, execCmd, env) {
+  try {
+    const res = await execCmd('t3', ['thread', 'list', '--project', cwd, '--json'], {
+      cwd,
+      env,
+      forwardStderr: false,
+      timeoutMs: 10_000,
+    });
+    if (res.code !== 0) return null;
+    const parsed = parseT3Json(res.stdout);
+    if (Array.isArray(parsed)) return parsed;
+    if (Array.isArray(parsed?.threads)) return parsed.threads;
+    return null;
+  } catch {
+    return null;
   }
 }
 
@@ -600,8 +725,11 @@ export async function executeAgent(request, deps = {}) {
   if (backend === 't3') {
     const existingThreadId =
       typeof request.threadId === 'string' ? request.threadId.trim() : '';
+    const onThreadDiscovered =
+      typeof request.onThreadDiscovered === 'function' ? request.onThreadDiscovered : null;
 
     let t3Args;
+    let knownThreadIds = null;
     if (existingThreadId) {
       t3Args = buildT3SendArgs({
         threadId: existingThreadId,
@@ -621,6 +749,17 @@ export async function executeAgent(request, deps = {}) {
         timeoutMs: 30_000,
       }).catch(() => {});
 
+      if (onThreadDiscovered) {
+        const beforeThreads = await listProjectT3Threads(cwd, execCmd, baseEnv);
+        if (Array.isArray(beforeThreads)) {
+          knownThreadIds = new Set(
+            beforeThreads
+              .map((item) => extractThreadMetadata(item).t3ThreadId)
+              .filter(Boolean)
+          );
+        }
+      }
+
       t3Args = buildT3StartArgs({
         cwd,
         title: request.title,
@@ -633,7 +772,41 @@ export async function executeAgent(request, deps = {}) {
       });
     }
 
-    const res = await execCmd('t3', t3Args, {
+    let earlyMetadata = {};
+    let discoveryCancelled = false;
+    let activeSleepTimer = null;
+    let resolveActiveSleep = null;
+
+    const cancelDiscovery = () => {
+      discoveryCancelled = true;
+      if (activeSleepTimer) {
+        clearTimeout(activeSleepTimer);
+        activeSleepTimer = null;
+      }
+      if (resolveActiveSleep) {
+        const fn = resolveActiveSleep;
+        resolveActiveSleep = null;
+        fn();
+      }
+    };
+
+    const sleepCancellable = (ms) => {
+      if (discoveryCancelled) return Promise.resolve();
+      if (typeof deps.sleep === 'function') {
+        return deps.sleep(ms);
+      }
+      return new Promise((resolve) => {
+        resolveActiveSleep = resolve;
+        activeSleepTimer = setTimeout(() => {
+          activeSleepTimer = null;
+          resolveActiveSleep = null;
+          resolve();
+        }, ms);
+        activeSleepTimer.unref?.();
+      });
+    };
+
+    const startPromise = execCmd('t3', t3Args, {
       cwd,
       env: baseEnv,
       stdinText: request.prompt,
@@ -642,17 +815,106 @@ export async function executeAgent(request, deps = {}) {
       stderrWrite,
     });
 
+    if (onThreadDiscovered) {
+      if (existingThreadId) {
+        void (async () => {
+          try {
+            const fallback = await fetchLatestT3ReplyFallback(existingThreadId, execCmd, baseEnv);
+            if (discoveryCancelled) return;
+            const meta = {
+              t3ThreadId: existingThreadId,
+              ...fallback.metadata,
+            };
+            if (meta.t3ThreadLink || meta.t3ThreadId) {
+              earlyMetadata = meta;
+              await onThreadDiscovered(meta);
+            }
+          } catch {
+            // ignore background discovery errors
+          }
+        })();
+      } else if (knownThreadIds !== null) {
+        const delays = Array.isArray(deps.threadDiscoveryDelaysMs)
+          ? deps.threadDiscoveryDelaysMs
+          : DEFAULT_THREAD_DISCOVERY_DELAYS_MS;
+        void (async () => {
+          try {
+            for (const delayMs of delays) {
+              if (discoveryCancelled) return;
+              await sleepCancellable(delayMs);
+              if (discoveryCancelled) return;
+              const currentThreads = await listProjectT3Threads(cwd, execCmd, baseEnv);
+              if (discoveryCancelled || !Array.isArray(currentThreads)) continue;
+              const matched = selectNewlyStartedT3Thread(currentThreads, knownThreadIds, request);
+              if (!matched) continue;
+              let discovered = extractThreadMetadata(matched);
+              if (discovered.t3ThreadId && !discovered.t3ThreadLink) {
+                const fallback = await fetchLatestT3ReplyFallback(
+                  discovered.t3ThreadId,
+                  execCmd,
+                  baseEnv
+                );
+                if (discoveryCancelled) return;
+                discovered = {
+                  ...fallback.metadata,
+                  ...discovered,
+                  ...(discovered.t3ThreadLink
+                    ? {}
+                    : fallback.metadata.t3ThreadLink
+                      ? { t3ThreadLink: fallback.metadata.t3ThreadLink }
+                      : {}),
+                };
+              }
+              if (discoveryCancelled) return;
+              if (discovered.t3ThreadLink || discovered.t3ThreadId) {
+                earlyMetadata = discovered;
+                await onThreadDiscovered(discovered);
+                return;
+              }
+            }
+          } catch {
+            // ignore background discovery errors
+          }
+        })();
+      }
+    }
+
+    let res;
+    try {
+      res = await startPromise;
+    } finally {
+      cancelDiscovery();
+    }
+
     const parsed = parseT3Json(res.stdout);
     const metadata = {
+      ...earlyMetadata,
       ...(existingThreadId ? { t3ThreadId: existingThreadId } : {}),
       ...extractThreadMetadata(parsed),
     };
     let reply = extractReplyText(parsed);
 
-    if ((!reply || !metadata.t3ThreadLink) && metadata.t3ThreadId && (res.code === 0 || res.code === 2)) {
+    if (
+      metadata.t3ThreadId &&
+      (!metadata.t3ThreadLink || (!reply && (res.code === 0 || res.code === 2)))
+    ) {
       const fallback = await fetchLatestT3ReplyFallback(metadata.t3ThreadId, execCmd, baseEnv);
-      Object.assign(metadata, fallback.metadata);
-      if (!reply && fallback.reply) {
+      if (!metadata.t3ThreadLink && fallback.metadata.t3ThreadLink) {
+        metadata.t3ThreadLink = fallback.metadata.t3ThreadLink;
+      }
+      if (!metadata.t3ThreadTitle && fallback.metadata.t3ThreadTitle) {
+        metadata.t3ThreadTitle = fallback.metadata.t3ThreadTitle;
+      }
+      if (!metadata.t3WorktreePath && fallback.metadata.t3WorktreePath) {
+        metadata.t3WorktreePath = fallback.metadata.t3WorktreePath;
+      }
+      if (!metadata.providerInstanceId && fallback.metadata.providerInstanceId) {
+        metadata.providerInstanceId = fallback.metadata.providerInstanceId;
+      }
+      if (!metadata.model && fallback.metadata.model) {
+        metadata.model = fallback.metadata.model;
+      }
+      if (!reply && (res.code === 0 || res.code === 2) && fallback.reply) {
         reply = fallback.reply;
       }
     }
@@ -669,6 +931,7 @@ export async function executeAgent(request, deps = {}) {
       error: res.code === 0 ? '' : errorText,
       threadId: metadata.t3ThreadId || '',
       threadLink: metadata.t3ThreadLink || '',
+      threadTitle: metadata.t3ThreadTitle || '',
       worktreePath: metadata.t3WorktreePath || '',
       backend: 't3',
       profile: request.profile,
@@ -886,6 +1149,28 @@ async function handleRunOrStart(subcommand, parsedArgs, deps) {
   const cwd = (flags.cwd || process.cwd()).trim();
   const isJsonOutput = Boolean(flags.json);
 
+  let earlyLinkNotified = false;
+  const onThreadDiscovered =
+    contextFile || !isJsonOutput
+      ? (meta) => {
+          const earlyContext = {};
+          if (meta.t3ThreadId) earlyContext.t3ThreadId = meta.t3ThreadId;
+          if (meta.t3ThreadLink) earlyContext.t3ThreadLink = meta.t3ThreadLink;
+          if (meta.t3ThreadTitle) earlyContext.t3ThreadTitle = meta.t3ThreadTitle;
+          if (meta.t3WorktreePath) earlyContext.t3WorktreePath = meta.t3WorktreePath;
+          if (execCfg.profile) earlyContext.agentProfile = execCfg.profile;
+          const resolvedModel = meta.model || execCfg.model;
+          const resolvedProvider = meta.providerInstanceId || execCfg.provider;
+          if (resolvedModel) earlyContext.agentModel = resolvedModel;
+          if (resolvedProvider) earlyContext.agentProvider = resolvedProvider;
+          writeContextFile(contextFile, earlyContext, fsImpl);
+          if (!isJsonOutput && !earlyLinkNotified && meta.t3ThreadLink) {
+            earlyLinkNotified = true;
+            stderrWrite(`[agent-cli] T3 会话: ${meta.t3ThreadLink}\n`);
+          }
+        }
+      : undefined;
+
   let result;
   try {
     result = await executeAgent(
@@ -909,6 +1194,7 @@ async function handleRunOrStart(subcommand, parsedArgs, deps) {
         outputSchema: flags['output-schema'] ? String(flags['output-schema']).trim() : '',
         timeoutMs,
         forwardStderr: !isJsonOutput,
+        onThreadDiscovered,
       },
       deps
     );
@@ -935,6 +1221,7 @@ async function handleRunOrStart(subcommand, parsedArgs, deps) {
   const contextMeta = {};
   if (result.threadId) contextMeta.t3ThreadId = result.threadId;
   if (result.threadLink) contextMeta.t3ThreadLink = result.threadLink;
+  if (result.threadTitle) contextMeta.t3ThreadTitle = result.threadTitle;
   if (result.worktreePath) contextMeta.t3WorktreePath = result.worktreePath;
   if (result.profile) contextMeta.agentProfile = result.profile;
   if (result.model) contextMeta.agentModel = result.model;
