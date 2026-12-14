@@ -11,7 +11,13 @@ import {
   saveConfig,
 } from '../src/config.mjs';
 import { extractReplyText, extractThreadMetadata, parseT3Json } from '../src/t3.mjs';
-import { buildClaudeArgs, buildCodexArgs, buildT3StartArgs, runCli } from '../src/core.mjs';
+import {
+  buildClaudeArgs,
+  buildCodexArgs,
+  buildT3StartArgs,
+  runCli,
+  selectNewlyStartedT3Thread,
+} from '../src/core.mjs';
 
 test('parseModelSpec parses plain model, provider/model, and backend:model shorthands', () => {
   assert.deepEqual(parseModelSpec('gemini-4-neon'), {
@@ -1321,6 +1327,278 @@ test('custom backend can write clean reply to AGENT_OUTPUT_FILE to bypass noisy 
     assert.equal(parsed.ok, true);
     assert.equal(parsed.reply, 'fix(cli): reply from file');
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('selectNewlyStartedT3Thread picks newly created non-web thread and disambiguates parallel starts', () => {
+  const known = new Set(['thr_old']);
+  const webThread = {
+    threadId: 'thr_web',
+    title: 'Manual web chat',
+    creationSource: 'web',
+    status: 'running',
+  };
+  const cliThreadA = {
+    threadId: 'mcp:a',
+    title: '修复左侧 tab 切换问题',
+    link: 'https://app.t3.codes/threads/e/mcp%3Aa',
+    creationSource: 'mcp',
+    providerInstanceId: 'antigravity_2',
+    model: 'gemini-4-neon',
+    status: 'running',
+  };
+  const cliThreadB = {
+    threadId: 'mcp:b',
+    title: '优化打包脚本',
+    link: 'https://app.t3.codes/threads/e/mcp%3Ab',
+    creationSource: 'mcp',
+    providerInstanceId: 'antigravity_2',
+    model: 'gemini-3-flash',
+    status: 'running',
+  };
+
+  // Ignores web threads and old threads
+  assert.equal(
+    selectNewlyStartedT3Thread(
+      [{ threadId: 'thr_old', creationSource: 'mcp' }, webThread],
+      known,
+      { prompt: 'anything' }
+    ),
+    null
+  );
+
+  // Single new non-web thread is selected even if title differs
+  assert.equal(
+    selectNewlyStartedT3Thread(
+      [{ threadId: 'thr_old', creationSource: 'mcp' }, webThread, cliThreadA],
+      known,
+      { prompt: 'other prompt' }
+    )?.threadId,
+    'mcp:a'
+  );
+
+  // Multiple parallel new threads disambiguate by first line of prompt
+  assert.equal(
+    selectNewlyStartedT3Thread([cliThreadA, cliThreadB], known, {
+      prompt: '修复左侧 tab 切换问题\n\n更多细节...',
+    })?.threadId,
+    'mcp:a'
+  );
+
+  // Multiple parallel new threads with identical prompt disambiguate by model
+  assert.equal(
+    selectNewlyStartedT3Thread(
+      [
+        { ...cliThreadA, title: '相同任务' },
+        { ...cliThreadB, title: '相同任务' },
+      ],
+      known,
+      { prompt: '相同任务', model: 'gemini-3-flash' }
+    )?.threadId,
+    'mcp:b'
+  );
+
+  // Truly ambiguous parallel threads return null instead of guessing wrong
+  assert.equal(
+    selectNewlyStartedT3Thread(
+      [
+        { ...cliThreadA, title: '相同任务', model: 'gemini-4-neon' },
+        { ...cliThreadB, title: '相同任务', model: 'gemini-4-neon' },
+      ],
+      known,
+      { prompt: '相同任务', model: 'gemini-4-neon' }
+    ),
+    null
+  );
+});
+
+test('runCli start writes early TMIND_CONTEXT_FILE and stderr link while t3 thread start --wait is still running', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-cli-early-link-'));
+  const contextFile = path.join(tmpDir, 'context.json');
+  const configPath = path.join(tmpDir, 'config.json');
+  fs.writeFileSync(contextFile, JSON.stringify({ existingKey: 'keep-me' }), 'utf-8');
+
+  let stdout = '';
+  let stderr = '';
+  let listCalls = 0;
+  let releaseStart;
+  const startGate = new Promise((resolve) => {
+    releaseStart = resolve;
+  });
+  let earlyContextDuringRun = null;
+  let stderrDuringRun = '';
+
+  try {
+    const runPromise = runCli(
+      ['start', '--cwd', tmpDir, '--prompt', '为什么左边这里的tab有时候消失'],
+      {
+        configPath,
+        contextFile,
+        threadDiscoveryDelaysMs: [10, 20, 20],
+        checkBinary: async (bin) => bin === 't3',
+        execCmd: async (bin, args) => {
+          if (bin === 't3' && args[0] === 'project') {
+            return { code: 0, stdout: '', stderr: '' };
+          }
+          if (bin === 't3' && args[0] === 'thread' && args[1] === 'list') {
+            listCalls += 1;
+            if (listCalls === 1) {
+              return {
+                code: 0,
+                stdout: JSON.stringify([
+                  {
+                    threadId: 'mcp:older',
+                    title: 'Old thread',
+                    link: 'https://app.t3.codes/threads/e/mcp%3Aolder',
+                    creationSource: 'mcp',
+                    status: 'completed',
+                  },
+                ]),
+                stderr: '',
+              };
+            }
+            return {
+              code: 0,
+              stdout: JSON.stringify([
+                {
+                  threadId: 'mcp:live-1',
+                  title: '为什么左边这里的tab有时候消失',
+                  link: 'https://app.t3.codes/threads/e/mcp%3Alive-1',
+                  creationSource: 'mcp',
+                  providerInstanceId: 'antigravity_2',
+                  model: 'gemini-4-neon',
+                  status: 'running',
+                },
+                {
+                  threadId: 'mcp:older',
+                  title: 'Old thread',
+                  link: 'https://app.t3.codes/threads/e/mcp%3Aolder',
+                  creationSource: 'mcp',
+                  status: 'completed',
+                },
+              ]),
+              stderr: '',
+            };
+          }
+          if (bin === 't3' && args[0] === 'thread' && args[1] === 'start') {
+            await startGate;
+            return {
+              code: 0,
+              stdout: JSON.stringify({
+                threadId: 'mcp:live-1',
+                link: 'https://app.t3.codes/threads/e/mcp%3Alive-1',
+                reply: '已定位并修复 tab 切换问题',
+              }),
+              stderr: '',
+            };
+          }
+          throw new Error(`Unexpected command: ${bin} ${args.join(' ')}`);
+        },
+        stdoutWrite: (s) => {
+          stdout += s;
+        },
+        stderrWrite: (s) => {
+          stderr += s;
+        },
+      }
+    );
+
+    // Wait for early discovery to populate TMIND_CONTEXT_FILE BEFORE startGate resolves
+    for (let i = 0; i < 40; i += 1) {
+      const current = JSON.parse(fs.readFileSync(contextFile, 'utf-8'));
+      if (current.t3ThreadLink) {
+        earlyContextDuringRun = current;
+        stderrDuringRun = stderr;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    assert.ok(earlyContextDuringRun, 'TMIND_CONTEXT_FILE should be updated while t3 thread start is still running');
+    assert.equal(earlyContextDuringRun.existingKey, 'keep-me');
+    assert.equal(earlyContextDuringRun.t3ThreadId, 'mcp:live-1');
+    assert.equal(
+      earlyContextDuringRun.t3ThreadLink,
+      'https://app.t3.codes/threads/e/mcp%3Alive-1'
+    );
+    assert.match(stderrDuringRun, /https:\/\/app\.t3\.codes\/threads\/e\/mcp%3Alive-1/);
+    assert.equal(stdout, '', 'stdout must remain clean while running');
+
+    releaseStart();
+    const code = await runPromise;
+    assert.equal(code, 0);
+    assert.equal(stdout.trim(), '已定位并修复 tab 切换问题');
+  } finally {
+    releaseStart?.();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('runCli start preserves early-discovered thread link even if t3 thread start exits with error', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-cli-early-fail-'));
+  const contextFile = path.join(tmpDir, 'context.json');
+  const configPath = path.join(tmpDir, 'config.json');
+
+  let listCalls = 0;
+  let releaseStart;
+  const startGate = new Promise((resolve) => {
+    releaseStart = resolve;
+  });
+
+  try {
+    const runPromise = runCli(['start', '--cwd', tmpDir, '--prompt', '运行中失败的任务'], {
+      configPath,
+      contextFile,
+      threadDiscoveryDelaysMs: [10],
+      checkBinary: async (bin) => bin === 't3',
+      execCmd: async (bin, args) => {
+        if (bin === 't3' && args[0] === 'project') {
+          return { code: 0, stdout: '', stderr: '' };
+        }
+        if (bin === 't3' && args[0] === 'thread' && args[1] === 'list') {
+          listCalls += 1;
+          if (listCalls === 1) return { code: 0, stdout: '[]', stderr: '' };
+          return {
+            code: 0,
+            stdout: JSON.stringify([
+              {
+                threadId: 'mcp:fail-1',
+                title: '运行中失败的任务',
+                link: 'https://app.t3.codes/threads/e/mcp%3Afail-1',
+                creationSource: 'mcp',
+                status: 'running',
+              },
+            ]),
+            stderr: '',
+          };
+        }
+        if (bin === 't3' && args[0] === 'thread' && args[1] === 'start') {
+          await startGate;
+          return { code: 1, stdout: '', stderr: 'provider error' };
+        }
+        throw new Error(`Unexpected command: ${bin} ${args.join(' ')}`);
+      },
+      stdoutWrite: () => {},
+      stderrWrite: () => {},
+    });
+
+    for (let i = 0; i < 40; i += 1) {
+      if (fs.existsSync(contextFile)) {
+        const cur = JSON.parse(fs.readFileSync(contextFile, 'utf-8'));
+        if (cur.t3ThreadLink) break;
+      }
+      await new Promise((r) => setTimeout(r, 15));
+    }
+
+    releaseStart();
+    const code = await runPromise;
+    assert.equal(code, 1);
+    const saved = JSON.parse(fs.readFileSync(contextFile, 'utf-8'));
+    assert.equal(saved.t3ThreadId, 'mcp:fail-1');
+    assert.equal(saved.t3ThreadLink, 'https://app.t3.codes/threads/e/mcp%3Afail-1');
+  } finally {
+    releaseStart?.();
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

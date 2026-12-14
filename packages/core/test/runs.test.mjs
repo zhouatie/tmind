@@ -970,3 +970,65 @@ test('RunStore captures isolated pipeline snapshot and resolves run document ind
     assert.equal(createWorkflowRunSnapshot(doc).nodes[1].params.flag, 'v2-blueprint');
   });
 });
+
+test('running node writing TMIND_CONTEXT_FILE mid-execution emits live externalUrl before completion', async () => {
+  await withTempHome(async (home) => {
+    const registry = new ToolRegistry(home);
+    registry.installManifest({
+      id: 'live-t3-task',
+      name: 'Live T3 Task',
+      category: 'AI',
+      mode: 'oneshot',
+      applicableParents: ['root', '*'],
+      provides: {
+        t3ThreadId: '{{output.context.t3ThreadId}}',
+        t3ThreadLink: '{{output.context.t3ThreadLink}}',
+      },
+      externalUrl: '{{context.t3ThreadLink}}',
+      command:
+        'node -e "const fs=require(\'fs\'); const link=\'https://app.t3.codes/threads/env/live-99\'; fs.writeFileSync(process.env.TMIND_CONTEXT_FILE, JSON.stringify({ t3ThreadId: \'live-99\', t3ThreadLink: link })); process.stderr.write(\'[agent-cli] T3 会话: \' + link + \'\\n\'); setTimeout(() => { console.log(\'task done\'); }, 350);"',
+    });
+
+    const doc = {
+      version: 1,
+      id: 'wf_live_ext',
+      name: 'Live External URL',
+      updatedAt: new Date().toISOString(),
+      nodes: [
+        {
+          id: 'root',
+          parentId: null,
+          kind: 'root',
+          title: 'Live External URL',
+          params: {},
+          createdAt: new Date().toISOString(),
+        },
+        {
+          id: 'n_task',
+          parentId: 'root',
+          kind: 'tool',
+          toolId: 'live-t3-task',
+          title: 'Live T3 Task',
+          params: {},
+          createdAt: new Date().toISOString(),
+        },
+      ],
+    };
+
+    const engine = new ExecutionEngine(registry);
+    const observedRunningUrls = [];
+    engine.on('node:state', (st) => {
+      if (st.nodeId === 'n_task' && st.status === 'running' && st.externalUrl) {
+        observedRunningUrls.push(st.externalUrl);
+      }
+    });
+
+    const run = await engine.runWorkflow(doc, { runId: 'run_live_ext_1' });
+    assert.ok(
+      observedRunningUrls.includes('https://app.t3.codes/threads/env/live-99'),
+      'externalUrl should be emitted on node:state while node is still running'
+    );
+    assert.equal(run.states.n_task.status, 'success');
+    assert.equal(run.states.n_task.externalUrl, 'https://app.t3.codes/threads/env/live-99');
+  });
+});

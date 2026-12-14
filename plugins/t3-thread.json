@@ -9,6 +9,8 @@
   "provides": {
     "t3ThreadId": "{{output.context.t3ThreadId}}",
     "t3ThreadLink": "{{output.context.t3ThreadLink}}",
+    "t3ThreadTitle": "{{output.context.t3ThreadTitle}}",
+    "t3WorktreePath": "{{output.context.t3WorktreePath}}",
     "agentProfile": "{{output.context.agentProfile}}",
     "agentModel": "{{output.context.agentModel}}"
   },
