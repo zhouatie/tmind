@@ -650,6 +650,30 @@ export function generateHeuristicCommitMessage({ files, branch = '', style = 'co
   return `${subject}\n\n${bullets.join('\n')}`;
 }
 
+const CONVENTIONAL_HEADER_RE =
+  /^(?:feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(?:\([^)\r\n]+\))?!?:\s+\S/i;
+
+const PREAMBLE_LINE_RE =
+  /^(?:here(?:'s| is)(?: (?:a |the )?(?:suggested )?commit message)?|suggested commit message|commit message|提交信息|建议的?提交信息|生成的?提交信息)[:：]?$/i;
+
+const DIAGNOSTIC_NOISE_PATTERNS = [
+  /^(?:monitor|telemetry|metrics|trace|debug|info|warn|warning|notice|verbose)\s*:\s+/i,
+  /^\[(?:monitor|telemetry|metrics|trace|debug|info|warn|warning|notice|verbose|log)\b[^\]]*\]/i,
+  /^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\s+/i,
+];
+
+export function isDiagnosticNoiseLine(line) {
+  const trimmed = typeof line === 'string' ? line.trim() : '';
+  if (!trimmed) return false;
+  return DIAGNOSTIC_NOISE_PATTERNS.some((re) => re.test(trimmed));
+}
+
+function isPreambleLine(line) {
+  const trimmed = typeof line === 'string' ? line.trim() : '';
+  if (!trimmed) return false;
+  return PREAMBLE_LINE_RE.test(trimmed);
+}
+
 export function sanitizeCommitMessage(raw, style = 'conventional') {
   if (!raw || typeof raw !== 'string') {
     return '';
@@ -657,37 +681,6 @@ export function sanitizeCommitMessage(raw, style = 'conventional') {
 
   let text = raw.replace(/\r\n/g, '\n').trim();
   if (!text) return '';
-
-  // Extract fenced code block if present
-  const fenceMatch = text.match(/```(?:[a-zA-Z0-9_-]+)?\n([\s\S]*?)```/);
-  if (fenceMatch && fenceMatch[1] && fenceMatch[1].trim()) {
-    text = fenceMatch[1].trim();
-  }
-
-  // Strip XML-like wrapper tags if present
-  const tagMatch = text.match(/<commit[_-]?message>\s*([\s\S]*?)\s*<\/commit[_-]?message>/i);
-  if (tagMatch && tagMatch[1] && tagMatch[1].trim()) {
-    text = tagMatch[1].trim();
-  }
-
-  // Strip common conversational preamble lines
-  const lines = text.split('\n');
-  while (lines.length > 1) {
-    const first = lines[0].trim();
-    if (
-      !first ||
-      /^(here(?:'s| is)\b|suggested commit message|commit message|提交信息|建议的?提交信息|生成的?提交信息)[:：]?$/i.test(
-        first
-      ) ||
-      /^(here(?:'s| is) (?:a |the )?(?:suggested )?commit message)[:：]?$/i.test(first)
-    ) {
-      lines.shift();
-      continue;
-    }
-    break;
-  }
-
-  text = lines.join('\n').trim();
 
   // Strip single-line wrapping quotes or backticks
   const cleanLine = (line) => {
@@ -702,20 +695,80 @@ export function sanitizeCommitMessage(raw, style = 'conventional') {
     return s;
   };
 
+  // Extract explicit XML-like wrapper tags first (take the last non-empty match so leading/trailing CLI logs are ignored)
+  let hasExplicitTag = false;
+  const tagMatches = Array.from(
+    text.matchAll(/<commit[_-]?message>\s*([\s\S]*?)\s*<\/commit[_-]?message>/gi)
+  )
+    .map((m) => (m[1] || '').trim())
+    .filter(Boolean);
+  if (tagMatches.length > 0) {
+    text = tagMatches[tagMatches.length - 1];
+    hasExplicitTag = true;
+  }
+
+  // Extract fenced code block if present
+  const fenceMatch = text.match(/```(?:[a-zA-Z0-9_-]+)?\n([\s\S]*?)```/);
+  if (fenceMatch && fenceMatch[1] && fenceMatch[1].trim()) {
+    text = fenceMatch[1].trim();
+  }
+
   if (style !== 'detailed') {
-    const firstNonEmpty = text
+    const cleanedLines = text
       .split('\n')
       .map((l) => cleanLine(l))
-      .find((l) => l.length > 0);
-    return firstNonEmpty || '';
+      .filter((l) => l.length > 0 && !isPreambleLine(l) && (hasExplicitTag || !isDiagnosticNoiseLine(l)));
+
+    if (cleanedLines.length === 0) return '';
+
+    if (style === 'conventional') {
+      const conventionalLine = cleanedLines.find((l) => CONVENTIONAL_HEADER_RE.test(l));
+      if (conventionalLine) {
+        return conventionalLine;
+      }
+    }
+
+    return cleanedLines[0];
   }
 
   const normalizedLines = text.split('\n');
-  const firstIdx = normalizedLines.findIndex((l) => l.trim().length > 0);
-  if (firstIdx < 0) return '';
-  const subject = cleanLine(normalizedLines[firstIdx]);
+  while (normalizedLines.length > 0) {
+    const first = cleanLine(normalizedLines[0]);
+    if (!first || isPreambleLine(first) || (!hasExplicitTag && isDiagnosticNoiseLine(first))) {
+      normalizedLines.shift();
+      continue;
+    }
+    break;
+  }
+  while (normalizedLines.length > 0) {
+    const last = cleanLine(normalizedLines[normalizedLines.length - 1]);
+    if (!last || (!hasExplicitTag && isDiagnosticNoiseLine(last))) {
+      normalizedLines.pop();
+      continue;
+    }
+    break;
+  }
+  if (normalizedLines.length === 0) return '';
+
+  // Skip leading non-bullet wrapper noise lines when a Conventional Commits header appears below them
+  if (!hasExplicitTag && !CONVENTIONAL_HEADER_RE.test(cleanLine(normalizedLines[0]))) {
+    const convIdx = normalizedLines.findIndex((l) => {
+      const c = cleanLine(l);
+      return c.length > 0 && !/^[-*]\s+/.test(c) && CONVENTIONAL_HEADER_RE.test(c);
+    });
+    if (convIdx > 0) {
+      const beforeHasBullet = normalizedLines
+        .slice(0, convIdx)
+        .some((l) => /^[-*]\s+/.test(l.trim()));
+      if (!beforeHasBullet) {
+        normalizedLines.splice(0, convIdx);
+      }
+    }
+  }
+
+  const subject = cleanLine(normalizedLines[0]);
   const rest = normalizedLines
-    .slice(firstIdx + 1)
+    .slice(1)
     .join('\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
@@ -740,7 +793,7 @@ export function buildCommitPrompt(ctx) {
     `- 格式要求: ${styleRule}`,
     `- 自动化约束: 当前运行在无人值守流水线中，不要向用户提问或等待确认。`,
     `- 只读约束: 严禁修改任何文件，严禁执行 git add、git commit、git push、git reset 等写操作；提交将由外层脚本完成。`,
-    `- 输出约束: 只输出最终的 commit message 原文，不要包含 Markdown 代码块、引号、解释性前后缀或多余内容。`,
+    `- 输出约束: 请将最终的 commit message 原文包裹在 <commit_message> 和 </commit_message> 标签中输出，标签内只放 commit message 原文，不要包含 Markdown 代码块、引号、解释性前后缀或多余内容。`,
     ``,
   ];
 
@@ -1143,15 +1196,17 @@ export async function runCommit(opts, deps) {
   let recentCommits = [];
   if (hasHead) {
     const logRes = await deps.execGit(
-      ['-C', worktreeRoot, 'log', '-n', '8', '--pretty=format:%s'],
+      ['-C', worktreeRoot, 'log', '-n', '12', '--pretty=format:%s'],
       { allowNonZero: true }
     );
     if (logRes.exitCode === 0 && logRes.stdout.trim()) {
-      recentCommits = logRes.stdout
+      const allSubjects = logRes.stdout
         .replace(/\r\n/g, '\n')
         .split('\n')
         .map((l) => l.trim())
         .filter(Boolean);
+      const cleanSubjects = allSubjects.filter((s) => !isDiagnosticNoiseLine(s));
+      recentCommits = (cleanSubjects.length > 0 ? cleanSubjects : allSubjects).slice(0, 8);
     }
   }
 
