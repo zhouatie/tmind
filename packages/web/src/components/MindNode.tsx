@@ -71,6 +71,23 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
   const isActive = status === 'running' || status === 'ready' || isLiveWaiting;
   const isRunning = status === 'running';
   const isWaiting = status === 'waiting';
+  const isPausedWaiting = isWaiting && runtime?.waitingReason === 'pause';
+  const statusDotClass = isPausedWaiting ? 'success' : status;
+  const statusDotTitle = isPausedWaiting
+    ? '已完成，暂停等待继续下游'
+    : status === 'running'
+      ? '执行中'
+      : status === 'waiting'
+        ? '等待输入或确认'
+        : status === 'ready'
+          ? '运行就绪'
+          : status === 'success'
+            ? '已完成'
+            : status === 'failed'
+              ? '执行失败'
+              : status === 'stopped'
+                ? '已停止'
+                : undefined;
   const externalUrl = runtime?.externalUrl;
   const treeViewFile = runtime?.treeViewFile;
   const showContinue =
@@ -208,9 +225,12 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
         </span>
       )}
 
-      {!isRoot && node.pauseAfter && (
-        <span className="mind-node-pause" title="执行后暂停">
-          <Icon name="pause" color="#6A6A6A" />
+      {!isRoot && (node.pauseAfter || isPausedWaiting) && (
+        <span
+          className={`mind-node-pause ${isPausedWaiting ? 'is-active' : ''}`}
+          title={isPausedWaiting ? '已完成，暂停等待继续下游' : '执行后暂停'}
+        >
+          <Icon name="pause" color={isPausedWaiting ? '#0071E3' : '#6A6A6A'} />
         </span>
       )}
 
@@ -220,7 +240,9 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
         </span>
       )}
 
-      {!isRoot && status !== 'idle' && <span className={`status-dot ${status}`} />}
+      {!isRoot && status !== 'idle' && (
+        <span className={`status-dot ${statusDotClass}`} title={statusDotTitle} />
+      )}
 
       <div className="mind-node-actions" onDoubleClick={(e) => e.stopPropagation()}>
         <button

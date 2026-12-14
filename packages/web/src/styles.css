@@ -534,14 +534,14 @@ button {
   background: var(--bg-hover);
 }
 
+.mind-node.is-waiting {
+  border-color: rgba(0, 113, 227, 0.36);
+}
+
 .mind-node.is-selected {
   background: var(--bg-canvas);
   border-color: var(--accent);
   box-shadow: 0 0 0 2px rgba(0, 113, 227, 0.14);
-}
-
-.mind-node.is-waiting {
-  border-color: rgba(0, 113, 227, 0.36);
 }
 
 .mind-node.is-param-target {
@@ -565,6 +565,10 @@ button {
   justify-content: center;
   flex-shrink: 0;
   opacity: 0.72;
+}
+
+.mind-node-pause.is-active {
+  opacity: 1;
 }
 
 .mind-node.is-manual-subtree {
@@ -818,8 +822,8 @@ button {
 }
 
 .status-dot {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
   border-radius: 999px;
   flex-shrink: 0;
   background: transparent;
@@ -832,8 +836,7 @@ button {
 
 .status-dot.waiting {
   background: var(--bg-canvas);
-  border: 2px solid var(--accent);
-  animation: pulse 1.6s ease-in-out infinite;
+  border: 1.5px solid var(--accent);
 }
 
 .status-dot.ready,
@@ -993,8 +996,8 @@ button {
 }
 
 .mind-node-collapse-dot {
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
   border-radius: 999px;
   flex-shrink: 0;
 }
@@ -1007,7 +1010,6 @@ button {
 .mind-node-collapse-dot.waiting {
   background: var(--bg-canvas);
   border: 1.5px solid var(--accent);
-  animation: pulse 1.6s ease-in-out infinite;
 }
 
 .mind-node-collapse-dot.ready {
@@ -3077,8 +3079,8 @@ button {
   left: 14px;
   top: 50%;
   transform: translateY(-50%);
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
 }
 
 .runs-sidebar-item.is-history {

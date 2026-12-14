@@ -88,6 +88,7 @@ import { Icon } from './components/Icon';
 import { Logo } from './components/Logo';
 import {
   getGlobalRunsTooltip,
+  getGlobalRunsTriggerLabel,
   readSidebarOpenPreference,
   removeGlobalRun,
   removeStandaloneToolRun,
@@ -4377,7 +4378,7 @@ const WorkspaceCanvas: React.FC = () => {
                       }`}
                     />
                     <span className="runs-trigger-label">
-                      {globalSummary.activeCount} 执行中
+                      {getGlobalRunsTriggerLabel(globalSummary)}
                     </span>
                   </>
                 )}

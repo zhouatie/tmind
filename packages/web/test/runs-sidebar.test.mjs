@@ -224,3 +224,38 @@ test('getWorkflowMonogram, filterGlobalRuns, and shouldShowRunStatusLabel suppor
     ['tr1']
   );
 });
+
+test('getGlobalRunsTriggerLabel reflects running vs waiting vs ready accurately', async () => {
+  const mod = await loadRunsSidebarModule();
+
+  assert.equal(
+    mod.getGlobalRunsTriggerLabel(
+      mod.summarizeGlobalRuns([
+        makeItem({ id: 'r1', status: 'running' }),
+        makeItem({ id: 'r2', status: 'waiting' }),
+      ])
+    ),
+    '2 执行中'
+  );
+  assert.equal(
+    mod.getGlobalRunsTriggerLabel(
+      mod.summarizeGlobalRuns([
+        makeItem({ id: 'r1', status: 'waiting' }),
+        makeItem({ id: 'r2', status: 'success' }),
+      ])
+    ),
+    '1 待继续'
+  );
+  assert.equal(
+    mod.getGlobalRunsTriggerLabel(
+      mod.summarizeGlobalRuns([makeItem({ id: 'r1', status: 'ready' })])
+    ),
+    '1 就绪'
+  );
+  assert.equal(
+    mod.getGlobalRunsTriggerLabel(
+      mod.summarizeGlobalRuns([makeItem({ id: 'r1', status: 'success' })])
+    ),
+    ''
+  );
+});

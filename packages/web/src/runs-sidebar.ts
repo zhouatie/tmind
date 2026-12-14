@@ -300,6 +300,13 @@ export function getRunStatusLabel(status: RunStatus): string {
   }
 }
 
+export function getGlobalRunsTriggerLabel(summary: GlobalRunsSummary): string {
+  if (summary.runningCount > 0) return `${summary.activeCount} 执行中`;
+  if (summary.waitingCount > 0) return `${summary.waitingCount} 待继续`;
+  if (summary.readyCount > 0) return `${summary.readyCount} 就绪`;
+  return '';
+}
+
 export function getGlobalRunsTooltip(summary: GlobalRunsSummary, shortcutLabel: string): string {
   const parts: string[] = [];
   if (summary.runningCount > 0) parts.push(`${summary.runningCount} 运行中`);
