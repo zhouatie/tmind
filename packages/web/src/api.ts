@@ -302,6 +302,7 @@ export const api = {
       params?: Record<string, unknown>;
       pauseAfter?: boolean;
       manualOnly?: boolean;
+      supervisor?: Partial<SupervisorConfig> | null;
       autoRun?: boolean;
     }
   ): Promise<{ workflow: WorkflowDocument }> {
@@ -476,11 +477,12 @@ export const api = {
       inputs?: Record<string, unknown>;
       paramOverridesByNode?: Record<string, Record<string, unknown>>;
       includedNodeIds?: string[];
+      targetNodeIds?: string[];
       fromNodeId?: string;
       start?: boolean;
       supervisor?: Partial<SupervisorConfig>;
     } = {}
-  ): Promise<{ run: WorkflowRun }> {
+  ): Promise<{ run: WorkflowRun; supervisor?: SupervisorRuntimeState }> {
     return request(`/api/workflows/${encodeURIComponent(workflowId)}/runs`, {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -488,21 +490,35 @@ export const api = {
   },
   getRunSupervisor(
     workflowId: string,
-    runId: string
+    runId: string,
+    supervisorId?: string
   ): Promise<{
     state: SupervisorRuntimeState | null;
     active: boolean;
     events: SupervisorEvent[];
+    sessions?: SupervisorRuntimeState[];
+    activeSupervisorIds?: string[];
   }> {
+    const qs = supervisorId ? `?supervisorId=${encodeURIComponent(supervisorId)}` : '';
     return request(
-      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/supervisor`
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/supervisor${qs}`
     );
   },
   startRunSupervisor(
     workflowId: string,
     runId: string,
-    payload: Partial<SupervisorConfig> & { resetBudget?: boolean } = {}
-  ): Promise<{ ok: boolean; state: SupervisorRuntimeState }> {
+    payload: Partial<SupervisorConfig> & {
+      supervisorId?: string;
+      fresh?: boolean;
+      resetBudget?: boolean;
+      targetNodeIds?: string[];
+    } = {}
+  ): Promise<{
+    ok: boolean;
+    state: SupervisorRuntimeState;
+    sessions?: SupervisorRuntimeState[];
+    activeSupervisorIds?: string[];
+  }> {
     return request(
       `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/supervisor/start`,
       {
@@ -513,23 +529,42 @@ export const api = {
   },
   stopRunSupervisor(
     workflowId: string,
-    runId: string
-  ): Promise<{ ok: boolean; state: SupervisorRuntimeState | null }> {
+    runId: string,
+    options: { supervisorId?: string; all?: boolean } = {}
+  ): Promise<{
+    ok: boolean;
+    state: SupervisorRuntimeState | null;
+    sessions?: SupervisorRuntimeState[];
+    activeSupervisorIds?: string[];
+  }> {
     return request(
       `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/supervisor/stop`,
-      { method: 'POST' }
+      {
+        method: 'POST',
+        body: JSON.stringify(options),
+      }
     );
   },
   sendRunSupervisorGuidance(
     workflowId: string,
     runId: string,
-    message: string
-  ): Promise<{ ok: boolean; state: SupervisorRuntimeState; event: SupervisorEvent }> {
+    message: string,
+    supervisorId?: string
+  ): Promise<{
+    ok: boolean;
+    state: SupervisorRuntimeState;
+    event: SupervisorEvent;
+    sessions?: SupervisorRuntimeState[];
+    activeSupervisorIds?: string[];
+  }> {
     return request(
       `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/supervisor/guidance`,
       {
         method: 'POST',
-        body: JSON.stringify({ message }),
+        body: JSON.stringify({
+          message,
+          ...(supervisorId ? { supervisorId } : {}),
+        }),
       }
     );
   },
@@ -585,9 +620,16 @@ export const api = {
       params?: Record<string, unknown>;
       pauseAfter?: boolean;
       manualOnly?: boolean;
+      supervisor?: Partial<SupervisorConfig> | null;
+      startSupervisor?: boolean;
       autoRun?: boolean;
     }
-  ): Promise<{ run: WorkflowRun }> {
+  ): Promise<{
+    run: WorkflowRun;
+    supervisor?: SupervisorRuntimeState;
+    sessions?: SupervisorRuntimeState[];
+    activeSupervisorIds?: string[];
+  }> {
     return request(
       `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}`,
       {
@@ -727,8 +769,10 @@ export const api = {
       fromNodeId?: string;
       includedNodeIds?: string[];
       reuseCompletedNodeIds?: string[];
+      targetNodeIds?: string[];
+      supervisor?: Partial<SupervisorConfig>;
     } = {}
-  ): Promise<{ ok: boolean }> {
+  ): Promise<{ ok: boolean; supervisor?: SupervisorRuntimeState }> {
     return request(
       `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/run`,
       {

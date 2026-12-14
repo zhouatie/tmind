@@ -11,7 +11,7 @@
       "defaultProfile": "balanced"
     }
   },
-  "command": "supervisor-cli watch --server {{shell:context.serverUrl}} --workflow {{shell:context.workflowId}} --run {{shell:context.runId}}",
+  "command": "supervisor-cli watch --server {{shell:context.serverUrl}} --workflow {{shell:context.workflowId}} --run {{shell:context.runId}} --supervisor {{shell:context.supervisorId}}",
   "checkCommand": "which supervisor-cli",
   "installCommand": "if [ -d ./plugins/tools/supervisor-cli ]; then npm install -g ./plugins/tools/supervisor-cli; else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/supervisor-cli' >&2; exit 1; fi"
 }

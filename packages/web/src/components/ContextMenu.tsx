@@ -20,6 +20,8 @@ type MenuItem =
   | { kind: 'edit-inputs'; id: string }
   | { kind: 'start-run'; id: string }
   | { kind: 'run-scope'; id: string }
+  | { kind: 'attach-supervisor'; id: string }
+  | { kind: 'supervise-scope'; id: string }
   | { kind: 'start-scoped-run'; id: string }
   | { kind: 'continue'; id: string }
   | { kind: 'external'; id: string }
@@ -57,6 +59,8 @@ export interface ContextMenuProps {
   onEditInputs?: () => void;
   onStartRun?: () => void;
   onRunScope?: (nodeId?: string) => void;
+  onAttachSupervisor?: (node: WorkflowNode) => void;
+  onSuperviseScope?: (nodeId?: string) => void;
   onStartScopedRun?: (nodeId?: string) => void;
   onPreviewScope?: (nodeId?: string | null) => void;
   onRunNode: (nodeId: string) => void;
@@ -97,6 +101,8 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   onEditInputs,
   onStartRun,
   onRunScope,
+  onAttachSupervisor,
+  onSuperviseScope,
   onStartScopedRun,
   onPreviewScope,
   onRunNode,
@@ -120,6 +126,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     if (isMultiSelect) {
       if (multiSelectToolCount > 0) {
         if (onRunScope) list.push({ kind: 'run-scope', id: 'run-scope' });
+        if (onSuperviseScope) list.push({ kind: 'supervise-scope', id: 'supervise-scope' });
         if (isRunMode && onStartScopedRun) {
           list.push({ kind: 'start-scoped-run', id: 'start-scoped-run' });
         }
@@ -143,6 +150,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       if (onOpenMemo) list.push({ kind: 'edit-memo', id: 'edit-memo' });
       if (onEditInputs) list.push({ kind: 'edit-inputs', id: 'edit-inputs' });
       if (onStartRun) list.push({ kind: 'start-run', id: 'start-run' });
+      if (onAttachSupervisor) list.push({ kind: 'attach-supervisor', id: 'attach-supervisor' });
       if (canPaste && onPasteNodes) list.push({ kind: 'paste', id: 'paste' });
       return list;
     }
@@ -164,6 +172,8 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       list.push({ kind: 'run', id: 'run' });
     }
     if (!isRunning && onRunScope) list.push({ kind: 'run-scope', id: 'run-scope' });
+    if (onAttachSupervisor) list.push({ kind: 'attach-supervisor', id: 'attach-supervisor' });
+    if (!isRunning && onSuperviseScope) list.push({ kind: 'supervise-scope', id: 'supervise-scope' });
     if (onTogglePauseAfter) list.push({ kind: 'toggle-pause', id: 'toggle-pause' });
     if (onToggleManualOnly) list.push({ kind: 'toggle-manual', id: 'toggle-manual' });
     if (onCopyNodes) list.push({ kind: 'copy', id: 'copy' });
@@ -189,6 +199,8 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     onEditInputs,
     onStartRun,
     onRunScope,
+    onAttachSupervisor,
+    onSuperviseScope,
     onStartScopedRun,
     onContinueNode,
     onOpenExternal,
@@ -258,6 +270,18 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         case 'run-scope':
           onPreviewScope?.(null);
           onRunScope?.(isMultiSelect ? undefined : targetNode.id);
+          onClose();
+          break;
+        case 'attach-supervisor':
+          onPreviewScope?.(null);
+          onAttachSupervisor?.(targetNode);
+          onClose();
+          break;
+        case 'supervise-scope':
+          onPreviewScope?.(null);
+          onSuperviseScope?.(
+            isMultiSelect || targetNode.kind === 'root' ? undefined : targetNode.id
+          );
           onClose();
           break;
         case 'start-scoped-run':
@@ -412,7 +436,9 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
               items[idx - 1]?.kind === 'toggle-collapse')) ||
           (isMultiSelect &&
             (items[idx - 1]?.kind === 'run-scope' ||
+              items[idx - 1]?.kind === 'supervise-scope' ||
               items[idx - 1]?.kind === 'start-scoped-run') &&
+            item.kind !== 'supervise-scope' &&
             item.kind !== 'start-scoped-run');
 
         const iconName =
@@ -432,7 +458,9 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                 ? 'play'
                 : item.kind === 'run-scope'
                   ? 'route'
-                  : item.kind === 'start-scoped-run'
+                  : item.kind === 'attach-supervisor' || item.kind === 'supervise-scope'
+                    ? 'sparkles'
+                    : item.kind === 'start-scoped-run'
                     ? 'play'
                     : item.kind === 'continue'
                       ? 'continue'
@@ -477,7 +505,17 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                   ? isMultiSelect
                     ? `执行选中 (${multiSelectToolCount})`
                     : '仅执行此链路'
-                  : item.kind === 'start-scoped-run'
+                  : item.kind === 'attach-supervisor'
+                    ? targetNode.supervisor?.enabled
+                      ? '监工设置'
+                      : '添加监工'
+                    : item.kind === 'supervise-scope'
+                    ? targetNode.kind === 'root'
+                      ? '监工执行'
+                      : isMultiSelect
+                        ? `监工执行 (${multiSelectToolCount})`
+                        : '监工执行此链路'
+                    : item.kind === 'start-scoped-run'
                     ? '新一轮 · 仅选中'
                     : item.kind === 'continue'
                       ? nodeStatus === 'waiting'
@@ -545,7 +583,9 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           (item.kind === 'continue' && nodeStatus === 'waiting') ||
           (item.kind === 'run-scope' && isMultiSelect);
         const isScopePreviewItem =
-          item.kind === 'run-scope' || item.kind === 'start-scoped-run';
+          item.kind === 'run-scope' ||
+          (item.kind === 'supervise-scope' && targetNode.kind !== 'root') ||
+          item.kind === 'start-scoped-run';
 
         return (
           <React.Fragment key={item.id}>

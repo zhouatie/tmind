@@ -5,6 +5,8 @@ import {
   buildSupervisorThreadTitle,
   computeFailureFingerprint,
   extractJsonObject,
+  getScopedToolNodes,
+  getUpstreamContextToolNodes,
   isDangerousShellCommand,
   isPipelineHealthyAndDone,
   parseAgentEnvelope,
@@ -283,4 +285,113 @@ test('buildSupervisorThreadTitle and buildDecisionPrompt produce readable titles
   });
   assert.match(followUp, /第 2 次巡检/);
   assert.doesNotMatch(followUp, /## 决策准则/);
+});
+
+test('scoped supervisor helpers ignore out-of-scope nodes and include branch label in thread title', () => {
+  const snapshot = {
+    workflow: { id: 'wf_1', name: '多分支流水线' },
+    run: {
+      id: 'run_1',
+      name: 'Run #1',
+      status: 'running',
+      scopeNodeIds: ['n_shared', 'n_a1', 'n_a2'],
+      supervisor: {
+        id: 'sup_a',
+        label: '分支A测试',
+        scopeNodeIds: ['n_shared', 'n_a1', 'n_a2'],
+        interventions: 0,
+      },
+    },
+    nodes: [
+      { id: 'root', kind: 'root', status: 'success' },
+      { id: 'n_shared', parentId: 'root', kind: 'tool', title: '共享环境', status: 'success' },
+      { id: 'n_a1', parentId: 'n_shared', kind: 'tool', title: '分支A构建', status: 'success' },
+      { id: 'n_a2', parentId: 'n_a1', kind: 'tool', title: '分支A测试', status: 'success' },
+      { id: 'n_b1', parentId: 'n_shared', kind: 'tool', title: '分支B构建', status: 'failed', exitCode: 1, error: 'boom' },
+      { id: 'n_b2', parentId: 'n_b1', kind: 'tool', title: '分支B测试', status: 'idle' },
+    ],
+  };
+
+  assert.deepEqual(
+    getScopedToolNodes(snapshot).map((n) => n.id),
+    ['n_shared', 'n_a1', 'n_a2']
+  );
+  assert.equal(isPipelineHealthyAndDone(snapshot), true);
+  assert.equal(computeFailureFingerprint(snapshot), null);
+  assert.equal(buildSupervisorThreadTitle(snapshot), '监工 · 多分支流水线 · Run #1 · 分支A测试');
+
+  const prompt = buildDecisionPrompt({
+    snapshot,
+    triggers: [{ kind: 'run:settled', summary: 'done' }],
+    logsByNode: {},
+    history: [],
+    config: { goal: '', maxInterventions: 10, maxNodeRetries: 3, allowShell: true },
+  });
+  assert.match(prompt, /n_a2/);
+  assert.doesNotMatch(prompt, /n_b1/);
+  assert.doesNotMatch(prompt, /n_b2/);
+
+  const parsed = parseCliArgs([
+    'watch',
+    '--server',
+    'http://127.0.0.1:3456',
+    '--workflow',
+    'wf_1',
+    '--run',
+    'run_1',
+    '--supervisor',
+    'sup_a',
+  ]);
+  assert.equal(parsed.flags.supervisor, 'sup_a');
+});
+
+test('node-anchored supervisor separates monitored scope from upstream context nodes', () => {
+  const snapshot = {
+    workflow: { id: 'wf_1', name: '分支流水线' },
+    run: {
+      id: 'run_1',
+      name: 'Run #1',
+      status: 'running',
+      anchorNodeId: 'n_b1',
+      scopeNodeIds: ['n_b1', 'n_b2'],
+      contextNodeIds: ['n_dev'],
+      supervisor: {
+        id: 'sup_b',
+        anchorNodeId: 'n_b1',
+        label: '分支B入口',
+        scopeNodeIds: ['n_b1', 'n_b2'],
+        contextNodeIds: ['n_dev'],
+        interventions: 0,
+      },
+    },
+    nodes: [
+      { id: 'root', kind: 'root', status: 'success', supervisorRole: 'root' },
+      { id: 'n_dev', parentId: 'root', kind: 'tool', title: '开发会话', toolId: 'dev', status: 'waiting', supportsFollowUp: true, canFollowUpNow: true, supervisorRole: 'context' },
+      { id: 'n_b1', parentId: 'n_dev', kind: 'tool', title: '分支B入口', toolId: 'sync', status: 'success', supervisorRole: 'scope' },
+      { id: 'n_b2', parentId: 'n_b1', kind: 'tool', title: '分支B测试', toolId: 'test', status: 'success', supervisorRole: 'scope' },
+    ],
+  };
+
+  assert.deepEqual(
+    getScopedToolNodes(snapshot).map((n) => n.id),
+    ['n_b1', 'n_b2']
+  );
+  assert.deepEqual(
+    getUpstreamContextToolNodes(snapshot).map((n) => n.id),
+    ['n_dev']
+  );
+  // Upstream context node is waiting, but monitored subtree [n_b1, n_b2] is all success -> healthy!
+  assert.equal(isPipelineHealthyAndDone(snapshot), true);
+
+  const prompt = buildDecisionPrompt({
+    snapshot,
+    triggers: [{ kind: 'node:failed', nodeId: 'n_b2', summary: 'test failed' }],
+    logsByNode: {},
+    history: [],
+    config: { goal: '修复测试', maxInterventions: 10, maxNodeRetries: 3, allowShell: true },
+  });
+  assert.match(prompt, /本次监工负责的节点/);
+  assert.match(prompt, /上游祖先上下文/);
+  assert.match(prompt, /n_dev/);
+  assert.match(prompt, /n_b2/);
 });

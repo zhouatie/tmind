@@ -1,10 +1,16 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import {
+  DEFAULT_SUPERVISOR_ID,
   SupervisorEventStore,
   createId,
   createInitialSupervisorState,
+  getAncestorDistanceMap,
+  getRunSupervisors,
+  isSupervisorStatusLive,
   normalizeSupervisorConfig,
+  normalizeSupervisorScopeNodeIds,
   renderTemplate,
+  selectPrimarySupervisor,
   type ExecutionEngine,
   type SupervisorConfig,
   type SupervisorEvent,
@@ -13,6 +19,7 @@ import {
   type SupervisorTriggerKind,
   type ToolManifest,
   type ToolRegistry,
+  type WorkflowDocument,
   type WorkflowRun,
 } from '@tmind/core';
 
@@ -29,6 +36,13 @@ export interface SupervisorTrigger {
 interface ActiveSupervisorEntry {
   workflowId: string;
   runId: string;
+  supervisorId: string;
+  anchorNodeId?: string;
+  scopeNodeIds?: Set<string>;
+  contextNodeIds?: Set<string>;
+  startedSeq: number;
+  idleTimeoutMs?: number;
+  maxDurationMs?: number;
   child: ChildProcess;
   manifest: ToolManifest;
   queue: SupervisorTrigger[];
@@ -42,12 +56,13 @@ export interface SupervisorManagerDeps {
   registry: ToolRegistry;
   getServerUrl: () => string;
   getRun: (workflowId: string, runId: string) => WorkflowRun | undefined;
+  getWorkflowDoc: (workflowId: string, runId: string) => WorkflowDocument | undefined;
   saveRun: (run: WorkflowRun) => void;
   broadcast: (message: unknown) => void;
 }
 
-function keyOf(workflowId: string, runId: string): string {
-  return `${workflowId}:${runId}`;
+function keyOf(workflowId: string, runId: string, supervisorId: string): string {
+  return `${workflowId}:${runId}:${supervisorId}`;
 }
 
 function killProcessGroup(pid: number): Promise<void> {
@@ -88,17 +103,181 @@ export class SupervisorManager {
   private readonly deps: SupervisorManagerDeps;
   private readonly eventStore = new SupervisorEventStore();
   private readonly active = new Map<string, ActiveSupervisorEntry>();
+  private seqCounter = 0;
 
   constructor(deps: SupervisorManagerDeps) {
     this.deps = deps;
   }
 
-  isRunning(workflowId: string, runId: string): boolean {
-    return this.active.has(keyOf(workflowId, runId));
+  private getActiveEntriesForRun(workflowId: string, runId: string): ActiveSupervisorEntry[] {
+    const out: ActiveSupervisorEntry[] = [];
+    for (const entry of this.active.values()) {
+      if (entry.workflowId === workflowId && entry.runId === runId && !entry.stopping) {
+        out.push(entry);
+      }
+    }
+    return out;
   }
 
-  listEvents(workflowId: string, runId: string, limit = 500): SupervisorEvent[] {
-    return this.eventStore.list(workflowId, runId, limit);
+  getActiveSupervisorIds(workflowId: string, runId: string): string[] {
+    return this.getActiveEntriesForRun(workflowId, runId).map((e) => e.supervisorId);
+  }
+
+  hasActiveAnchor(workflowId: string, runId: string, anchorNodeId: string): boolean {
+    return this.getActiveEntriesForRun(workflowId, runId).some(
+      (e) => e.anchorNodeId === anchorNodeId
+    );
+  }
+
+  /**
+   * Nearest-ancestor ownership arbitration:
+   * When multiple active supervisors cover `nodeId`, only the supervisor(s) whose
+   * `anchorNodeId` is closest to `nodeId` in the workflow tree own that node.
+   * This prevents a parent/root supervisor from fighting with a child branch supervisor.
+   */
+  resolveOwnersForNode(
+    workflowId: string,
+    runId: string,
+    nodeId: string
+  ): ActiveSupervisorEntry[] {
+    const entries = this.getActiveEntriesForRun(workflowId, runId).filter(
+      (entry) => !entry.scopeNodeIds || entry.scopeNodeIds.size === 0 || entry.scopeNodeIds.has(nodeId)
+    );
+    if (entries.length <= 1) {
+      return entries;
+    }
+
+    const doc = this.deps.getWorkflowDoc(workflowId, runId);
+    if (!doc) {
+      return entries;
+    }
+
+    const distances = getAncestorDistanceMap(doc, nodeId);
+    let minDist = Number.POSITIVE_INFINITY;
+    for (const entry of entries) {
+      if (entry.anchorNodeId && distances.has(entry.anchorNodeId)) {
+        const d = distances.get(entry.anchorNodeId)!;
+        if (d < minDist) {
+          minDist = d;
+        }
+      }
+    }
+
+    if (!Number.isFinite(minDist)) {
+      return entries;
+    }
+
+    const closest = entries.filter(
+      (entry) => entry.anchorNodeId && distances.get(entry.anchorNodeId) === minDist
+    );
+    if (closest.length <= 1) {
+      return closest;
+    }
+    // If multiple active sessions share the exact same anchor node, prefer the newest one
+    const newest = closest.reduce((best, curr) =>
+      curr.startedSeq >= best.startedSeq ? curr : best
+    );
+    return [newest];
+  }
+
+  /**
+   * Computes the effective monitored scope for a supervisor session, excluding any
+   * descendant nodes currently delegated to a closer active child supervisor.
+   */
+  getEffectiveScopeNodeIds(
+    workflowId: string,
+    runId: string,
+    supervisorId?: string
+  ): string[] | undefined {
+    const session = this.getSession(workflowId, runId, supervisorId);
+    if (!session) return undefined;
+    const sid = session.id || DEFAULT_SUPERVISOR_ID;
+    const baseScope = session.scopeNodeIds;
+    if (!baseScope || baseScope.length === 0) {
+      return undefined;
+    }
+
+    const activeEntries = this.getActiveEntriesForRun(workflowId, runId);
+    const hasOtherActive = activeEntries.some((e) => e.supervisorId !== sid);
+    if (!hasOtherActive) {
+      return baseScope;
+    }
+
+    const filtered = baseScope.filter((nid) => {
+      const owners = this.resolveOwnersForNode(workflowId, runId, nid);
+      if (owners.length === 0) return true;
+      return owners.some((o) => o.supervisorId === sid);
+    });
+    return filtered;
+  }
+
+  isRunning(workflowId: string, runId: string, supervisorId?: string): boolean {
+    if (supervisorId) {
+      const entry = this.active.get(keyOf(workflowId, runId, supervisorId));
+      return Boolean(entry && !entry.stopping);
+    }
+    return this.getActiveEntriesForRun(workflowId, runId).length > 0;
+  }
+
+  listSessions(workflowId: string, runId: string): SupervisorRuntimeState[] {
+    const run = this.deps.getRun(workflowId, runId);
+    return getRunSupervisors(run);
+  }
+
+  getSession(
+    workflowId: string,
+    runId: string,
+    supervisorId?: string
+  ): SupervisorRuntimeState | undefined {
+    const sessions = this.listSessions(workflowId, runId);
+    if (sessions.length === 0) return undefined;
+    if (supervisorId) {
+      return sessions.find((s) => (s.id || DEFAULT_SUPERVISOR_ID) === supervisorId);
+    }
+    return selectPrimarySupervisor(sessions);
+  }
+
+  listEvents(
+    workflowId: string,
+    runId: string,
+    limit = 500,
+    supervisorId?: string
+  ): SupervisorEvent[] {
+    const resolvedId =
+      supervisorId || this.getSession(workflowId, runId)?.id || DEFAULT_SUPERVISOR_ID;
+    return this.eventStore.list(workflowId, runId, limit, resolvedId);
+  }
+
+  private upsertSession(run: WorkflowRun, nextState: SupervisorRuntimeState): SupervisorRuntimeState[] {
+    const id = nextState.id || DEFAULT_SUPERVISOR_ID;
+    const normalized: SupervisorRuntimeState = { ...nextState, id };
+    const existing = getRunSupervisors(run);
+    const idx = existing.findIndex((s) => (s.id || DEFAULT_SUPERVISOR_ID) === id);
+    const nextList =
+      idx >= 0
+        ? existing.map((s, i) => (i === idx ? normalized : s))
+        : [...existing, normalized];
+    run.supervisors = nextList;
+    run.supervisor = selectPrimarySupervisor(nextList);
+    return nextList;
+  }
+
+  private syncRunTimeouts(workflowId: string, runId: string): void {
+    const entries = this.getActiveEntriesForRun(workflowId, runId);
+    if (entries.length === 0) {
+      this.deps.engine.clearRunTimeouts(workflowId, runId);
+      return;
+    }
+    const positiveIdle = entries
+      .map((e) => e.idleTimeoutMs)
+      .filter((v): v is number => typeof v === 'number' && v > 0);
+    const positiveMax = entries
+      .map((e) => e.maxDurationMs)
+      .filter((v): v is number => typeof v === 'number' && v > 0);
+    this.deps.engine.setRunTimeouts(workflowId, runId, {
+      idleTimeoutMs: positiveIdle.length > 0 ? Math.min(...positiveIdle) : 0,
+      ...(positiveMax.length > 0 ? { maxDurationMs: Math.min(...positiveMax) } : {}),
+    });
   }
 
   private async resolveSupervisorTool(preferredId?: string): Promise<ToolManifest | undefined> {
@@ -112,15 +291,18 @@ export class SupervisorManager {
     return tools.find((t) => t.manifest.mode === 'supervisor')?.manifest;
   }
 
-  private emitSupervisorState(run: WorkflowRun): void {
-    if (!run.supervisor) return;
+  private emitSupervisorState(run: WorkflowRun, changedSession: SupervisorRuntimeState): void {
+    const sessions = this.upsertSession(run, changedSession);
     this.deps.saveRun(run);
     this.deps.broadcast({
       type: 'supervisor:state',
       payload: {
         workflowId: run.workflowId,
         runId: run.id,
-        state: run.supervisor,
+        supervisorId: changedSession.id || DEFAULT_SUPERVISOR_ID,
+        state: changedSession,
+        sessions,
+        activeSupervisorIds: this.getActiveSupervisorIds(run.workflowId, run.id),
       },
     });
   }
@@ -132,10 +314,12 @@ export class SupervisorManager {
       id?: string;
       timestamp?: string;
       round?: number;
-    }
+    },
+    supervisorId?: string
   ): SupervisorEvent {
-    const run = this.deps.getRun(workflowId, runId);
-    const round = input.round ?? run?.supervisor?.interventions ?? 0;
+    const session = this.getSession(workflowId, runId, supervisorId);
+    const resolvedId = supervisorId || session?.id || DEFAULT_SUPERVISOR_ID;
+    const round = input.round ?? session?.interventions ?? 0;
     const event: SupervisorEvent = {
       id: input.id || createId('sup'),
       timestamp: input.timestamp || new Date().toISOString(),
@@ -149,12 +333,13 @@ export class SupervisorManager {
       ...(input.detail ? { detail: input.detail } : {}),
       ...(typeof input.ok === 'boolean' ? { ok: input.ok } : {}),
     };
-    this.eventStore.append(workflowId, runId, event);
+    this.eventStore.append(workflowId, runId, event, resolvedId);
     this.deps.broadcast({
       type: 'supervisor:event',
       payload: {
         workflowId,
         runId,
+        supervisorId: resolvedId,
         event,
       },
     });
@@ -165,16 +350,59 @@ export class SupervisorManager {
     workflowId: string,
     runId: string,
     rawConfig?: Partial<SupervisorConfig>,
-    options: { initialTrigger?: SupervisorTrigger; resetBudget?: boolean } = {}
+    options: {
+      supervisorId?: string;
+      fresh?: boolean;
+      anchorNodeId?: string;
+      scopeNodeIds?: string[];
+      contextNodeIds?: string[];
+      label?: string;
+      initialTrigger?: SupervisorTrigger;
+      resetBudget?: boolean;
+    } = {}
   ): Promise<SupervisorRuntimeState> {
     const run = this.deps.getRun(workflowId, runId);
     if (!run) {
       throw new Error(`Run not found: ${runId}`);
     }
 
+    const explicitAnchor =
+      (typeof options.anchorNodeId === 'string' && options.anchorNodeId.trim()
+        ? options.anchorNodeId.trim()
+        : undefined) ??
+      (typeof rawConfig?.anchorNodeId === 'string' && rawConfig.anchorNodeId.trim()
+        ? rawConfig.anchorNodeId.trim()
+        : undefined);
+    const explicitScope =
+      normalizeSupervisorScopeNodeIds(options.scopeNodeIds) ??
+      normalizeSupervisorScopeNodeIds(rawConfig?.scopeNodeIds);
+    const explicitContext =
+      normalizeSupervisorScopeNodeIds(options.contextNodeIds) ??
+      normalizeSupervisorScopeNodeIds(rawConfig?.contextNodeIds);
+    const sessions = getRunSupervisors(run);
+
+    let existingSession: SupervisorRuntimeState | undefined;
+    if (options.supervisorId) {
+      existingSession = sessions.find(
+        (s) => (s.id || DEFAULT_SUPERVISOR_ID) === options.supervisorId
+      );
+    } else if (!options.fresh && !explicitScope && !explicitAnchor) {
+      // Legacy resume path: no supervisorId, no fresh flag, no new scope/anchor -> resume primary session if present
+      existingSession = selectPrimarySupervisor(sessions);
+    }
+
+    const isFreshSession = !existingSession || Boolean(options.fresh);
+    const supervisorId = isFreshSession
+      ? createId('sup')
+      : existingSession!.id || DEFAULT_SUPERVISOR_ID;
+
     const mergedConfig = normalizeSupervisorConfig({
-      ...(run.supervisor?.config || {}),
+      ...(!isFreshSession && existingSession?.config ? existingSession.config : {}),
       ...(rawConfig || {}),
+      ...(explicitAnchor ? { anchorNodeId: explicitAnchor } : {}),
+      ...(explicitScope ? { scopeNodeIds: explicitScope } : {}),
+      ...(explicitContext ? { contextNodeIds: explicitContext } : {}),
+      ...(options.label ? { label: options.label } : {}),
       enabled: true,
     });
 
@@ -185,36 +413,67 @@ export class SupervisorManager {
       );
     }
 
-    // Stop any previous supervisor instance for this run cleanly
-    await this.stop(workflowId, runId, { nextStatus: 'watching', silent: true });
+    // Stop only this specific supervisor session if we are restarting/resuming it;
+    // never disturb sibling supervisor sessions watching other branches of the same run.
+    if (!isFreshSession) {
+      await this.stop(workflowId, runId, {
+        supervisorId,
+        nextStatus: 'watching',
+        silent: true,
+      });
+    }
 
-    const prevState = options.resetBudget ? undefined : run.supervisor;
+    const prevState = isFreshSession || options.resetBudget ? undefined : existingSession;
+    const resolvedAnchorNodeId =
+      explicitAnchor ??
+      mergedConfig.anchorNodeId ??
+      (!isFreshSession ? existingSession?.anchorNodeId : undefined);
+    const resolvedScopeNodeIds =
+      explicitScope ??
+      mergedConfig.scopeNodeIds ??
+      (!isFreshSession ? existingSession?.scopeNodeIds : undefined);
+    const resolvedContextNodeIds =
+      explicitContext ??
+      mergedConfig.contextNodeIds ??
+      (!isFreshSession ? existingSession?.contextNodeIds : undefined);
+    const resolvedLabel =
+      options.label ??
+      mergedConfig.label ??
+      (!isFreshSession ? existingSession?.label : undefined);
+
     const state = createInitialSupervisorState(
       {
         ...mergedConfig,
         supervisorToolId: manifest.id,
+        ...(resolvedAnchorNodeId ? { anchorNodeId: resolvedAnchorNodeId } : {}),
+        ...(resolvedScopeNodeIds ? { scopeNodeIds: resolvedScopeNodeIds } : {}),
+        ...(resolvedContextNodeIds ? { contextNodeIds: resolvedContextNodeIds } : {}),
+        ...(resolvedLabel ? { label: resolvedLabel } : {}),
       },
-      prevState
-    );
-    // Preserve plugin-owned session context & externalUrl for this run even when resetting intervention budgets
-    if (options.resetBudget && run.supervisor) {
-      if (run.supervisor.context && Object.keys(run.supervisor.context).length > 0) {
-        state.context = { ...run.supervisor.context };
+      prevState,
+      {
+        id: supervisorId,
+        anchorNodeId: resolvedAnchorNodeId,
+        scopeNodeIds: resolvedScopeNodeIds,
+        contextNodeIds: resolvedContextNodeIds,
+        label: resolvedLabel,
       }
-      if (run.supervisor.externalUrl) {
-        state.externalUrl = run.supervisor.externalUrl;
+    );
+
+    // Preserve plugin-owned session context & externalUrl when resuming the same session with resetBudget
+    if (!isFreshSession && options.resetBudget && existingSession) {
+      if (existingSession.context && Object.keys(existingSession.context).length > 0) {
+        state.context = { ...existingSession.context };
+      }
+      if (existingSession.externalUrl) {
+        state.externalUrl = existingSession.externalUrl;
       }
     }
+
     state.status = 'watching';
     state.endedAt = undefined;
     state.escalationReason = undefined;
     state.summary = options.initialTrigger?.summary || '监工已启动，持续巡检流水线';
-
-    run.supervisor = state;
-    this.deps.engine.setRunTimeouts(workflowId, runId, {
-      idleTimeoutMs: mergedConfig.idleTimeoutMs,
-      maxDurationMs: mergedConfig.maxDurationMs,
-    });
 
     const serverUrl = this.deps.getServerUrl();
     const renderedCommand = renderTemplate(manifest.command, {
@@ -230,7 +489,9 @@ export class SupervisorManager {
         serverUrl,
         workflowId,
         runId,
+        supervisorId,
         goal: mergedConfig.goal || '',
+        ...(resolvedScopeNodeIds ? { scopeNodeIds: resolvedScopeNodeIds.join(',') } : {}),
       },
       parent: { output: '', outputFile: '' },
       node: { id: manifest.id, title: manifest.name },
@@ -244,6 +505,11 @@ export class SupervisorManager {
         TMIND_SERVER_URL: serverUrl,
         TMIND_WORKFLOW_ID: workflowId,
         TMIND_RUN_ID: runId,
+        TMIND_SUPERVISOR_ID: supervisorId,
+        ...(resolvedAnchorNodeId ? { TMIND_SUPERVISOR_ANCHOR_NODE: resolvedAnchorNodeId } : {}),
+        ...(resolvedScopeNodeIds
+          ? { TMIND_SUPERVISOR_SCOPE_NODES: resolvedScopeNodeIds.join(',') }
+          : {}),
         TMIND_SUPERVISOR_GOAL: mergedConfig.goal || '',
         TMIND_SUPERVISOR_MAX_INTERVENTIONS: String(mergedConfig.maxInterventions ?? 10),
         TMIND_SUPERVISOR_MAX_NODE_RETRIES: String(mergedConfig.maxNodeRetries ?? 3),
@@ -256,10 +522,18 @@ export class SupervisorManager {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
-    const k = keyOf(workflowId, runId);
+    const k = keyOf(workflowId, runId, supervisorId);
+    this.seqCounter += 1;
     const entry: ActiveSupervisorEntry = {
       workflowId,
       runId,
+      supervisorId,
+      ...(resolvedAnchorNodeId ? { anchorNodeId: resolvedAnchorNodeId } : {}),
+      ...(resolvedScopeNodeIds ? { scopeNodeIds: new Set(resolvedScopeNodeIds) } : {}),
+      ...(resolvedContextNodeIds ? { contextNodeIds: new Set(resolvedContextNodeIds) } : {}),
+      startedSeq: this.seqCounter,
+      idleTimeoutMs: mergedConfig.idleTimeoutMs,
+      maxDurationMs: mergedConfig.maxDurationMs,
       child,
       manifest,
       queue: [],
@@ -268,20 +542,28 @@ export class SupervisorManager {
       stopping: false,
     };
     this.active.set(k, entry);
+    this.syncRunTimeouts(workflowId, runId);
 
     state.pid = child.pid;
-    this.emitSupervisorState(run);
+    this.emitSupervisorState(run, state);
 
-    this.appendEvent(workflowId, runId, {
-      kind: 'system',
-      trigger: options.initialTrigger?.kind,
-      summary: mergedConfig.goal
-        ? `监工启动 · 目标：${mergedConfig.goal}`
-        : '监工启动 · 监督流水线执行并处理卡点',
-    });
+    const scopeNote =
+      resolvedLabel && resolvedLabel !== '全流程' ? ` · 范围：${resolvedLabel}` : '';
+    this.appendEvent(
+      workflowId,
+      runId,
+      {
+        kind: 'system',
+        trigger: options.initialTrigger?.kind,
+        summary: mergedConfig.goal
+          ? `监工启动${scopeNote} · 目标：${mergedConfig.goal}`
+          : `监工启动${scopeNote} · 监督本次流水线执行并处理卡点`,
+      },
+      supervisorId
+    );
 
     if (options.initialTrigger) {
-      this.enqueueTrigger(workflowId, runId, options.initialTrigger);
+      this.enqueueTrigger(workflowId, runId, options.initialTrigger, { supervisorId });
     }
 
     child.stderr?.on('data', (buf: Buffer) => {
@@ -295,10 +577,12 @@ export class SupervisorManager {
       if (this.active.get(k) !== entry) return;
       this.active.delete(k);
       this.flushWaiters(entry, []);
+      this.syncRunTimeouts(workflowId, runId);
       const latestRun = this.deps.getRun(workflowId, runId);
-      if (latestRun?.supervisor && !entry.stopping) {
-        latestRun.supervisor = {
-          ...latestRun.supervisor,
+      const latestSession = this.getSession(workflowId, runId, supervisorId);
+      if (latestRun && latestSession && !entry.stopping) {
+        const failedSession: SupervisorRuntimeState = {
+          ...latestSession,
           status: 'failed',
           pid: undefined,
           activeNodeId: undefined,
@@ -306,12 +590,17 @@ export class SupervisorManager {
           endedAt: new Date().toISOString(),
           updatedAt: new Date().toISOString(),
         };
-        this.emitSupervisorState(latestRun);
-        this.appendEvent(workflowId, runId, {
-          kind: 'system',
-          ok: false,
-          summary: `监工进程异常：${err.message}`,
-        });
+        this.emitSupervisorState(latestRun, failedSession);
+        this.appendEvent(
+          workflowId,
+          runId,
+          {
+            kind: 'system',
+            ok: false,
+            summary: `监工进程异常：${err.message}`,
+          },
+          supervisorId
+        );
       }
     });
 
@@ -319,48 +608,55 @@ export class SupervisorManager {
       if (this.active.get(k) !== entry) return;
       this.active.delete(k);
       this.flushWaiters(entry, []);
+      this.syncRunTimeouts(workflowId, runId);
       const latestRun = this.deps.getRun(workflowId, runId);
-      if (!latestRun?.supervisor || entry.stopping) return;
+      const latestSession = this.getSession(workflowId, runId, supervisorId);
+      if (!latestRun || !latestSession || entry.stopping) return;
 
-      const currStatus = latestRun.supervisor.status;
+      const currStatus = latestSession.status;
       if (
         currStatus === 'completed' ||
         currStatus === 'escalated' ||
         currStatus === 'paused' ||
         currStatus === 'stopped'
       ) {
-        latestRun.supervisor = {
-          ...latestRun.supervisor,
+        const settledSession: SupervisorRuntimeState = {
+          ...latestSession,
           pid: undefined,
           activeNodeId: undefined,
           updatedAt: new Date().toISOString(),
         };
-        this.emitSupervisorState(latestRun);
+        this.emitSupervisorState(latestRun, settledSession);
         return;
       }
 
       const nextStatus: SupervisorStatus = code === 0 ? 'stopped' : 'failed';
       const detail = entry.stderrTail.trim();
-      latestRun.supervisor = {
-        ...latestRun.supervisor,
+      const closedSession: SupervisorRuntimeState = {
+        ...latestSession,
         status: nextStatus,
         pid: undefined,
         activeNodeId: undefined,
         summary:
           code === 0
-            ? latestRun.supervisor.summary || '监工已退出'
+            ? latestSession.summary || '监工已退出'
             : `监工异常退出 (code=${code ?? 1})${detail ? `：${detail.split('\n').pop()}` : ''}`,
         endedAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
-      this.emitSupervisorState(latestRun);
+      this.emitSupervisorState(latestRun, closedSession);
       if (code !== 0) {
-        this.appendEvent(workflowId, runId, {
-          kind: 'system',
-          ok: false,
-          summary: `监工进程退出 (code=${code ?? 1})`,
-          ...(detail ? { detail } : {}),
-        });
+        this.appendEvent(
+          workflowId,
+          runId,
+          {
+            kind: 'system',
+            ok: false,
+            summary: `监工进程退出 (code=${code ?? 1})`,
+            ...(detail ? { detail } : {}),
+          },
+          supervisorId
+        );
       }
     });
 
@@ -374,15 +670,10 @@ export class SupervisorManager {
     }
   }
 
-  enqueueTrigger(
-    workflowId: string,
-    runId: string,
+  private deliverTriggerToEntry(
+    entry: ActiveSupervisorEntry,
     trigger: Omit<SupervisorTrigger, 'id' | 'timestamp'> & { id?: string; timestamp?: string }
-  ): boolean {
-    const entry = this.active.get(keyOf(workflowId, runId));
-    if (!entry || entry.stopping) {
-      return false;
-    }
+  ): void {
     const item: SupervisorTrigger = {
       id: trigger.id || createId('trg'),
       timestamp: trigger.timestamp || new Date().toISOString(),
@@ -393,7 +684,6 @@ export class SupervisorManager {
       ...(trigger.detail ? { detail: trigger.detail } : {}),
     };
 
-    // Deduplicate consecutive identical trigger kind+nodeId already in queue
     const alreadyQueued = entry.queue.some(
       (q) => q.kind === item.kind && q.nodeId === item.nodeId && q.summary === item.summary
     );
@@ -401,14 +691,14 @@ export class SupervisorManager {
       entry.queue.push(item);
     }
 
-    const run = this.deps.getRun(workflowId, runId);
-    if (run?.supervisor) {
-      run.supervisor = {
-        ...run.supervisor,
+    const run = this.deps.getRun(entry.workflowId, entry.runId);
+    const session = this.getSession(entry.workflowId, entry.runId, entry.supervisorId);
+    if (run && session) {
+      this.emitSupervisorState(run, {
+        ...session,
         lastTrigger: item.kind,
         updatedAt: new Date().toISOString(),
-      };
-      this.emitSupervisorState(run);
+      });
     }
 
     if (entry.waiters.length > 0 && entry.queue.length > 0) {
@@ -416,15 +706,76 @@ export class SupervisorManager {
       const firstWaiter = entry.waiters.shift();
       firstWaiter?.(drained);
     }
+  }
+
+  enqueueTrigger(
+    workflowId: string,
+    runId: string,
+    trigger: Omit<SupervisorTrigger, 'id' | 'timestamp'> & { id?: string; timestamp?: string },
+    options: { supervisorId?: string; matchNodeIds?: readonly string[] } = {}
+  ): boolean {
+    if (options.supervisorId) {
+      const entry = this.active.get(keyOf(workflowId, runId, options.supervisorId));
+      if (!entry || entry.stopping) return false;
+      this.deliverTriggerToEntry(entry, trigger);
+      return true;
+    }
+
+    const entries = this.getActiveEntriesForRun(workflowId, runId);
+    if (entries.length === 0) return false;
+
+    const matchIds =
+      options.matchNodeIds && options.matchNodeIds.length > 0
+        ? options.matchNodeIds
+        : trigger.nodeId
+          ? [trigger.nodeId]
+          : undefined;
+
+    if (!matchIds || matchIds.length === 0) {
+      for (const entry of entries) {
+        this.deliverTriggerToEntry(entry, trigger);
+      }
+      return true;
+    }
+
+    const recipients = new Map<string, ActiveSupervisorEntry>();
+    for (const nid of matchIds) {
+      const owners = this.resolveOwnersForNode(workflowId, runId, nid);
+      for (const owner of owners) {
+        recipients.set(owner.supervisorId, owner);
+      }
+    }
+
+    if (recipients.size === 0) {
+      return false;
+    }
+
+    for (const entry of recipients.values()) {
+      this.deliverTriggerToEntry(entry, trigger);
+    }
     return true;
+  }
+
+  private resolveActiveEntry(
+    workflowId: string,
+    runId: string,
+    supervisorId?: string
+  ): ActiveSupervisorEntry | undefined {
+    if (supervisorId) {
+      const exact = this.active.get(keyOf(workflowId, runId, supervisorId));
+      return exact && !exact.stopping ? exact : undefined;
+    }
+    const entries = this.getActiveEntriesForRun(workflowId, runId);
+    return entries.length > 0 ? entries[entries.length - 1] : undefined;
   }
 
   async waitForNextTriggers(
     workflowId: string,
     runId: string,
-    waitMs = 25_000
+    waitMs = 25_000,
+    supervisorId?: string
   ): Promise<{ active: boolean; triggers: SupervisorTrigger[] }> {
-    const entry = this.active.get(keyOf(workflowId, runId));
+    const entry = this.resolveActiveEntry(workflowId, runId, supervisorId);
     if (!entry || entry.stopping) {
       return { active: false, triggers: [] };
     }
@@ -432,13 +783,14 @@ export class SupervisorManager {
       return { active: true, triggers: entry.queue.splice(0, entry.queue.length) };
     }
     const clampedWait = Math.max(200, Math.min(60_000, Math.floor(waitMs || 25_000)));
+    const entryKey = keyOf(workflowId, runId, entry.supervisorId);
     return new Promise((resolve) => {
       let settled = false;
       const done = (triggers: SupervisorTrigger[]) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        const current = this.active.get(keyOf(workflowId, runId));
+        const current = this.active.get(entryKey);
         resolve({ active: Boolean(current && !current.stopping), triggers });
       };
       const timer = setTimeout(() => {
@@ -455,6 +807,7 @@ export class SupervisorManager {
     workflowId: string,
     runId: string,
     payload: {
+      supervisorId?: string;
       status?: SupervisorStatus;
       interventions?: number;
       incrementInterventions?: boolean;
@@ -470,16 +823,25 @@ export class SupervisorManager {
         timestamp?: string;
         round?: number;
       };
-    }
+    },
+    supervisorIdParam?: string
   ): { state?: SupervisorRuntimeState; event?: SupervisorEvent } {
     const run = this.deps.getRun(workflowId, runId);
     if (!run) {
       throw new Error(`Run not found: ${runId}`);
     }
 
+    const targetId =
+      supervisorIdParam ||
+      payload.supervisorId ||
+      this.getSession(workflowId, runId)?.id ||
+      DEFAULT_SUPERVISOR_ID;
     const base =
-      run.supervisor ||
-      createInitialSupervisorState(normalizeSupervisorConfig({ enabled: true }));
+      this.getSession(workflowId, runId, targetId) ||
+      createInitialSupervisorState(normalizeSupervisorConfig({ enabled: true }), undefined, {
+        id: targetId,
+      });
+
     const nextRetries = payload.nodeRetries
       ? { ...payload.nodeRetries }
       : { ...(base.nodeRetries || {}) };
@@ -526,6 +888,7 @@ export class SupervisorManager {
 
     const nextState: SupervisorRuntimeState = {
       ...base,
+      id: targetId,
       status: nextStatus,
       interventions: nextInterventions,
       nodeRetries: nextRetries,
@@ -548,15 +911,19 @@ export class SupervisorManager {
       ...(isTerminal ? { endedAt: base.endedAt || now } : { endedAt: undefined }),
     };
 
-    run.supervisor = nextState;
-    this.emitSupervisorState(run);
+    this.emitSupervisorState(run, nextState);
 
     let appendedEvent: SupervisorEvent | undefined;
     if (payload.event) {
-      appendedEvent = this.appendEvent(workflowId, runId, {
-        ...payload.event,
-        round: payload.event.round ?? nextInterventions,
-      });
+      appendedEvent = this.appendEvent(
+        workflowId,
+        runId,
+        {
+          ...payload.event,
+          round: payload.event.round ?? nextInterventions,
+        },
+        targetId
+      );
     }
 
     return { state: nextState, event: appendedEvent };
@@ -565,7 +932,8 @@ export class SupervisorManager {
   async sendGuidance(
     workflowId: string,
     runId: string,
-    rawMessage: string
+    rawMessage: string,
+    supervisorId?: string
   ): Promise<{ state: SupervisorRuntimeState; event: SupervisorEvent }> {
     const message = rawMessage.trim();
     if (!message) {
@@ -576,6 +944,9 @@ export class SupervisorManager {
       throw new Error(`Run not found: ${runId}`);
     }
 
+    const targetSession = this.getSession(workflowId, runId, supervisorId);
+    const targetId = supervisorId || targetSession?.id;
+
     const trigger: SupervisorTrigger = {
       id: createId('trg'),
       kind: 'user_guidance',
@@ -584,39 +955,52 @@ export class SupervisorManager {
       detail: { message },
     };
 
-    // If supervisor is not actively running, start/resume it first
-    if (!this.isRunning(workflowId, runId)) {
-      const state = await this.start(workflowId, runId, run.supervisor?.config, {
+    // If target supervisor is not actively running, start/resume it first
+    if (!targetId || !this.isRunning(workflowId, runId, targetId)) {
+      const state = await this.start(workflowId, runId, targetSession?.config, {
+        ...(targetId ? { supervisorId: targetId } : {}),
         initialTrigger: trigger,
       });
-      const event = this.appendEvent(workflowId, runId, {
+      const resolvedId = state.id || targetId || DEFAULT_SUPERVISOR_ID;
+      const event = this.appendEvent(
+        workflowId,
+        runId,
+        {
+          kind: 'user',
+          trigger: 'user_guidance',
+          action: 'user_guidance',
+          summary: message,
+        },
+        resolvedId
+      );
+      return { state, event };
+    }
+
+    const event = this.appendEvent(
+      workflowId,
+      runId,
+      {
         kind: 'user',
         trigger: 'user_guidance',
         action: 'user_guidance',
         summary: message,
-      });
-      return { state, event };
-    }
-
-    const event = this.appendEvent(workflowId, runId, {
-      kind: 'user',
-      trigger: 'user_guidance',
-      action: 'user_guidance',
-      summary: message,
-    });
-    this.enqueueTrigger(workflowId, runId, trigger);
+      },
+      targetId
+    );
+    this.enqueueTrigger(workflowId, runId, trigger, { supervisorId: targetId });
     return {
-      state: run.supervisor!,
+      state: this.getSession(workflowId, runId, targetId)!,
       event,
     };
   }
 
-  async stop(
+  private async stopSingleEntry(
     workflowId: string,
     runId: string,
+    supervisorId: string,
     options: { nextStatus?: SupervisorStatus; silent?: boolean } = {}
   ): Promise<void> {
-    const k = keyOf(workflowId, runId);
+    const k = keyOf(workflowId, runId, supervisorId);
     const entry = this.active.get(k);
     if (entry) {
       entry.stopping = true;
@@ -627,39 +1011,99 @@ export class SupervisorManager {
       }
     }
 
-    this.deps.engine.clearRunTimeouts(workflowId, runId);
-
     const run = this.deps.getRun(workflowId, runId);
-    if (run?.supervisor && !options.silent) {
+    const session = this.getSession(workflowId, runId, supervisorId);
+    if (run && session && !options.silent) {
       const nextStatus =
         options.nextStatus ||
-        (run.supervisor.status === 'completed' || run.supervisor.status === 'escalated'
-          ? run.supervisor.status
+        (session.status === 'completed' || session.status === 'escalated'
+          ? session.status
           : 'paused');
-      run.supervisor = {
-        ...run.supervisor,
+      const updatedSession: SupervisorRuntimeState = {
+        ...session,
         status: nextStatus,
         pid: undefined,
         activeNodeId: undefined,
         endedAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
       };
-      this.emitSupervisorState(run);
-      this.appendEvent(workflowId, runId, {
-        kind: 'system',
-        summary: nextStatus === 'paused' ? '监工已暂停，已交由人工接管' : '监工已停止',
-      });
+      this.emitSupervisorState(run, updatedSession);
+      this.appendEvent(
+        workflowId,
+        runId,
+        {
+          kind: 'system',
+          summary: nextStatus === 'paused' ? '监工已暂停，已交由人工接管' : '监工已停止',
+        },
+        supervisorId
+      );
     }
   }
 
-  async stopAll(): Promise<void> {
-    const keys = Array.from(this.active.keys());
+  async stop(
+    workflowId: string,
+    runId: string,
+    options: {
+      supervisorId?: string;
+      all?: boolean;
+      nextStatus?: SupervisorStatus;
+      silent?: boolean;
+    } = {}
+  ): Promise<void> {
+    if (options.supervisorId && !options.all) {
+      await this.stopSingleEntry(workflowId, runId, options.supervisorId, options);
+      this.syncRunTimeouts(workflowId, runId);
+      return;
+    }
+
+    const activeIds = this.getActiveSupervisorIds(workflowId, runId);
+    const sessions = this.listSessions(workflowId, runId);
+    const targetIds = new Set<string>(activeIds);
+    if (options.all) {
+      for (const s of sessions) {
+        if (isSupervisorStatusLive(s.status)) {
+          targetIds.add(s.id || DEFAULT_SUPERVISOR_ID);
+        }
+      }
+    } else if (targetIds.size === 0 && sessions.length > 0) {
+      const primary = selectPrimarySupervisor(sessions);
+      if (primary) targetIds.add(primary.id || DEFAULT_SUPERVISOR_ID);
+    }
+
     await Promise.all(
-      keys.map((k) => {
-        const entry = this.active.get(k);
-        if (!entry) return Promise.resolve();
-        return this.stop(entry.workflowId, entry.runId, { nextStatus: 'stopped', silent: true });
-      })
+      Array.from(targetIds).map((supId) =>
+        this.stopSingleEntry(workflowId, runId, supId, options)
+      )
+    );
+    this.syncRunTimeouts(workflowId, runId);
+  }
+
+  async stopByAnchor(
+    workflowId: string,
+    runId: string,
+    anchorNodeId: string,
+    options: { nextStatus?: SupervisorStatus; silent?: boolean } = {}
+  ): Promise<void> {
+    const entries = this.getActiveEntriesForRun(workflowId, runId).filter(
+      (e) => e.anchorNodeId === anchorNodeId
+    );
+    await Promise.all(
+      entries.map((e) =>
+        this.stopSingleEntry(workflowId, runId, e.supervisorId, options)
+      )
+    );
+    this.syncRunTimeouts(workflowId, runId);
+  }
+
+  async stopAll(): Promise<void> {
+    const entries = Array.from(this.active.values());
+    await Promise.all(
+      entries.map((entry) =>
+        this.stopSingleEntry(entry.workflowId, entry.runId, entry.supervisorId, {
+          nextStatus: 'stopped',
+          silent: true,
+        })
+      )
     );
   }
 }

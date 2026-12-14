@@ -160,6 +160,7 @@ export interface WorkflowNode {
   params: Record<string, unknown>;
   pauseAfter?: boolean;
   manualOnly?: boolean;
+  supervisor?: SupervisorConfig;
   resolvedTitle?: string;
   resolvedContext?: Record<string, string>;
   createdAt: string;
@@ -330,6 +331,10 @@ export type SupervisorActionType =
 export interface SupervisorConfig {
   enabled: boolean;
   goal?: string;
+  anchorNodeId?: string;
+  scopeNodeIds?: string[];
+  contextNodeIds?: string[];
+  label?: string;
   maxInterventions?: number;
   maxNodeRetries?: number;
   idleTimeoutMs?: number;
@@ -363,6 +368,11 @@ export interface SupervisorEvent {
 }
 
 export interface SupervisorRuntimeState {
+  id?: string;
+  anchorNodeId?: string;
+  label?: string;
+  scopeNodeIds?: string[];
+  contextNodeIds?: string[];
   status: SupervisorStatus;
   config: SupervisorConfig;
   interventions: number;
@@ -419,6 +429,7 @@ export interface WorkflowRun {
   includedNodeIds?: string[];
   snapshot?: WorkflowRunSnapshot;
   supervisor?: SupervisorRuntimeState;
+  supervisors?: SupervisorRuntimeState[];
   createdAt: string;
   updatedAt: string;
   startedAt: string;
@@ -438,6 +449,7 @@ export interface WorkflowRunSummary {
   cleanableCount?: number;
   supervisorStatus?: SupervisorStatus;
   supervisorInterventions?: number;
+  activeSupervisorCount?: number;
   createdAt: string;
   updatedAt: string;
   startedAt: string;
@@ -459,6 +471,7 @@ export interface GlobalRunItem {
   cleanableCount?: number;
   supervisorStatus?: SupervisorStatus;
   supervisorInterventions?: number;
+  activeSupervisorCount?: number;
   createdAt: string;
   updatedAt: string;
   startedAt: string;
@@ -532,4 +545,6 @@ export interface RunWorkflowResult {
   paused?: boolean;
   status: RunStatus;
   states: Record<string, NodeRuntimeState>;
+  scopeNodeIds?: string[];
+  executedNodeIds?: string[];
 }

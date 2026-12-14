@@ -984,6 +984,7 @@ function cloneNodesWithFreshIds(
     params: n.kind === 'root' || clearParams ? {} : { ...n.params },
     ...(n.pauseAfter ? { pauseAfter: true } : {}),
     ...(n.manualOnly ? { manualOnly: true } : {}),
+    ...(n.supervisor ? { supervisor: { ...n.supervisor } } : {}),
     ...(clearRuntimeContext || clearParams || !n.resolvedTitle
       ? {}
       : { resolvedTitle: n.resolvedTitle }),

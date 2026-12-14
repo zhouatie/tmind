@@ -73,6 +73,7 @@ import { OutputDrawer } from './components/OutputDrawer';
 import { WorkflowInputsDrawer } from './components/WorkflowInputsDrawer';
 import { WorkflowMemoDrawer } from './components/WorkflowMemoDrawer';
 import { SupervisorDrawer, formatSupervisorStatusLabel } from './components/SupervisorDrawer';
+import { NodeSupervisorModal } from './components/NodeSupervisorModal';
 import { RunsSidebar } from './components/RunsSidebar';
 import { ToolsModal } from './components/ToolsModal';
 import { SettingsModal } from './components/SettingsModal';
@@ -271,11 +272,17 @@ const WorkspaceCanvas: React.FC = () => {
   const showInputsModal = inputsModalScope !== null;
   const [showMemoDrawer, setShowMemoDrawer] = useState(false);
   const [showSupervisorDrawer, setShowSupervisorDrawer] = useState(false);
-  const [supervisorState, setSupervisorState] = useState<SupervisorRuntimeState | null>(null);
-  const [supervisorActive, setSupervisorActive] = useState(false);
-  const [supervisorEvents, setSupervisorEvents] = useState<SupervisorEvent[]>([]);
+  const [nodeSupervisorTarget, setNodeSupervisorTarget] = useState<WorkflowNode | null>(null);
+  const [supervisorSessions, setSupervisorSessions] = useState<SupervisorRuntimeState[]>([]);
+  const [activeSupervisorIds, setActiveSupervisorIds] = useState<string[]>([]);
+  const [selectedSupervisorId, setSelectedSupervisorId] = useState<string | null>(null);
+  const [supervisorEventsById, setSupervisorEventsById] = useState<
+    Record<string, SupervisorEvent[]>
+  >({});
   const [showStartRunModal, setShowStartRunModal] = useState(false);
   const [pendingRunIncludedNodeIds, setPendingRunIncludedNodeIds] = useState<string[] | null>(null);
+  const [pendingRunTargetNodeIds, setPendingRunTargetNodeIds] = useState<string[] | null>(null);
+  const [pendingRunSupervise, setPendingRunSupervise] = useState(false);
   const [previewScopeTargetIds, setPreviewScopeTargetIds] = useState<string[] | null>(null);
   const [showNewWorkflowModal, setShowNewWorkflowModal] = useState(false);
   const [newWorkflowName, setNewWorkflowName] = useState('');
@@ -614,13 +621,43 @@ const WorkspaceCanvas: React.FC = () => {
     }
   }, []);
 
+  const activeSupervisorSession = useMemo(() => {
+    if (supervisorSessions.length === 0) return null;
+    if (selectedSupervisorId) {
+      const exact = supervisorSessions.find(
+        (s) => (s.id || 'default') === selectedSupervisorId
+      );
+      if (exact) return exact;
+    }
+    const live = supervisorSessions.filter(
+      (s) =>
+        activeSupervisorIds.includes(s.id || 'default') ||
+        s.status === 'watching' ||
+        s.status === 'diagnosing' ||
+        s.status === 'acting'
+    );
+    if (live.length > 0) return live[live.length - 1];
+    return supervisorSessions[supervisorSessions.length - 1];
+  }, [supervisorSessions, selectedSupervisorId, activeSupervisorIds]);
+
+  const activeSupervisorEvents = useMemo(() => {
+    const sid = activeSupervisorSession?.id || selectedSupervisorId || 'default';
+    return supervisorEventsById[sid] || [];
+  }, [activeSupervisorSession?.id, selectedSupervisorId, supervisorEventsById]);
+
+  const hasSupervisorTool = useMemo(
+    () => tools.some((t) => t.manifest.mode === 'supervisor'),
+    [tools]
+  );
+
   useEffect(() => {
     const wfId = activeWorkflow?.id;
     const runId = activeRunId;
     if (!wfId || !runId) {
-      setSupervisorState(null);
-      setSupervisorActive(false);
-      setSupervisorEvents([]);
+      setSupervisorSessions([]);
+      setActiveSupervisorIds([]);
+      setSelectedSupervisorId(null);
+      setSupervisorEventsById({});
       setShowSupervisorDrawer(false);
       return;
     }
@@ -629,20 +666,59 @@ const WorkspaceCanvas: React.FC = () => {
       .getRunSupervisor(wfId, runId)
       .then((res) => {
         if (cancelled) return;
-        setSupervisorState(res.state);
-        setSupervisorActive(res.active);
-        setSupervisorEvents(res.events);
+        const sessions =
+          res.sessions && res.sessions.length > 0
+            ? res.sessions
+            : res.state
+              ? [res.state]
+              : [];
+        const activeIds =
+          res.activeSupervisorIds ||
+          (res.active && res.state ? [res.state.id || 'default'] : []);
+        const chosenId = res.state?.id || sessions[sessions.length - 1]?.id || null;
+        setSupervisorSessions(sessions);
+        setActiveSupervisorIds(activeIds);
+        setSelectedSupervisorId(chosenId);
+        setSupervisorEventsById(chosenId ? { [chosenId]: res.events } : {});
       })
       .catch(() => {
         if (cancelled) return;
-        setSupervisorState(null);
-        setSupervisorActive(false);
-        setSupervisorEvents([]);
+        setSupervisorSessions([]);
+        setActiveSupervisorIds([]);
+        setSelectedSupervisorId(null);
+        setSupervisorEventsById({});
       });
     return () => {
       cancelled = true;
     };
   }, [activeWorkflow?.id, activeRunId]);
+
+  const handleSelectSupervisorSession = useCallback(
+    (supervisorId: string) => {
+      setSelectedSupervisorId(supervisorId);
+      const wfId = activeWorkflowIdRef.current;
+      const runId = activeRunIdRef.current;
+      if (!wfId || !runId) return;
+      void api
+        .getRunSupervisor(wfId, runId, supervisorId)
+        .then((res) => {
+          if (
+            activeWorkflowIdRef.current !== wfId ||
+            activeRunIdRef.current !== runId
+          ) {
+            return;
+          }
+          setSupervisorEventsById((prev) => ({
+            ...prev,
+            [supervisorId]: res.events,
+          }));
+          if (res.sessions) setSupervisorSessions(res.sessions);
+          if (res.activeSupervisorIds) setActiveSupervisorIds(res.activeSupervisorIds);
+        })
+        .catch(() => {});
+    },
+    []
+  );
 
   const loadWorkflowById = useCallback(
     async (id: string, options: { autoSelectActiveRun?: boolean } = {}) => {
@@ -939,21 +1015,49 @@ const WorkspaceCanvas: React.FC = () => {
             const payload = msg.payload as {
               workflowId: string;
               runId: string;
+              supervisorId?: string;
               state: SupervisorRuntimeState;
+              sessions?: SupervisorRuntimeState[];
+              activeSupervisorIds?: string[];
             };
             if (
               payload.workflowId === activeWorkflowIdRef.current &&
               payload.runId === activeRunIdRef.current
             ) {
-              setSupervisorState(payload.state);
-              setSupervisorActive(
-                payload.state.status === 'watching' ||
+              const sid = payload.supervisorId || payload.state.id || 'default';
+              setSupervisorSessions((prev) => {
+                if (payload.sessions && payload.sessions.length > 0) {
+                  return payload.sessions;
+                }
+                const idx = prev.findIndex((s) => (s.id || 'default') === sid);
+                if (idx >= 0) {
+                  return prev.map((s, i) => (i === idx ? payload.state : s));
+                }
+                return [...prev, payload.state];
+              });
+              if (Array.isArray(payload.activeSupervisorIds)) {
+                setActiveSupervisorIds(payload.activeSupervisorIds);
+              } else {
+                const isLive =
+                  payload.state.status === 'watching' ||
                   payload.state.status === 'diagnosing' ||
-                  payload.state.status === 'acting'
-              );
+                  payload.state.status === 'acting';
+                setActiveSupervisorIds((prev) =>
+                  isLive
+                    ? prev.includes(sid)
+                      ? prev
+                      : [...prev, sid]
+                    : prev.filter((id) => id !== sid)
+                );
+              }
+              setSelectedSupervisorId((prev) => prev || sid);
               setActiveRun((prev) =>
                 prev && prev.id === payload.runId
-                  ? { ...prev, supervisor: payload.state }
+                  ? {
+                      ...prev,
+                      supervisor: payload.state,
+                      ...(payload.sessions ? { supervisors: payload.sessions } : {}),
+                    }
                   : prev
               );
             }
@@ -961,15 +1065,21 @@ const WorkspaceCanvas: React.FC = () => {
             const payload = msg.payload as {
               workflowId: string;
               runId: string;
+              supervisorId?: string;
               event: SupervisorEvent;
             };
             if (
               payload.workflowId === activeWorkflowIdRef.current &&
               payload.runId === activeRunIdRef.current
             ) {
-              setSupervisorEvents((prev) => {
-                if (prev.some((e) => e.id === payload.event.id)) return prev;
-                return [...prev, payload.event];
+              const sid = payload.supervisorId || 'default';
+              setSupervisorEventsById((prev) => {
+                const existing = prev[sid] || [];
+                if (existing.some((e) => e.id === payload.event.id)) return prev;
+                return {
+                  ...prev,
+                  [sid]: [...existing, payload.event],
+                };
               });
             }
           } else if (msg.type === 'tools:updated') {
@@ -1237,6 +1347,7 @@ const WorkspaceCanvas: React.FC = () => {
         inputs?: Record<string, unknown>;
         paramOverridesByNode?: Record<string, Record<string, unknown>>;
         includedNodeIds?: string[];
+        targetNodeIds?: string[];
         supervisor?: Partial<SupervisorConfig>;
       } = {}
     ) => {
@@ -1250,6 +1361,9 @@ const WorkspaceCanvas: React.FC = () => {
           paramOverridesByNode: payload.paramOverridesByNode,
           ...(payload.includedNodeIds && payload.includedNodeIds.length > 0
             ? { includedNodeIds: payload.includedNodeIds }
+            : {}),
+          ...(payload.targetNodeIds && payload.targetNodeIds.length > 0
+            ? { targetNodeIds: payload.targetNodeIds }
             : {}),
           ...(payload.supervisor ? { supervisor: payload.supervisor } : {}),
           start: true,
@@ -1286,10 +1400,15 @@ const WorkspaceCanvas: React.FC = () => {
         activeRunIdRef.current = res.run.id;
         setActiveRun(res.run);
         setPendingRunIncludedNodeIds(null);
+        setPendingRunTargetNodeIds(null);
+        setPendingRunSupervise(false);
         setPreviewScopeTargetIds(null);
-        if (res.run.supervisor) {
-          setSupervisorState(res.run.supervisor);
-          setSupervisorActive(true);
+        const startedSup = res.supervisor || res.run.supervisor;
+        if (startedSup) {
+          const sid = startedSup.id || 'default';
+          setSupervisorSessions(res.run.supervisors || [startedSup]);
+          setActiveSupervisorIds([sid]);
+          setSelectedSupervisorId(sid);
           setShowSupervisorDrawer(true);
         }
       } finally {
@@ -1366,6 +1485,8 @@ const WorkspaceCanvas: React.FC = () => {
       return;
     }
     setPendingRunIncludedNodeIds(null);
+    setPendingRunTargetNodeIds(null);
+    setPendingRunSupervise(false);
     if (blueprintRequiredInputs.totalCount > 0) {
       setShowStartRunModal(true);
       return;
@@ -1401,11 +1522,16 @@ const WorkspaceCanvas: React.FC = () => {
       setPreviewScopeTargetIds(null);
       if (scopedRequired.totalCount > 0) {
         setPendingRunIncludedNodeIds(scope.includedNodeIds);
+        setPendingRunTargetNodeIds(rawIds);
+        setPendingRunSupervise(false);
         setShowStartRunModal(true);
         return;
       }
       clearSelection();
-      void handleCreateAndStartRun({ includedNodeIds: scope.includedNodeIds });
+      void handleCreateAndStartRun({
+        includedNodeIds: scope.includedNodeIds,
+        targetNodeIds: rawIds,
+      });
     },
     [
       activeWorkflow,
@@ -1443,6 +1569,112 @@ const WorkspaceCanvas: React.FC = () => {
       });
     },
     [displayWorkflow, handleStartScopedRun, clearSelection]
+  );
+
+  const handleSuperviseScope = useCallback(
+    async (targetNodeIds?: string[]) => {
+      const wfId = activeWorkflowIdRef.current;
+      if (!wfId || !displayWorkflow || !activeWorkflow) return;
+      const rawIds =
+        targetNodeIds && targetNodeIds.length > 0
+          ? targetNodeIds
+          : Array.from(selectedNodeIdsRef.current).filter((id) => {
+              const n = displayWorkflow.nodes.find((node) => node.id === id);
+              return Boolean(n && n.kind === 'tool');
+            });
+      const runId = activeRunIdRef.current;
+      setPreviewScopeTargetIds(null);
+
+      try {
+        if (!runId) {
+          if (rawIds.length === 0) {
+            if (blueprintRequiredInputs.totalCount > 0) {
+              setPendingRunIncludedNodeIds(null);
+              setPendingRunTargetNodeIds(null);
+              setPendingRunSupervise(true);
+              setShowStartRunModal(true);
+              return;
+            }
+            await handleCreateAndStartRun({ supervisor: { enabled: true } });
+            return;
+          }
+          const scope = resolveSelectionExecutionScope(activeWorkflow, rawIds);
+          if (scope.includedNodeIds.length === 0) {
+            showToast('所选节点仅存在于当前轮次快照中');
+            return;
+          }
+          const scopedRequired = analyzeWorkflowRequiredInputs(
+            activeWorkflow,
+            toolsById,
+            blueprintStates,
+            false,
+            { includedNodeIds: new Set(scope.includedNodeIds) }
+          );
+          if (scopedRequired.totalCount > 0) {
+            setPendingRunIncludedNodeIds(scope.includedNodeIds);
+            setPendingRunTargetNodeIds(rawIds);
+            setPendingRunSupervise(true);
+            setShowStartRunModal(true);
+            return;
+          }
+          clearSelection();
+          await handleCreateAndStartRun({
+            includedNodeIds: scope.includedNodeIds,
+            targetNodeIds: rawIds,
+            supervisor: { enabled: true },
+          });
+          return;
+        }
+
+        const scope =
+          rawIds.length > 0
+            ? resolveSelectionExecutionScope(displayWorkflow, rawIds)
+            : {
+                includedNodeIds: resolveDefaultAutoExecutionScope(displayWorkflow, 'root'),
+                explicitNodeIds: [],
+                autoAncestorIds: [],
+              };
+        if (scope.includedNodeIds.length === 0) return;
+
+        clearSelection();
+        const res = await api.runRun(wfId, runId, {
+          includedNodeIds: scope.includedNodeIds,
+          reuseCompletedNodeIds: scope.autoAncestorIds,
+          ...(rawIds.length > 0 ? { targetNodeIds: rawIds } : {}),
+          supervisor: { enabled: true },
+        });
+        if (res.supervisor) {
+          const sid = res.supervisor.id || 'default';
+          setSupervisorSessions((prev) =>
+            prev.some((s) => (s.id || 'default') === sid) ? prev : [...prev, res.supervisor!]
+          );
+          setActiveSupervisorIds((prev) => (prev.includes(sid) ? prev : [...prev, sid]));
+          setSelectedSupervisorId(sid);
+          setShowMemoDrawer(false);
+          setShowSupervisorDrawer(true);
+          void api
+            .getRunSupervisor(wfId, runId, sid)
+            .then((loaded) => {
+              if (loaded.sessions) setSupervisorSessions(loaded.sessions);
+              if (loaded.activeSupervisorIds) setActiveSupervisorIds(loaded.activeSupervisorIds);
+              setSupervisorEventsById((prev) => ({ ...prev, [sid]: loaded.events }));
+            })
+            .catch(() => {});
+        }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [
+      activeWorkflow,
+      displayWorkflow,
+      blueprintRequiredInputs.totalCount,
+      blueprintStates,
+      toolsById,
+      clearSelection,
+      handleCreateAndStartRun,
+      showToast,
+    ]
   );
 
   const handleRunNode = useCallback(
@@ -1602,6 +1834,99 @@ const WorkspaceCanvas: React.FC = () => {
       );
     }
   }, []);
+
+  const handleOpenNodeSupervisor = useCallback((node: WorkflowNode) => {
+    setNodeSupervisorTarget(node);
+  }, []);
+
+  const handleClickNodeSupervisorBadge = useCallback(
+    (node: WorkflowNode) => {
+      const runId = activeRunIdRef.current;
+      if (runId) {
+        const matching = supervisorSessions.filter((s) => s.anchorNodeId === node.id);
+        if (matching.length > 0) {
+          const live = matching.filter(
+            (s) =>
+              activeSupervisorIds.includes(s.id || 'default') ||
+              s.status === 'watching' ||
+              s.status === 'diagnosing' ||
+              s.status === 'acting'
+          );
+          const chosen = live[live.length - 1] || matching[matching.length - 1];
+          const sid = chosen.id || 'default';
+          handleSelectSupervisorSession(sid);
+          setShowMemoDrawer(false);
+          setShowSupervisorDrawer(true);
+          return;
+        }
+      }
+      setNodeSupervisorTarget(node);
+    },
+    [supervisorSessions, activeSupervisorIds, handleSelectSupervisorSession]
+  );
+
+  const handleSaveNodeSupervisor = useCallback(
+    async (node: WorkflowNode, config: Partial<SupervisorConfig>) => {
+      const wfId = activeWorkflowIdRef.current;
+      if (!wfId) return;
+      const runId = activeRunIdRef.current;
+      if (runId) {
+        const res = await api.updateRunNode(wfId, runId, node.id, {
+          supervisor: config,
+          startSupervisor: true,
+        });
+        applyUpdatedRun(res.run);
+        if (res.sessions) {
+          setSupervisorSessions(res.sessions);
+        } else if (res.supervisor) {
+          const sid = res.supervisor.id || 'default';
+          setSupervisorSessions((prev) =>
+            prev.some((s) => (s.id || 'default') === sid) ? prev : [...prev, res.supervisor!]
+          );
+        }
+        if (res.activeSupervisorIds) {
+          setActiveSupervisorIds(res.activeSupervisorIds);
+        } else if (res.supervisor) {
+          const sid = res.supervisor.id || 'default';
+          setActiveSupervisorIds((prev) => (prev.includes(sid) ? prev : [...prev, sid]));
+        }
+        if (res.supervisor) {
+          const sid = res.supervisor.id || 'default';
+          setSelectedSupervisorId(sid);
+          setShowMemoDrawer(false);
+          setShowSupervisorDrawer(true);
+          void api
+            .getRunSupervisor(wfId, runId, sid)
+            .then((loaded) => {
+              setSupervisorEventsById((prev) => ({ ...prev, [sid]: loaded.events }));
+            })
+            .catch(() => {});
+        }
+      } else {
+        const res = await api.updateNode(wfId, node.id, { supervisor: config });
+        setActiveWorkflow(res.workflow);
+      }
+    },
+    [applyUpdatedRun]
+  );
+
+  const handleRemoveNodeSupervisor = useCallback(
+    async (node: WorkflowNode) => {
+      const wfId = activeWorkflowIdRef.current;
+      if (!wfId) return;
+      const runId = activeRunIdRef.current;
+      if (runId) {
+        const res = await api.updateRunNode(wfId, runId, node.id, { supervisor: null });
+        applyUpdatedRun(res.run);
+        if (res.sessions) setSupervisorSessions(res.sessions);
+        if (res.activeSupervisorIds) setActiveSupervisorIds(res.activeSupervisorIds);
+      } else {
+        const res = await api.updateNode(wfId, node.id, { supervisor: null });
+        setActiveWorkflow(res.workflow);
+      }
+    },
+    [applyUpdatedRun]
+  );
 
   const applyDeletedWorkflow = useCallback((workflow: WorkflowDocument) => {
     setActiveWorkflow(workflow);
@@ -2621,6 +2946,7 @@ const WorkspaceCanvas: React.FC = () => {
         onDelete: (id) => void handleDeleteNode(id),
         onOpenExternal: handleOpenExternal,
         onOpenTreeView: handleOpenTreeView,
+        onClickSupervisor: handleClickNodeSupervisorBadge,
         onRenameWorkflow: activeRunId ? undefined : handleOpenRenameActiveWorkflow,
         onOpenMemo: handleOpenMemoDrawer,
         onEditInputs: () => setInputsModalScope('current'),
@@ -2657,6 +2983,7 @@ const WorkspaceCanvas: React.FC = () => {
     handleDeleteNode,
     handleOpenExternal,
     handleOpenTreeView,
+    handleClickNodeSupervisorBadge,
     handleOpenRenameActiveWorkflow,
     handleOpenMemoDrawer,
     handleTriggerNewRun,
@@ -2859,7 +3186,30 @@ const WorkspaceCanvas: React.FC = () => {
     const isMultiSelection = selectedNodeIds.size > 1;
     const isParamFocus = paramHighlight.mode === 'param';
     const isPreviewActive = Boolean(executionPreview);
-    const supervisorTargetNodeId = activeRunId ? supervisorState?.activeNodeId : undefined;
+    const supervisorTargetNodeIds = new Set<string>();
+    const anchoredSupervisorByNode = new Map<
+      string,
+      { session: SupervisorRuntimeState; live: boolean }
+    >();
+    if (activeRunId) {
+      for (const session of supervisorSessions) {
+        const sid = session.id || 'default';
+        const isLive =
+          activeSupervisorIds.includes(sid) ||
+          session.status === 'watching' ||
+          session.status === 'diagnosing' ||
+          session.status === 'acting';
+        if (session.activeNodeId && isLive) {
+          supervisorTargetNodeIds.add(session.activeNodeId);
+        }
+        if (session.anchorNodeId) {
+          const prev = anchoredSupervisorByNode.get(session.anchorNodeId);
+          if (!prev || (!prev.live && isLive) || prev.live === isLive) {
+            anchoredSupervisorByNode.set(session.anchorNodeId, { session, live: isLive });
+          }
+        }
+      }
+    }
 
     return graph.nodes.map((n) => {
       let measured = measuredByIdRef.current.get(n.id);
@@ -2908,7 +3258,9 @@ const WorkspaceCanvas: React.FC = () => {
           ...n.data,
           isMultiSelected: isSelected && isMultiSelection,
           isExcludedFromRun,
-          isSupervisorActive: Boolean(supervisorTargetNodeId && supervisorTargetNodeId === n.id),
+          isSupervisorActive: supervisorTargetNodeIds.has(n.id),
+          anchoredSupervisor: anchoredSupervisorByNode.get(n.id)?.session,
+          anchoredSupervisorLive: anchoredSupervisorByNode.get(n.id)?.live,
           ...(isRootNode
             ? {
                 paramHighlightMode: paramHighlight.mode,
@@ -2926,7 +3278,8 @@ const WorkspaceCanvas: React.FC = () => {
     activeWorkflow?.id,
     activeRunId,
     activeRunIncludedSet,
-    supervisorState?.activeNodeId,
+    supervisorSessions,
+    activeSupervisorIds,
     layoutDirection,
     graph.nodes,
     selectedNodeIds,
@@ -4111,53 +4464,43 @@ const WorkspaceCanvas: React.FC = () => {
             </button>
           )}
 
-          {activeWorkflow && activeRunId && (
-            <button
-              type="button"
-              className={`icon-btn icon-btn--ghost supervisor-topbar-btn ${
-                supervisorState &&
-                (supervisorActive ||
-                  supervisorState.status === 'watching' ||
-                  supervisorState.status === 'diagnosing' ||
-                  supervisorState.status === 'acting')
-                  ? 'is-active'
-                  : supervisorState?.status === 'escalated'
-                    ? 'is-escalated'
-                    : ''
-              }`}
-              title={
-                supervisorState
-                  ? `监工 · ${formatSupervisorStatusLabel(supervisorState.status)}`
-                  : '派监工接管此轮'
-              }
-              onClick={() => {
-                setShowMemoDrawer(false);
-                setShowSupervisorDrawer((prev) => !prev);
-              }}
-            >
-              <Icon
-                name="sparkles"
-                color={
-                  supervisorState &&
-                  (supervisorActive ||
-                    supervisorState.status === 'watching' ||
-                    supervisorState.status === 'diagnosing' ||
-                    supervisorState.status === 'acting')
-                    ? '#0071E3'
-                    : undefined
-                }
-              />
-              <span>
-                {supervisorState
-                  ? `监工 · ${formatSupervisorStatusLabel(supervisorState.status)}${
-                      supervisorState.interventions > 0
-                        ? ` ${supervisorState.interventions}/${supervisorState.maxInterventions}`
+          {activeWorkflow && activeRunId && (() => {
+            const liveCount = supervisorSessions.filter(
+              (s) =>
+                activeSupervisorIds.includes(s.id || 'default') ||
+                s.status === 'watching' ||
+                s.status === 'diagnosing' ||
+                s.status === 'acting'
+            ).length;
+            const anyEscalated = supervisorSessions.some((s) => s.status === 'escalated');
+            const isActive = liveCount > 0;
+            const label =
+              liveCount > 1
+                ? `监工 · ${liveCount} 运行中`
+                : activeSupervisorSession
+                  ? `监工 · ${formatSupervisorStatusLabel(activeSupervisorSession.status)}${
+                      activeSupervisorSession.interventions > 0
+                        ? ` ${activeSupervisorSession.interventions}/${activeSupervisorSession.maxInterventions}`
                         : ''
                     }`
-                  : '派监工'}
-              </span>
-            </button>
-          )}
+                  : '派监工';
+            return (
+              <button
+                type="button"
+                className={`icon-btn icon-btn--ghost supervisor-topbar-btn ${
+                  isActive ? 'is-active' : anyEscalated ? 'is-escalated' : ''
+                }`}
+                title={label}
+                onClick={() => {
+                  setShowMemoDrawer(false);
+                  setShowSupervisorDrawer((prev) => !prev);
+                }}
+              >
+                <Icon name="sparkles" color={isActive ? '#0071E3' : undefined} />
+                <span>{label}</span>
+              </button>
+            );
+          })()}
 
           {activeWorkflow && activeRunId && (
             <button
@@ -4327,6 +4670,34 @@ const WorkspaceCanvas: React.FC = () => {
             <Icon name="route" color="#FFFFFF" />
             <span>{isSingleToolSelection ? '仅执行此链路' : '执行选中'}</span>
           </button>
+          {hasSupervisorTool && isSingleToolSelection && displayWorkflow && (() => {
+            const targetNode = displayWorkflow.nodes.find((n) => n.id === selectedToolNodeIds[0]);
+            if (!targetNode) return null;
+            return (
+              <button
+                type="button"
+                className="icon-btn"
+                title={targetNode.supervisor?.enabled ? '编辑节点监工' : '给此节点添加监工'}
+                onClick={() => handleOpenNodeSupervisor(targetNode)}
+              >
+                <Icon name="sparkles" color="#0071E3" />
+                <span>{targetNode.supervisor?.enabled ? '监工设置' : '添加监工'}</span>
+              </button>
+            );
+          })()}
+          {hasSupervisorTool && !isSingleToolSelection && (
+            <button
+              type="button"
+              className="icon-btn"
+              title="新开监工线程执行选中节点"
+              onMouseEnter={() => setPreviewScopeTargetIds(selectedToolNodeIds)}
+              onMouseLeave={() => setPreviewScopeTargetIds(null)}
+              onClick={() => void handleSuperviseScope()}
+            >
+              <Icon name="sparkles" color="#0071E3" />
+              <span>监工执行</span>
+            </button>
+          )}
           {activeRunId && (
             <button
               type="button"
@@ -4458,6 +4829,12 @@ const WorkspaceCanvas: React.FC = () => {
           onEditInputs={() => setInputsModalScope('current')}
           onStartRun={handleTriggerNewRun}
           onRunScope={(nodeId) => void handleRunScope(nodeId ? [nodeId] : undefined)}
+          onAttachSupervisor={hasSupervisorTool ? handleOpenNodeSupervisor : undefined}
+          onSuperviseScope={
+            hasSupervisorTool
+              ? (nodeId) => void handleSuperviseScope(nodeId ? [nodeId] : undefined)
+              : undefined
+          }
           onStartScopedRun={(nodeId) => handleStartScopedRun(nodeId ? [nodeId] : undefined)}
           onPreviewScope={(nodeId) => {
             if (nodeId === null) {
@@ -4563,43 +4940,102 @@ const WorkspaceCanvas: React.FC = () => {
         />
       )}
 
-      {showSupervisorDrawer && activeWorkflow && activeRunId && (
-        <SupervisorDrawer
-          state={supervisorState}
-          active={supervisorActive}
-          events={supervisorEvents}
-          onStart={async (cfg) => {
-            const res = await api.startRunSupervisor(activeWorkflow.id, activeRunId, cfg);
-            setSupervisorState(res.state);
-            setSupervisorActive(true);
-            const loaded = await api.getRunSupervisor(activeWorkflow.id, activeRunId);
-            setSupervisorEvents(loaded.events);
-          }}
-          onStop={async () => {
-            const res = await api.stopRunSupervisor(activeWorkflow.id, activeRunId);
-            setSupervisorState(res.state);
-            setSupervisorActive(false);
-          }}
-          onSendGuidance={async (message) => {
-            const res = await api.sendRunSupervisorGuidance(
-              activeWorkflow.id,
-              activeRunId,
-              message
-            );
-            setSupervisorState(res.state);
-            setSupervisorActive(true);
-            setSupervisorEvents((prev) =>
-              prev.some((e) => e.id === res.event.id) ? prev : [...prev, res.event]
-            );
-          }}
-          onFocusNode={(nodeId) => {
-            setShowSupervisorDrawer(false);
-            handleFocusNode(nodeId);
-          }}
-          onOpenExternal={handleOpenExternal}
-          onClose={() => setShowSupervisorDrawer(false)}
-        />
-      )}
+      {showSupervisorDrawer && activeWorkflow && activeRunId && (() => {
+        const canvasSelectionScope =
+          displayWorkflow && selectedToolNodeIds.length > 0
+            ? resolveSelectionExecutionScope(displayWorkflow, selectedToolNodeIds)
+            : null;
+        const firstSelectedNode =
+          selectedToolNodeIds.length > 0 && displayWorkflow
+            ? displayWorkflow.nodes.find((n) => n.id === selectedToolNodeIds[0])
+            : undefined;
+        const selectedScopeLabel =
+          canvasSelectionScope && canvasSelectionScope.includedNodeIds.length > 0
+            ? selectedToolNodeIds.length === 1
+              ? `${firstSelectedNode?.title || '选中分支'} (${canvasSelectionScope.includedNodeIds.length})`
+              : `选中 ${selectedToolNodeIds.length} 项 (${canvasSelectionScope.includedNodeIds.length})`
+            : undefined;
+        return (
+          <SupervisorDrawer
+            sessions={supervisorSessions}
+            activeSupervisorIds={activeSupervisorIds}
+            selectedSessionId={activeSupervisorSession?.id || selectedSupervisorId}
+            onSelectSession={handleSelectSupervisorSession}
+            events={activeSupervisorEvents}
+            selectedScopeNodeIds={canvasSelectionScope?.includedNodeIds}
+            selectedScopeTargetIds={selectedToolNodeIds.length > 0 ? selectedToolNodeIds : undefined}
+            selectedScopeLabel={selectedScopeLabel}
+            onStart={async (cfg) => {
+              const res = await api.startRunSupervisor(activeWorkflow.id, activeRunId, cfg);
+              const sid = res.state.id || 'default';
+              setSupervisorSessions((prev) => {
+                if (res.sessions && res.sessions.length > 0) return res.sessions;
+                const idx = prev.findIndex((s) => (s.id || 'default') === sid);
+                return idx >= 0
+                  ? prev.map((s, i) => (i === idx ? res.state : s))
+                  : [...prev, res.state];
+              });
+              setActiveSupervisorIds((prev) =>
+                res.activeSupervisorIds || (prev.includes(sid) ? prev : [...prev, sid])
+              );
+              setSelectedSupervisorId(sid);
+              const loaded = await api.getRunSupervisor(activeWorkflow.id, activeRunId, sid);
+              setSupervisorEventsById((prev) => ({ ...prev, [sid]: loaded.events }));
+            }}
+            onStop={async (supervisorId) => {
+              const res = await api.stopRunSupervisor(
+                activeWorkflow.id,
+                activeRunId,
+                supervisorId ? { supervisorId } : {}
+              );
+              if (res.sessions) {
+                setSupervisorSessions(res.sessions);
+              } else if (res.state) {
+                const sid = res.state.id || supervisorId || 'default';
+                setSupervisorSessions((prev) =>
+                  prev.map((s) => ((s.id || 'default') === sid ? res.state! : s))
+                );
+              }
+              if (res.activeSupervisorIds) {
+                setActiveSupervisorIds(res.activeSupervisorIds);
+              } else if (supervisorId) {
+                setActiveSupervisorIds((prev) => prev.filter((id) => id !== supervisorId));
+              }
+            }}
+            onSendGuidance={async (message, supervisorId) => {
+              const res = await api.sendRunSupervisorGuidance(
+                activeWorkflow.id,
+                activeRunId,
+                message,
+                supervisorId
+              );
+              const sid = res.state.id || supervisorId || 'default';
+              if (res.sessions) {
+                setSupervisorSessions(res.sessions);
+              } else {
+                setSupervisorSessions((prev) =>
+                  prev.map((s) => ((s.id || 'default') === sid ? res.state : s))
+                );
+              }
+              setActiveSupervisorIds((prev) =>
+                res.activeSupervisorIds || (prev.includes(sid) ? prev : [...prev, sid])
+              );
+              setSelectedSupervisorId(sid);
+              setSupervisorEventsById((prev) => {
+                const existing = prev[sid] || [];
+                if (existing.some((e) => e.id === res.event.id)) return prev;
+                return { ...prev, [sid]: [...existing, res.event] };
+              });
+            }}
+            onFocusNode={(nodeId) => {
+              setShowSupervisorDrawer(false);
+              handleFocusNode(nodeId);
+            }}
+            onOpenExternal={handleOpenExternal}
+            onClose={() => setShowSupervisorDrawer(false)}
+          />
+        );
+      })()}
 
       {!showSupervisorDrawer && !showMemoDrawer &&
         activeToolRun &&
@@ -4864,6 +5300,20 @@ const WorkspaceCanvas: React.FC = () => {
         />
       )}
 
+      {nodeSupervisorTarget && (
+        <NodeSupervisorModal
+          node={nodeSupervisorTarget}
+          isRunMode={Boolean(activeRunId)}
+          onCancel={() => setNodeSupervisorTarget(null)}
+          onSave={(cfg) => handleSaveNodeSupervisor(nodeSupervisorTarget, cfg)}
+          onRemove={
+            nodeSupervisorTarget.supervisor?.enabled
+              ? () => handleRemoveNodeSupervisor(nodeSupervisorTarget)
+              : undefined
+          }
+        />
+      )}
+
       {showStartRunModal && activeWorkflow && (
         <StartRunModal
           workflowName={activeWorkflow.name}
@@ -4871,12 +5321,14 @@ const WorkspaceCanvas: React.FC = () => {
           inputConsumersByKey={inputConsumersByKey}
           missingNodeParams={startRunRequiredInputs.missingNodeParams}
           scopedNodeCount={pendingRunIncludedNodeIds?.length}
+          initialSuperviseEnabled={pendingRunSupervise}
           nextRunIndex={runs.length + 1}
           onCancel={() => {
             setShowStartRunModal(false);
-      setPendingRunIncludedNodeIds(null);
-      setPreviewScopeTargetIds(null);
             setPendingRunIncludedNodeIds(null);
+            setPendingRunTargetNodeIds(null);
+            setPendingRunSupervise(false);
+            setPreviewScopeTargetIds(null);
           }}
           onOpenInputsConfig={() => setInputsModalScope('blueprint')}
           onSubmit={(payload) =>
@@ -4884,6 +5336,9 @@ const WorkspaceCanvas: React.FC = () => {
               ...payload,
               ...(pendingRunIncludedNodeIds?.length
                 ? { includedNodeIds: pendingRunIncludedNodeIds }
+                : {}),
+              ...(pendingRunTargetNodeIds?.length
+                ? { targetNodeIds: pendingRunTargetNodeIds }
                 : {}),
             })
           }

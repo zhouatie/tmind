@@ -17,7 +17,10 @@ import {
   resolveWorkflowInputs,
 } from './workflow-store.js';
 import { computeRunStatus, getRunDir } from './run-store.js';
-import { normalizeIncludedNodeIds } from './execution-scope.js';
+import {
+  normalizeIncludedNodeIds,
+  resolveDefaultAutoExecutionScope,
+} from './execution-scope.js';
 import { readTreeViewFile, settleRunningTreeViewNodes } from './tree-view.js';
 import type {
   CleanupBlockedNode,
@@ -1618,6 +1621,7 @@ export class ExecutionEngine extends EventEmitter {
       paramOverridesByNode?: Record<string, Record<string, unknown>>;
       includedSet?: ReadonlySet<string>;
       reuseCompletedSet?: ReadonlySet<string>;
+      executedNodeIds?: Set<string>;
       keepDaemons?: boolean;
     }
   ): Promise<{ allOk: boolean; paused: boolean }> {
@@ -1650,6 +1654,7 @@ export class ExecutionEngine extends EventEmitter {
             return;
           }
 
+          options.executedNodeIds?.add(child.id);
           const outcome = await this.runNode(doc, child.id, {
             runId: options.runId,
             inputs: options.inputs,
@@ -1707,6 +1712,9 @@ export class ExecutionEngine extends EventEmitter {
         : undefined;
     let allOk = true;
     let paused = false;
+    const executedNodeIds = new Set<string>();
+    const effectiveScopeNodeIds =
+      normalizedIncluded ?? resolveDefaultAutoExecutionScope(doc, startId);
 
     const startNode = doc.nodes.find((n) => n.id === startId);
     if (!startNode) {
@@ -1725,11 +1733,13 @@ export class ExecutionEngine extends EventEmitter {
           paramOverridesByNode: options.paramOverridesByNode,
           includedSet,
           reuseCompletedSet,
+          executedNodeIds,
           keepDaemons: options.keepDaemons,
         });
         allOk = allOk && sub.allOk;
         paused = paused || sub.paused;
       } else {
+        executedNodeIds.add(startNode.id);
         const outcome = await this.runNode(doc, startNode.id, {
           runId,
           inputs: effectiveInputs,
@@ -1755,6 +1765,7 @@ export class ExecutionEngine extends EventEmitter {
             paramOverridesByNode: options.paramOverridesByNode,
             includedSet,
             reuseCompletedSet,
+            executedNodeIds,
             keepDaemons: options.keepDaemons,
           });
           allOk = allOk && sub.allOk;
@@ -1770,6 +1781,7 @@ export class ExecutionEngine extends EventEmitter {
         paramOverridesByNode: options.paramOverridesByNode,
         includedSet,
         reuseCompletedSet,
+        executedNodeIds,
         keepDaemons: options.keepDaemons,
       });
       allOk = allOk && sub.allOk;
@@ -1789,6 +1801,8 @@ export class ExecutionEngine extends EventEmitter {
       paused,
       status,
       states,
+      ...(effectiveScopeNodeIds.length > 0 ? { scopeNodeIds: effectiveScopeNodeIds } : {}),
+      ...(executedNodeIds.size > 0 ? { executedNodeIds: Array.from(executedNodeIds) } : {}),
     };
     this.emit('workflow:done', result);
     return result;
@@ -1847,8 +1861,13 @@ export class ExecutionEngine extends EventEmitter {
       throw new Error('Node is currently running.');
     }
 
+    const executedNodeIds = new Set<string>();
+    const effectiveScopeNodeIds =
+      normalizedIncluded ?? resolveDefaultAutoExecutionScope(doc, node.id);
+
     // Waiting node: confirm completion (e.g. user finished conversation externally) and run children
     if (current.status === 'waiting') {
+      executedNodeIds.add(node.id);
       const isLiveChild = this.children.has(stateKey(doc.id, runId, node.id));
       this.emitState({
         ...current,
@@ -1863,6 +1882,7 @@ export class ExecutionEngine extends EventEmitter {
       inputs: effectiveInputs,
       paramOverridesByNode: options.paramOverridesByNode,
       includedSet,
+      executedNodeIds,
       keepDaemons: options.keepDaemons ?? true,
     });
 
@@ -1879,6 +1899,8 @@ export class ExecutionEngine extends EventEmitter {
       paused: sub.paused,
       status,
       states,
+      ...(effectiveScopeNodeIds.length > 0 ? { scopeNodeIds: effectiveScopeNodeIds } : {}),
+      ...(executedNodeIds.size > 0 ? { executedNodeIds: Array.from(executedNodeIds) } : {}),
     };
     this.emit('workflow:done', result);
     return result;

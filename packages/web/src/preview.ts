@@ -25,6 +25,7 @@ function basenamePosix(value: string): string {
 export function formatToolMode(mode: ToolManifest['mode']): string {
   if (mode === 'daemon') return '后台常驻';
   if (mode === 'config') return '配置工具';
+  if (mode === 'supervisor') return '监工插件';
   return '单次执行';
 }
 

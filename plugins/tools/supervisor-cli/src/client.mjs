@@ -1,12 +1,19 @@
 export class TmindControlClient {
-  constructor(serverUrl, workflowId, runId) {
+  constructor(serverUrl, workflowId, runId, supervisorId = '') {
     this.serverUrl = String(serverUrl || '').replace(/\/+$/, '');
     this.workflowId = workflowId;
     this.runId = runId;
+    this.supervisorId = supervisorId ? String(supervisorId).trim() : '';
   }
 
   get runBase() {
     return `/api/workflows/${encodeURIComponent(this.workflowId)}/runs/${encodeURIComponent(this.runId)}`;
+  }
+
+  withSupervisorQuery(reqPath) {
+    if (!this.supervisorId) return reqPath;
+    const sep = reqPath.includes('?') ? '&' : '?';
+    return `${reqPath}${sep}supervisorId=${encodeURIComponent(this.supervisorId)}`;
   }
 
   async request(reqPath, init = {}) {
@@ -23,7 +30,7 @@ export class TmindControlClient {
   }
 
   inspect() {
-    return this.request(`${this.runBase}/inspect`);
+    return this.request(this.withSupervisorQuery(`${this.runBase}/inspect`));
   }
 
   getLogs(nodeId, tail = 180) {
@@ -48,30 +55,39 @@ export class TmindControlClient {
     );
   }
 
-  runNode(nodeId, { cascade = false, paramOverrides } = {}) {
+  runNode(nodeId, { cascade = false, paramOverrides, includedNodeIds } = {}) {
     return this.request(`${this.runBase}/nodes/${encodeURIComponent(nodeId)}/run`, {
       method: 'POST',
       body: JSON.stringify({
         cascade: Boolean(cascade),
         ...(paramOverrides && Object.keys(paramOverrides).length > 0 ? { paramOverrides } : {}),
+        ...(Array.isArray(includedNodeIds) && includedNodeIds.length > 0
+          ? { includedNodeIds }
+          : {}),
       }),
     });
   }
 
-  followUpNode(nodeId, input, { continueOnSuccess = false, targetTreeNode } = {}) {
+  followUpNode(nodeId, input, { continueOnSuccess = false, targetTreeNode, includedNodeIds } = {}) {
     return this.request(`${this.runBase}/nodes/${encodeURIComponent(nodeId)}/follow-up`, {
       method: 'POST',
       body: JSON.stringify({
         input,
         continueOnSuccess: Boolean(continueOnSuccess),
         ...(targetTreeNode ? { targetTreeNode } : {}),
+        ...(Array.isArray(includedNodeIds) && includedNodeIds.length > 0
+          ? { includedNodeIds }
+          : {}),
       }),
     });
   }
 
-  continueNode(nodeId) {
+  continueNode(nodeId, { includedNodeIds } = {}) {
     return this.request(`${this.runBase}/nodes/${encodeURIComponent(nodeId)}/continue`, {
       method: 'POST',
+      body: JSON.stringify(
+        Array.isArray(includedNodeIds) && includedNodeIds.length > 0 ? { includedNodeIds } : {}
+      ),
     });
   }
 
@@ -82,17 +98,22 @@ export class TmindControlClient {
   }
 
   nextTrigger(waitMs = 25000) {
-    return this.request(`${this.runBase}/supervisor/next-trigger?waitMs=${Math.floor(waitMs)}`);
+    return this.request(
+      this.withSupervisorQuery(`${this.runBase}/supervisor/next-trigger?waitMs=${Math.floor(waitMs)}`)
+    );
   }
 
   getSupervisor() {
-    return this.request(`${this.runBase}/supervisor`);
+    return this.request(this.withSupervisorQuery(`${this.runBase}/supervisor`));
   }
 
   report(payload) {
-    return this.request(`${this.runBase}/supervisor/events`, {
+    return this.request(this.withSupervisorQuery(`${this.runBase}/supervisor/events`), {
       method: 'POST',
-      body: JSON.stringify(payload),
+      body: JSON.stringify({
+        ...(this.supervisorId ? { supervisorId: this.supervisorId } : {}),
+        ...payload,
+      }),
     });
   }
 }

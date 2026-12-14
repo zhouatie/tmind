@@ -629,3 +629,656 @@ console.log(JSON.stringify({
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Concurrent multi-branch supervised executions in the same run get isolated fresh threads, scoped inspect, and zero cross-branch bleed', async () => {
+  const prevHome = process.env.TMIND_HOME;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmind-supervisor-branches-'));
+  process.env.TMIND_HOME = tmpDir;
+
+  const branchBFixedFlag = path.join(tmpDir, 'branch-b-fixed.flag');
+  const branchARunsLog = path.join(tmpDir, 'branch-a-runs.log');
+  const brainCallsLog = path.join(tmpDir, 'multi-branch-brain.jsonl');
+  const mockBrainScript = path.join(tmpDir, 'mock-branch-brain.mjs');
+
+  fs.writeFileSync(
+    mockBrainScript,
+    `import fs from 'node:fs';
+const prompt = fs.readFileSync(process.env.TMIND_SUPERVISOR_PROMPT_FILE, 'utf-8');
+const supId = process.env.TMIND_SUPERVISOR_ID || 'unknown';
+const incomingThreadId = process.env.TMIND_SUPERVISOR_THREAD_ID || '';
+const threadId = incomingThreadId || ('thr_' + supId + '_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6));
+
+const sharedMatch = prompt.match(/- id=([^\\s|]+)[^\\n]*tool=shared-dev/);
+const bCheckMatch = prompt.match(/- id=([^\\s|]+)[^\\n]*tool=branch-b-check[^\\n]*/);
+const hasBranchA = prompt.includes('tool=branch-a-step');
+const hasBranchB = prompt.includes('tool=branch-b-check');
+
+fs.appendFileSync(
+  ${JSON.stringify(brainCallsLog)},
+  JSON.stringify({ supId, incomingThreadId, threadId, hasBranchA, hasBranchB }) + '\\n'
+);
+
+let reply;
+if (bCheckMatch && bCheckMatch[0].includes('status=failed')) {
+  reply = [
+    '### 诊断',
+    '分支 B 校验失败，回流到共享开发节点修复后仅重跑分支 B。',
+    '',
+    '### 决策',
+    '- 动作：follow_up',
+    '- 目标节点：' + sharedMatch[1],
+    '- 等待完成：true',
+    '- 完成后继续下游：false',
+    '- 后续动作：run_node',
+    '- 后续节点：' + bCheckMatch[1],
+    '- 后续级联：true',
+    '',
+    '### 发送指令',
+    '修复分支 B 问题。',
+  ].join('\\n');
+} else {
+  reply = [
+    '### 诊断',
+    '当前分支范围内所有节点已通过。',
+    '',
+    '### 决策',
+    '- 动作：complete',
+    '',
+    '### 结论',
+    '当前分支任务已完成。',
+  ].join('\\n');
+}
+
+console.log(JSON.stringify({
+  ok: true,
+  exitCode: 0,
+  backend: 't3',
+  threadId,
+  threadLink: 'https://t3.local/threads/' + threadId,
+  reply,
+}));
+`,
+    'utf-8'
+  );
+
+  let server;
+  try {
+    server = await startServer({ port: 0, host: '127.0.0.1', workspaceCwd: tmpDir });
+    const base = server.url;
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'supervisor',
+          name: 'Scoped Supervisor',
+          category: 'AI',
+          mode: 'supervisor',
+          command: `node ${JSON.stringify(SUPERVISOR_BIN)} watch --server {{shell:context.serverUrl}} --workflow {{shell:context.workflowId}} --run {{shell:context.runId}} --supervisor {{shell:context.supervisorId}} --poll-wait-ms 300 --ai-cmd ${JSON.stringify(`node ${JSON.stringify(mockBrainScript)}`)}`,
+        },
+      }),
+    });
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'shared-dev',
+          name: 'Shared Dev',
+          category: 'AI',
+          mode: 'oneshot',
+          provides: { sessionId: '{{output.json.sessionId}}' },
+          command: 'printf \'{"sessionId":"shared_s1"}\'',
+          followUp: {
+            requiresContext: ['sessionId'],
+            command: `node -e 'require("fs").writeFileSync(process.argv[1], "fixed"); console.log("fixed branch b");' ${JSON.stringify(branchBFixedFlag)}`,
+          },
+        },
+      }),
+    });
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'branch-a-step',
+          name: 'Branch A Step',
+          category: 'Test',
+          mode: 'oneshot',
+          command: `node -e 'const fs=require("fs"); setTimeout(()=>{ fs.appendFileSync(process.argv[1], "a\\n"); console.log("A_OK"); }, 120);' ${JSON.stringify(branchARunsLog)}`,
+        },
+      }),
+    });
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'branch-b-check',
+          name: 'Branch B Check',
+          category: 'Test',
+          mode: 'oneshot',
+          command: `node -e 'const fs=require("fs"); setTimeout(()=>{ if(!fs.existsSync(process.argv[1])){console.error("B_FAILED"); process.exit(1);} console.log("B_OK"); }, 180);' ${JSON.stringify(branchBFixedFlag)}`,
+        },
+      }),
+    });
+
+    const wf = (
+      await (
+        await fetch(`${base}/api/workflows`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Multi Branch Supervised' }),
+        })
+      ).json()
+    ).workflow;
+
+    const addNode = async (parentId, toolId, title) =>
+      (
+        await (
+          await fetch(`${base}/api/workflows/${wf.id}/nodes`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ parentId, toolId, title, autoRun: false }),
+          })
+        ).json()
+      ).node;
+
+    const sharedNode = await addNode('root', 'shared-dev', '共享开发');
+    const branchANode = await addNode(sharedNode.id, 'branch-a-step', '分支A任务');
+    const branchBNode = await addNode(sharedNode.id, 'branch-b-check', '分支B校验');
+
+    // 1. Start Run with Branch A + Supervisor A
+    const createRes = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Dual Branch Run',
+          includedNodeIds: [sharedNode.id, branchANode.id],
+          targetNodeIds: [branchANode.id],
+          supervisor: { enabled: true, goal: '验收分支 A' },
+        }),
+      })
+    ).json();
+    const runId = createRes.run.id;
+    const supA = createRes.supervisor;
+    assert.ok(supA?.id, 'supA should have an id');
+    assert.equal(supA.anchorNodeId, branchANode.id);
+    assert.deepEqual(supA.scopeNodeIds, [branchANode.id]);
+    assert.deepEqual(supA.contextNodeIds, [sharedNode.id]);
+    assert.equal(supA.label, '分支A任务');
+
+    // Wait for sharedNode to finish so Branch B can reuse it while running in parallel or right after
+    await waitFor(async () => {
+      const r = (await (await fetch(`${base}/api/workflows/${wf.id}/runs/${runId}`)).json()).run;
+      return r.states[sharedNode.id]?.status === 'success' ? r : null;
+    });
+
+    // 2. Run Branch B in the SAME Run with a brand new Supervisor B
+    const runBRes = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs/${runId}/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          includedNodeIds: [sharedNode.id, branchBNode.id],
+          reuseCompletedNodeIds: [sharedNode.id],
+          targetNodeIds: [branchBNode.id],
+          supervisor: { enabled: true, goal: '修复并验收分支 B' },
+        }),
+      })
+    ).json();
+    const supB = runBRes.supervisor;
+    assert.ok(supB?.id, 'supB should have an id');
+    assert.notEqual(supB.id, supA.id, 'Branch B must get a distinct supervisor session');
+    assert.equal(supB.anchorNodeId, branchBNode.id);
+    assert.deepEqual(supB.scopeNodeIds, [branchBNode.id]);
+    assert.deepEqual(supB.contextNodeIds, [sharedNode.id]);
+    assert.equal(supB.label, '分支B校验');
+
+    // Verify scoped /inspect isolates each supervisor's view of the pipeline
+    const inspectA = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs/${runId}/inspect?supervisorId=${encodeURIComponent(supA.id)}`)
+    ).json();
+    assert.deepEqual(
+      inspectA.nodes.filter((n) => n.kind === 'tool').map((n) => n.id),
+      [sharedNode.id, branchANode.id]
+    );
+    assert.equal(inspectA.run.supervisor?.id, supA.id);
+
+    const inspectB = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs/${runId}/inspect?supervisorId=${encodeURIComponent(supB.id)}`)
+    ).json();
+    assert.deepEqual(
+      inspectB.nodes.filter((n) => n.kind === 'tool').map((n) => n.id),
+      [sharedNode.id, branchBNode.id]
+    );
+    assert.equal(inspectB.run.supervisor?.id, supB.id);
+
+    // Wait for BOTH supervisors to complete independently
+    const [finalSupA, finalSupB] = await waitFor(async () => {
+      const [a, b] = await Promise.all([
+        fetch(`${base}/api/workflows/${wf.id}/runs/${runId}/supervisor?supervisorId=${encodeURIComponent(supA.id)}`).then((r) => r.json()),
+        fetch(`${base}/api/workflows/${wf.id}/runs/${runId}/supervisor?supervisorId=${encodeURIComponent(supB.id)}`).then((r) => r.json()),
+      ]);
+      return a.state?.status === 'completed' && b.state?.status === 'completed' ? [a, b] : null;
+    }, 15000);
+
+    assert.equal(finalSupA.sessions.length, 2);
+    assert.ok(finalSupA.state.context?.sessionId, 'supA should persist its own threadId');
+    assert.ok(finalSupB.state.context?.sessionId, 'supB should persist its own threadId');
+    assert.notEqual(
+      finalSupA.state.context.sessionId,
+      finalSupB.state.context.sessionId,
+      'Branch A and Branch B supervisors must use completely separate threads'
+    );
+    assert.ok(fs.existsSync(branchBFixedFlag), 'supB should have fixed Branch B via shared-dev follow-up');
+
+    // Branch A must NOT have been re-triggered by Branch B's repair/cascade!
+    const aRunsAfterB = fs.readFileSync(branchARunsLog, 'utf-8').trim().split('\n').filter(Boolean);
+    assert.equal(aRunsAfterB.length, 1, 'Branch A should only have executed once');
+
+    // Verify brain call isolation: supA NEVER saw Branch B; supB NEVER saw Branch A
+    const calls = fs
+      .readFileSync(brainCallsLog, 'utf-8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    const supACalls = calls.filter((c) => c.supId === supA.id);
+    const supBCalls = calls.filter((c) => c.supId === supB.id);
+    assert.ok(supACalls.length >= 1);
+    assert.ok(supBCalls.length >= 2);
+    for (const c of supACalls) {
+      assert.equal(c.hasBranchA, true);
+      assert.equal(c.hasBranchB, false, 'supA must never see Branch B nodes');
+    }
+    for (const c of supBCalls) {
+      assert.equal(c.hasBranchB, true);
+      assert.equal(c.hasBranchA, false, 'supB must never see Branch A nodes');
+    }
+
+    // 3. Running Branch A AGAIN in the same run must spawn a BRAND NEW supervisor thread (not reuse supA!)
+    const runA2Res = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs/${runId}/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          includedNodeIds: [sharedNode.id, branchANode.id],
+          reuseCompletedNodeIds: [sharedNode.id],
+          targetNodeIds: [branchANode.id],
+          supervisor: { enabled: true, goal: '二次验收分支 A' },
+        }),
+      })
+    ).json();
+    const supA2 = runA2Res.supervisor;
+    assert.ok(supA2?.id);
+    assert.notEqual(supA2.id, supA.id);
+    assert.notEqual(supA2.id, supB.id);
+
+    const finalSupA2 = await waitFor(async () => {
+      const res = await fetch(
+        `${base}/api/workflows/${wf.id}/runs/${runId}/supervisor?supervisorId=${encodeURIComponent(supA2.id)}`
+      ).then((r) => r.json());
+      return res.state?.status === 'completed' ? res : null;
+    }, 15000);
+
+    assert.equal(finalSupA2.sessions.length, 3);
+    assert.ok(finalSupA2.state.context?.sessionId);
+    assert.notEqual(
+      finalSupA2.state.context.sessionId,
+      finalSupA.state.context.sessionId,
+      'Re-running Branch A must create a brand new AI thread'
+    );
+
+    const callsAll = fs
+      .readFileSync(brainCallsLog, 'utf-8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    const supA2Calls = callsAll.filter((c) => c.supId === supA2.id);
+    assert.ok(supA2Calls.length >= 1);
+    assert.equal(supA2Calls[0].incomingThreadId, '', 'New execution supervisor must start with empty threadId');
+  } finally {
+    if (server) await server.close();
+    if (prevHome === undefined) delete process.env.TMIND_HOME;
+    else process.env.TMIND_HOME = prevHome;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Node-anchored supervisor supports mid-run temporary attach with upstream context, nearest-ancestor ownership, and blueprint presets', async () => {
+  const prevHome = process.env.TMIND_HOME;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmind-node-anchored-sup-'));
+  process.env.TMIND_HOME = tmpDir;
+
+  const branchBFixedFlag = path.join(tmpDir, 'branch-b-fixed.flag');
+  const branchARunsLog = path.join(tmpDir, 'branch-a-runs.log');
+  const brainCallsLog = path.join(tmpDir, 'anchored-brain.jsonl');
+  const mockBrainScript = path.join(tmpDir, 'mock-anchored-brain.mjs');
+
+  fs.writeFileSync(
+    mockBrainScript,
+    `import fs from 'node:fs';
+const prompt = fs.readFileSync(process.env.TMIND_SUPERVISOR_PROMPT_FILE, 'utf-8');
+const supId = process.env.TMIND_SUPERVISOR_ID || 'unknown';
+const anchorNodeId = process.env.TMIND_SUPERVISOR_ANCHOR_NODE || '';
+const incomingThreadId = process.env.TMIND_SUPERVISOR_THREAD_ID || '';
+const threadId = incomingThreadId || ('thr_' + supId + '_' + Math.random().toString(36).slice(2, 6));
+
+const sharedMatch = prompt.match(/- id=([^\\s|]+)[^\\n]*tool=shared-dev/);
+const bCheckMatch = prompt.match(/- id=([^\\s|]+)[^\\n]*tool=branch-b-check[^\\n]*/);
+const hasBranchA = prompt.includes('tool=branch-a-step');
+const hasBranchB = prompt.includes('tool=branch-b-check');
+const hasUpstreamSection = prompt.includes('上游祖先上下文');
+
+fs.appendFileSync(
+  ${JSON.stringify(brainCallsLog)},
+  JSON.stringify({ supId, anchorNodeId, incomingThreadId, threadId, hasBranchA, hasBranchB, hasUpstreamSection }) + '\\n'
+);
+
+let reply;
+if (bCheckMatch && bCheckMatch[0].includes('status=failed') && sharedMatch) {
+  reply = [
+    '### 诊断',
+    '分支 B 校验失败，回流到上游祖先节点修复并仅重跑分支 B。',
+    '',
+    '### 决策',
+    '- 动作：follow_up',
+    '- 目标节点：' + sharedMatch[1],
+    '- 等待完成：true',
+    '- 完成后继续下游：false',
+    '- 后续动作：run_node',
+    '- 后续节点：' + bCheckMatch[1],
+    '- 后续级联：true',
+    '',
+    '### 发送指令',
+    '修复分支 B。',
+  ].join('\\n');
+} else {
+  reply = [
+    '### 诊断',
+    '负责的子树节点已全部通过。',
+    '',
+    '### 决策',
+    '- 动作：complete',
+    '',
+    '### 结论',
+    '验收通过。',
+  ].join('\\n');
+}
+
+console.log(JSON.stringify({
+  ok: true,
+  exitCode: 0,
+  backend: 't3',
+  threadId,
+  threadLink: 'https://t3.local/threads/' + threadId,
+  reply,
+}));
+`,
+    'utf-8'
+  );
+
+  let server;
+  try {
+    server = await startServer({ port: 0, host: '127.0.0.1', workspaceCwd: tmpDir });
+    const base = server.url;
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'supervisor',
+          name: 'Anchored Supervisor',
+          category: 'AI',
+          mode: 'supervisor',
+          command: `node ${JSON.stringify(SUPERVISOR_BIN)} watch --server {{shell:context.serverUrl}} --workflow {{shell:context.workflowId}} --run {{shell:context.runId}} --supervisor {{shell:context.supervisorId}} --poll-wait-ms 250 --ai-cmd ${JSON.stringify(`node ${JSON.stringify(mockBrainScript)}`)}`,
+        },
+      }),
+    });
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'shared-dev',
+          name: 'Shared Dev',
+          category: 'AI',
+          mode: 'oneshot',
+          provides: { sessionId: '{{output.json.sessionId}}' },
+          command: 'printf \'{"sessionId":"dev_sess_1"}\'',
+          followUp: {
+            requiresContext: ['sessionId'],
+            command: `node -e 'require("fs").writeFileSync(process.argv[1], "fixed"); console.log("fixed");' ${JSON.stringify(branchBFixedFlag)}`,
+          },
+        },
+      }),
+    });
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'branch-a-step',
+          name: 'Branch A',
+          category: 'Test',
+          mode: 'oneshot',
+          command: `node -e 'require("fs").appendFileSync(process.argv[1], "a\\n"); console.log("A_OK");' ${JSON.stringify(branchARunsLog)}`,
+        },
+      }),
+    });
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'branch-b-entry',
+          name: 'Branch B Entry',
+          category: 'Build',
+          mode: 'oneshot',
+          command: 'echo "B_ENTRY_OK"',
+        },
+      }),
+    });
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'branch-b-check',
+          name: 'Branch B Check',
+          category: 'Test',
+          mode: 'oneshot',
+          command: `node -e 'const fs=require("fs"); setTimeout(()=>{ if(!fs.existsSync(process.argv[1])){console.error("B_FAIL"); process.exit(1);} console.log("B_OK"); }, 120);' ${JSON.stringify(branchBFixedFlag)}`,
+        },
+      }),
+    });
+
+    const wf = (
+      await (
+        await fetch(`${base}/api/workflows`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Node Anchored Flow' }),
+        })
+      ).json()
+    ).workflow;
+
+    const addNode = async (parentId, toolId, title) =>
+      (
+        await (
+          await fetch(`${base}/api/workflows/${wf.id}/nodes`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ parentId, toolId, title, autoRun: false }),
+          })
+        ).json()
+      ).node;
+
+    const sharedNode = await addNode('root', 'shared-dev', '开发会话');
+    const branchANode = await addNode(sharedNode.id, 'branch-a-step', '分支A');
+    const branchBEntry = await addNode(sharedNode.id, 'branch-b-entry', '分支B入口');
+    const branchBCheck = await addNode(branchBEntry.id, 'branch-b-check', '分支B校验');
+
+    // === Part 1: Run WITHOUT supervisor, then temporarily attach supervisor to branchBEntry ===
+    const run1Id = (
+      await (
+        await fetch(`${base}/api/workflows/${wf.id}/runs`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Mid-run Temp Attach' }),
+        })
+      ).json()
+    ).run.id;
+
+    await waitFor(async () => {
+      const r = (await (await fetch(`${base}/api/workflows/${wf.id}/runs/${run1Id}`)).json()).run;
+      return r.states[branchANode.id]?.status === 'success' &&
+        r.states[branchBCheck.id]?.status === 'failed'
+        ? r
+        : null;
+    });
+
+    // Temporarily attach supervisor to branchBEntry mid-run!
+    const attachRes = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs/${run1Id}/nodes/${branchBEntry.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          supervisor: { enabled: true, goal: '修复分支 B 校验' },
+        }),
+      })
+    ).json();
+    const tempSup = attachRes.supervisor;
+    assert.ok(tempSup?.id);
+    assert.equal(tempSup.anchorNodeId, branchBEntry.id);
+    assert.deepEqual(tempSup.scopeNodeIds, [branchBEntry.id, branchBCheck.id]);
+    assert.deepEqual(tempSup.contextNodeIds, [sharedNode.id]);
+
+    // Verify /inspect separates scope vs upstream context and excludes sibling branch A
+    const inspectTemp = await (
+      await fetch(
+        `${base}/api/workflows/${wf.id}/runs/${run1Id}/inspect?supervisorId=${encodeURIComponent(tempSup.id)}`
+      )
+    ).json();
+    assert.equal(inspectTemp.nodes.find((n) => n.id === sharedNode.id)?.supervisorRole, 'context');
+    assert.equal(inspectTemp.nodes.find((n) => n.id === branchBEntry.id)?.supervisorRole, 'scope');
+    assert.equal(inspectTemp.nodes.find((n) => n.id === branchBCheck.id)?.supervisorRole, 'scope');
+    assert.equal(inspectTemp.nodes.find((n) => n.id === branchANode.id), undefined);
+
+    await waitFor(async () => {
+      const s = await (
+        await fetch(
+          `${base}/api/workflows/${wf.id}/runs/${run1Id}/supervisor?supervisorId=${encodeURIComponent(tempSup.id)}`
+        )
+      ).json();
+      return s.state?.status === 'completed' ? s : null;
+    }, 15000);
+
+    assert.ok(fs.existsSync(branchBFixedFlag), 'temp node supervisor should have repaired via upstream context');
+    assert.equal(
+      fs.readFileSync(branchARunsLog, 'utf-8').trim().split('\n').filter(Boolean).length,
+      1,
+      'Branch A must NOT be touched by Branch B temp supervisor'
+    );
+
+    const callsPart1 = fs
+      .readFileSync(brainCallsLog, 'utf-8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    assert.ok(callsPart1.some((c) => c.supId === tempSup.id && c.hasUpstreamSection && !c.hasBranchA));
+
+    // === Part 2: Blueprint presets on BOTH root and branchBEntry -> nearest-ancestor ownership ===
+    fs.unlinkSync(branchBFixedFlag);
+    fs.writeFileSync(brainCallsLog, '');
+
+    await fetch(`${base}/api/workflows/${wf.id}/nodes/root`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ supervisor: { enabled: true, goal: '监督主干流程' } }),
+    });
+    await fetch(`${base}/api/workflows/${wf.id}/nodes/${branchBEntry.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ supervisor: { enabled: true, goal: '独立监督分支 B' } }),
+    });
+
+    // Launch run WITHOUT explicit body.supervisor -> both preset node supervisors auto-spawn!
+    const run2Res = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Preset Dual Supervisors' }),
+      })
+    ).json();
+    const run2Id = run2Res.run.id;
+    const run2SupInfo = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs/${run2Id}/supervisor`)
+    ).json();
+    assert.equal(run2SupInfo.sessions.length, 2, 'Both root and branchBEntry preset supervisors should auto-spawn');
+    const rootSup = run2SupInfo.sessions.find((s) => s.anchorNodeId === 'root');
+    const childSup = run2SupInfo.sessions.find((s) => s.anchorNodeId === branchBEntry.id);
+    assert.ok(rootSup && childSup);
+
+    // Wait for BOTH supervisors to complete cleanly
+    await waitFor(async () => {
+      const info = await (
+        await fetch(`${base}/api/workflows/${wf.id}/runs/${run2Id}/supervisor`)
+      ).json();
+      return info.sessions.every((s) => s.status === 'completed') ? info : null;
+    }, 15000);
+
+    // Nearest-ancestor check: rootSup NEVER received/processed branchBCheck failure!
+    const callsPart2 = fs
+      .readFileSync(brainCallsLog, 'utf-8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    const rootCalls = callsPart2.filter((c) => c.supId === rootSup.id);
+    const childCalls = callsPart2.filter((c) => c.supId === childSup.id);
+    assert.ok(childCalls.length >= 2, 'childSup should handle Branch B failure and completion');
+    for (const c of childCalls) {
+      assert.equal(c.hasBranchB, true);
+      assert.equal(c.hasBranchA, false);
+    }
+    for (const c of rootCalls) {
+      assert.equal(c.hasBranchB, false, 'rootSup must NOT interfere with delegated Branch B subtree');
+    }
+
+    // Re-running branchBEntry spawns a brand-new 3rd supervisor thread!
+    const rerunRes = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs/${run2Id}/nodes/${branchBEntry.id}/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ cascade: true }),
+      })
+    ).json();
+    assert.ok(rerunRes.supervisor?.id);
+    assert.notEqual(rerunRes.supervisor.id, childSup.id);
+    assert.equal(rerunRes.supervisor.anchorNodeId, branchBEntry.id);
+
+    await waitFor(async () => {
+      const s = await (
+        await fetch(
+          `${base}/api/workflows/${wf.id}/runs/${run2Id}/supervisor?supervisorId=${encodeURIComponent(rerunRes.supervisor.id)}`
+        )
+      ).json();
+      return s.state?.status === 'completed' ? s : null;
+    }, 15000);
+  } finally {
+    if (server) await server.close();
+    if (prevHome === undefined) delete process.env.TMIND_HOME;
+    else process.env.TMIND_HOME = prevHome;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

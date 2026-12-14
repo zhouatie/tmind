@@ -567,10 +567,44 @@ export function parseDecision(rawText) {
   return null;
 }
 
+export function getScopedToolNodes(snapshot) {
+  const allTools = (snapshot?.nodes || []).filter((n) => n.kind === 'tool');
+  const rawScope =
+    Array.isArray(snapshot?.run?.scopeNodeIds) && snapshot.run.scopeNodeIds.length > 0
+      ? snapshot.run.scopeNodeIds
+      : Array.isArray(snapshot?.run?.supervisor?.scopeNodeIds) &&
+          snapshot.run.supervisor.scopeNodeIds.length > 0
+        ? snapshot.run.supervisor.scopeNodeIds
+        : Array.isArray(snapshot?.run?.includedNodeIds) && snapshot.run.includedNodeIds.length > 0
+          ? snapshot.run.includedNodeIds
+          : null;
+  if (!rawScope) {
+    return allTools;
+  }
+  const scopeSet = new Set(rawScope);
+  return allTools.filter((n) => scopeSet.has(n.id));
+}
+
+export function getUpstreamContextToolNodes(snapshot) {
+  const allTools = (snapshot?.nodes || []).filter((n) => n.kind === 'tool');
+  const scopedIds = new Set(getScopedToolNodes(snapshot).map((n) => n.id));
+  const rawContext =
+    Array.isArray(snapshot?.run?.contextNodeIds) && snapshot.run.contextNodeIds.length > 0
+      ? snapshot.run.contextNodeIds
+      : Array.isArray(snapshot?.run?.supervisor?.contextNodeIds) &&
+          snapshot.run.supervisor.contextNodeIds.length > 0
+        ? snapshot.run.supervisor.contextNodeIds
+        : null;
+  if (rawContext) {
+    const ctxSet = new Set(rawContext);
+    return allTools.filter((n) => ctxSet.has(n.id) && !scopedIds.has(n.id));
+  }
+  return allTools.filter((n) => n.supervisorRole === 'context' && !scopedIds.has(n.id));
+}
+
 export function computeFailureFingerprint(snapshot) {
   const parts = [];
-  for (const node of snapshot.nodes || []) {
-    if (node.kind !== 'tool') continue;
+  for (const node of getScopedToolNodes(snapshot)) {
     const failedItems = node.treeViewSummary?.failedItems || [];
     if (node.status === 'failed' || node.stalledAt || failedItems.length > 0) {
       const lastErrLine = String(node.error || node.outputTail || '')
@@ -593,7 +627,7 @@ export function computeFailureFingerprint(snapshot) {
 }
 
 export function isPipelineHealthyAndDone(snapshot) {
-  const toolNodes = (snapshot.nodes || []).filter((n) => n.kind === 'tool');
+  const toolNodes = getScopedToolNodes(snapshot);
   if (toolNodes.length === 0) return true;
   for (const node of toolNodes) {
     if (node.status !== 'success' && node.status !== 'ready') {
@@ -667,8 +701,47 @@ function runSubprocess(command, { cwd, env, timeoutMs = 120_000 } = {}) {
 export function buildSupervisorThreadTitle(snapshot) {
   const wfName = String(snapshot.workflow?.name || snapshot.workflow?.id || '流水线').trim();
   const runName = String(snapshot.run?.name || '').trim();
-  const base = runName ? `监工 · ${wfName} · ${runName}` : `监工 · ${wfName}`;
+  const supLabel = String(snapshot.run?.supervisor?.label || '').trim();
+  const parts = ['监工', wfName];
+  if (runName) parts.push(runName);
+  if (supLabel && supLabel !== '全流程') parts.push(supLabel);
+  const base = parts.join(' · ');
   return base.length > 64 ? `${base.slice(0, 61)}...` : base;
+}
+
+function formatNodeSnapshotLine(n) {
+  const caps = (n.capabilities || []).join(', ');
+  const parts = [
+    `- id=${n.id}`,
+    `parent=${n.parentId}`,
+    `title="${n.resolvedTitle || n.title}"`,
+    `tool=${n.toolId || 'unknown'} (${n.toolName || ''})`,
+    `mode=${n.mode || 'oneshot'}`,
+    `status=${n.status}${n.waitingReason ? `(${n.waitingReason})` : ''}`,
+    n.attemptCount ? `attempts=${n.attemptCount}` : null,
+    n.stalledAt ? `STALLED_AT=${n.stalledAt}` : null,
+    n.exitCode !== undefined && n.exitCode !== null ? `exitCode=${n.exitCode}` : null,
+    n.supportsFollowUp ? `followUp=${n.canFollowUpNow ? 'READY' : 'unavailable'}` : null,
+    n.allowSupervisorContinue === false ? 'HUMAN_GATE_ONLY=true' : null,
+    caps ? `capabilities=[${caps}]` : null,
+    n.cwd ? `cwd="${n.cwd}"` : null,
+    n.description ? `desc="${n.description}"` : null,
+    n.error ? `error="${n.error}"` : null,
+  ].filter(Boolean);
+  let block = parts.join(' | ');
+  if (n.treeViewSummary?.stats) {
+    const s = n.treeViewSummary.stats;
+    block += `\n  treeView(${n.treeViewSummary.selectable ? 'selectable' : 'readonly'}): passed=${s.passed} failed=${s.failed} blocked=${s.blocked} running=${s.running} pending=${s.pending}`;
+    if (n.treeViewSummary.failedItems?.length > 0) {
+      for (const item of n.treeViewSummary.failedItems.slice(0, 10)) {
+        block += `\n    * [${item.status}] id=${item.id} "${item.path}"${item.error ? ` error="${item.error.slice(0, 260)}"` : ''}${item.screenshotPath ? ` screenshot="${item.screenshotPath}"` : ''}${item.reportPath ? ` report="${item.reportPath}"` : ''}`;
+        if (item.logSnippet) {
+          block += `\n      snippet: ${item.logSnippet.slice(-400).replace(/\n+/g, ' ')}`;
+        }
+      }
+    }
+  }
+  return block;
 }
 
 export function buildDecisionPrompt({
@@ -680,43 +753,10 @@ export function buildDecisionPrompt({
   isFollowUp = false,
   turnNumber = 1,
 }) {
-  const goalText = config.goal || '让所有流水线节点成功执行，且所有自动化测试/导图用例无失败或阻塞项';
-  const nodeLines = (snapshot.nodes || [])
-    .filter((n) => n.kind === 'tool')
-    .map((n) => {
-      const caps = (n.capabilities || []).join(', ');
-      const parts = [
-        `- id=${n.id}`,
-        `parent=${n.parentId}`,
-        `title="${n.resolvedTitle || n.title}"`,
-        `tool=${n.toolId || 'unknown'} (${n.toolName || ''})`,
-        `mode=${n.mode || 'oneshot'}`,
-        `status=${n.status}${n.waitingReason ? `(${n.waitingReason})` : ''}`,
-        n.attemptCount ? `attempts=${n.attemptCount}` : null,
-        n.stalledAt ? `STALLED_AT=${n.stalledAt}` : null,
-        n.exitCode !== undefined && n.exitCode !== null ? `exitCode=${n.exitCode}` : null,
-        n.supportsFollowUp ? `followUp=${n.canFollowUpNow ? 'READY' : 'unavailable'}` : null,
-        n.allowSupervisorContinue === false ? 'HUMAN_GATE_ONLY=true' : null,
-        caps ? `capabilities=[${caps}]` : null,
-        n.cwd ? `cwd="${n.cwd}"` : null,
-        n.description ? `desc="${n.description}"` : null,
-        n.error ? `error="${n.error}"` : null,
-      ].filter(Boolean);
-      let block = parts.join(' | ');
-      if (n.treeViewSummary?.stats) {
-        const s = n.treeViewSummary.stats;
-        block += `\n  treeView(${n.treeViewSummary.selectable ? 'selectable' : 'readonly'}): passed=${s.passed} failed=${s.failed} blocked=${s.blocked} running=${s.running} pending=${s.pending}`;
-        if (n.treeViewSummary.failedItems?.length > 0) {
-          for (const item of n.treeViewSummary.failedItems.slice(0, 10)) {
-            block += `\n    * [${item.status}] id=${item.id} "${item.path}"${item.error ? ` error="${item.error.slice(0, 260)}"` : ''}${item.screenshotPath ? ` screenshot="${item.screenshotPath}"` : ''}${item.reportPath ? ` report="${item.reportPath}"` : ''}`;
-            if (item.logSnippet) {
-              block += `\n      snippet: ${item.logSnippet.slice(-400).replace(/\n+/g, ' ')}`;
-            }
-          }
-        }
-      }
-      return block;
-    })
+  const goalText = config.goal || '让本次执行范围内的流水线节点成功执行，且所有自动化测试/导图用例无失败或阻塞项';
+  const nodeLines = getScopedToolNodes(snapshot).map(formatNodeSnapshotLine).join('\n');
+  const upstreamContextLines = getUpstreamContextToolNodes(snapshot)
+    .map(formatNodeSnapshotLine)
     .join('\n');
 
   const triggerText = (triggers || [])
@@ -741,10 +781,10 @@ export function buildDecisionPrompt({
 ### 本次唤醒触发事件
 ${triggerText || '- (manual check)'}
 
-### 流水线节点最新状态
+### 负责节点最新状态（监听与验收范围）
 ${nodeLines || '(无工具节点)'}
 
-${logSections ? `### 相关节点日志证据\n${logSections}` : ''}
+${upstreamContextLines ? `### 上游祖先上下文（仅用于诊断与按需 follow_up 修复，不纳入本分支验收）\n${upstreamContextLines}\n\n` : ''}${logSections ? `### 相关节点日志证据\n${logSections}` : ''}
 
 请继续使用清晰易读的中文 Markdown 输出本轮判断（包含 \`### 诊断\` 与 \`### 决策\`，按需附 \`### 发送指令\` / \`### 执行命令\` / \`### 结论\`），不要输出裸 JSON。`;
   }
@@ -764,10 +804,10 @@ ${goalText}
 ## 本次唤醒触发事件
 ${triggerText || '- (manual check)'}
 
-## 流水线节点拓扑与实时状态
+## 本次监工负责的节点（监听与验收范围）
 ${nodeLines || '(无工具节点)'}
 
-${logSections ? `## 相关节点日志证据\n${logSections}` : ''}
+${upstreamContextLines ? `## 上游祖先上下文（可用于诊断与按需 follow_up 修复，不纳入本分支验收）\n${upstreamContextLines}\n\n` : ''}${logSections ? `## 相关节点日志证据\n${logSections}` : ''}
 
 ${historyText ? `## 历史监工轨迹\n${historyText}` : ''}
 
@@ -989,7 +1029,7 @@ function findDefaultCwd(snapshot, nodeId) {
   return process.cwd();
 }
 
-async function executeNextStep(client, snapshot, nextStep) {
+async function executeNextStep(client, snapshot, nextStep, scopeNodeIds) {
   if (!nextStep || !nextStep.action || !nextStep.nodeId) return;
   const targetTitle = findNodeTitle(snapshot, nextStep.nodeId);
   if (nextStep.action === 'run_node') {
@@ -1006,7 +1046,10 @@ async function executeNextStep(client, snapshot, nextStep) {
         summary: `重新执行节点「${targetTitle}」${nextStep.cascade ? '（并继续下游）' : ''}`,
       },
     });
-    await client.runNode(nextStep.nodeId, { cascade: Boolean(nextStep.cascade) });
+    await client.runNode(nextStep.nodeId, {
+      cascade: Boolean(nextStep.cascade),
+      ...(scopeNodeIds ? { includedNodeIds: scopeNodeIds } : {}),
+    });
   } else if (nextStep.action === 'continue_node') {
     const nodeMeta = (snapshot.nodes || []).find((n) => n.id === nextStep.nodeId);
     if (nodeMeta?.allowSupervisorContinue === false) {
@@ -1024,7 +1067,9 @@ async function executeNextStep(client, snapshot, nextStep) {
         summary: `推进节点「${targetTitle}」继续下游`,
       },
     });
-    await client.continueNode(nextStep.nodeId);
+    await client.continueNode(nextStep.nodeId, {
+      ...(scopeNodeIds ? { includedNodeIds: scopeNodeIds } : {}),
+    });
   } else if (nextStep.action === 'follow_up' && nextStep.message) {
     await client.report({
       status: 'acting',
@@ -1041,6 +1086,7 @@ async function executeNextStep(client, snapshot, nextStep) {
     });
     await client.followUpNode(nextStep.nodeId, nextStep.message, {
       continueOnSuccess: Boolean(nextStep.continueOnSuccess),
+      ...(scopeNodeIds ? { includedNodeIds: scopeNodeIds } : {}),
     });
   } else if (nextStep.action === 'stop_node') {
     await client.stopNode(nextStep.nodeId);
@@ -1048,7 +1094,13 @@ async function executeNextStep(client, snapshot, nextStep) {
 }
 
 export async function runWatchLoop(options) {
-  const client = new TmindControlClient(options.serverUrl, options.workflowId, options.runId);
+  const supervisorId = options.supervisorId || process.env.TMIND_SUPERVISOR_ID || '';
+  const client = new TmindControlClient(
+    options.serverUrl,
+    options.workflowId,
+    options.runId,
+    supervisorId
+  );
   const aiCmd = options.aiCmd || process.env.SUPERVISOR_AI_CMD || '';
 
   let lastFailureFingerprint = null;
@@ -1113,8 +1165,25 @@ export async function runWatchLoop(options) {
     const supState = snapshot.run?.supervisor;
     const interventions = supState?.interventions ?? 0;
     const nodeRetries = supState?.nodeRetries || {};
+    const scopeNodeIds =
+      Array.isArray(snapshot.run?.scopeNodeIds) && snapshot.run.scopeNodeIds.length > 0
+        ? snapshot.run.scopeNodeIds
+        : Array.isArray(supState?.scopeNodeIds) && supState.scopeNodeIds.length > 0
+          ? supState.scopeNodeIds
+          : undefined;
+    const contextNodeIds =
+      Array.isArray(snapshot.run?.contextNodeIds) && snapshot.run.contextNodeIds.length > 0
+        ? snapshot.run.contextNodeIds
+        : Array.isArray(supState?.contextNodeIds) && supState.contextNodeIds.length > 0
+          ? supState.contextNodeIds
+          : [];
+    const actionIncludedNodeIds =
+      scopeNodeIds && scopeNodeIds.length > 0
+        ? Array.from(new Set([...contextNodeIds, ...scopeNodeIds]))
+        : undefined;
+    const scopedNodes = getScopedToolNodes(snapshot);
 
-    // Hydrate persisted supervisor session for this run (ensures 1 run = 1 thread even across pause/resume)
+    // Hydrate persisted supervisor session for this supervisor thread (ensures 1 session = 1 thread even across pause/resume)
     if (!sessionId && supState?.context?.sessionId) {
       sessionId = String(supState.context.sessionId).trim();
     }
@@ -1122,14 +1191,14 @@ export async function runWatchLoop(options) {
       sessionLink = String(supState.externalUrl || supState.context?.sessionLink || '').trim();
     }
 
-    // Fast-path: if run settled cleanly with all nodes healthy & no custom goal requiring extra check
+    // Fast-path: if scoped execution settled cleanly with all scoped nodes healthy & no custom goal requiring extra check
     const hasUserGuidance = triggers.some((t) => t.kind === 'user_guidance');
     const isHealthy = isPipelineHealthyAndDone(snapshot);
     if (isHealthy && !hasUserGuidance && !config.goal) {
       await client.report({
         status: 'completed',
         activeNodeId: null,
-        summary: '所有流水线节点已成功完成，无失败项',
+        summary: '本次执行涉及的所有节点已成功完成，无失败项',
         event: {
           kind: 'complete',
           action: 'complete',
@@ -1140,21 +1209,36 @@ export async function runWatchLoop(options) {
       return 0;
     }
 
-    // Skip noisy intermediate run:settled triggers when downstream nodes are still actively running without issues
+    // Skip noisy intermediate triggers when scoped nodes are running normally (or awaiting start on manual_attach) without issues
     const isOnlyRunSettled =
       triggers.length > 0 && triggers.every((t) => t.kind === 'run:settled');
-    const hasRunningNodes = (snapshot.nodes || []).some(
-      (n) => n.kind === 'tool' && n.status === 'running'
-    );
-    const hasActionableProblems = (snapshot.nodes || []).some(
+    const isOnlyManualAttach =
+      triggers.length > 0 && triggers.every((t) => t.kind === 'manual_attach');
+    const hasRunningNodes = scopedNodes.some((n) => n.status === 'running');
+    const allIdleNodes = scopedNodes.length > 0 && scopedNodes.every((n) => n.status === 'idle');
+    const hasActionableProblems = scopedNodes.some(
       (n) =>
-        n.kind === 'tool' &&
-        (n.status === 'failed' ||
-          n.status === 'waiting' ||
-          Boolean(n.stalledAt) ||
-          (n.treeViewSummary?.failedItems?.length || 0) > 0)
+        n.status === 'failed' ||
+        n.status === 'waiting' ||
+        Boolean(n.stalledAt) ||
+        (n.treeViewSummary?.failedItems?.length || 0) > 0
     );
     if (isOnlyRunSettled && hasRunningNodes && !hasActionableProblems && !hasUserGuidance) {
+      continue;
+    }
+    if (
+      isOnlyManualAttach &&
+      (hasRunningNodes || allIdleNodes) &&
+      !hasActionableProblems &&
+      !hasUserGuidance
+    ) {
+      await client.report({
+        status: 'watching',
+        activeNodeId: null,
+        summary: hasRunningNodes
+          ? '监工已就位，当前分支正常运行中，持续巡检'
+          : '监工已就位，等待节点开始执行',
+      });
       continue;
     }
 
@@ -1221,14 +1305,16 @@ export async function runWatchLoop(options) {
       sameFingerprintStreak = 0;
     }
 
-    // Collect relevant logs for failed / stalled / waiting / tree-issue / daemon nodes
+    // Collect relevant logs for failed / stalled / waiting / tree-issue / daemon nodes within scope
     const logsByNode = {};
     const targetLogNodeIds = new Set();
+    const scopedIdSet = new Set(scopedNodes.map((n) => n.id));
     for (const t of triggers) {
-      if (t.nodeId) targetLogNodeIds.add(t.nodeId);
+      if (t.nodeId && (scopedIdSet.size === 0 || scopedIdSet.has(t.nodeId))) {
+        targetLogNodeIds.add(t.nodeId);
+      }
     }
-    for (const n of snapshot.nodes || []) {
-      if (n.kind !== 'tool') continue;
+    for (const n of scopedNodes) {
       const hasTreeFailures = (n.treeViewSummary?.failedItems?.length || 0) > 0;
       if (
         n.status === 'failed' ||
@@ -1455,7 +1541,10 @@ export async function runWatchLoop(options) {
           },
         });
 
-        await client.followUpNode(nodeId, message, { continueOnSuccess });
+        await client.followUpNode(nodeId, message, {
+          continueOnSuccess,
+          ...(actionIncludedNodeIds ? { includedNodeIds: actionIncludedNodeIds } : {}),
+        });
 
         if (shouldWait) {
           const settled = await waitForNodeSettled(client, nodeId);
@@ -1478,7 +1567,7 @@ export async function runWatchLoop(options) {
             },
           });
           if (ok && decision.nextStep) {
-            await executeNextStep(client, snapshot, decision.nextStep);
+            await executeNextStep(client, snapshot, decision.nextStep, actionIncludedNodeIds);
           }
         }
 
@@ -1509,7 +1598,10 @@ export async function runWatchLoop(options) {
             summary: `重新执行节点「${targetTitle}」${cascade ? '（并继续下游）' : ''}`,
           },
         });
-        await client.runNode(nodeId, { cascade });
+        await client.runNode(nodeId, {
+          cascade,
+          ...(actionIncludedNodeIds ? { includedNodeIds: actionIncludedNodeIds } : {}),
+        });
         await client.report({
           status: 'watching',
           activeNodeId: nodeId,
@@ -1555,7 +1647,10 @@ export async function runWatchLoop(options) {
             detail: selectedIds.join(', '),
           },
         });
-        await client.runNode(nodeId, { cascade: decision.cascade !== false });
+        await client.runNode(nodeId, {
+          cascade: decision.cascade !== false,
+          ...(actionIncludedNodeIds ? { includedNodeIds: actionIncludedNodeIds } : {}),
+        });
         await client.report({
           status: 'watching',
           activeNodeId: nodeId,
@@ -1600,7 +1695,9 @@ export async function runWatchLoop(options) {
             summary: `推进节点「${targetTitle}」继续下游`,
           },
         });
-        await client.continueNode(nodeId);
+        await client.continueNode(nodeId, {
+          ...(actionIncludedNodeIds ? { includedNodeIds: actionIncludedNodeIds } : {}),
+        });
         await client.report({
           status: 'watching',
           activeNodeId: null,
@@ -1628,7 +1725,7 @@ export async function runWatchLoop(options) {
         });
         await client.stopNode(nodeId);
         if (decision.nextStep) {
-          await executeNextStep(client, snapshot, decision.nextStep);
+          await executeNextStep(client, snapshot, decision.nextStep, actionIncludedNodeIds);
           await client.report({
             status: 'watching',
             activeNodeId: decision.nextStep.nodeId || null,
@@ -1686,7 +1783,7 @@ export async function runWatchLoop(options) {
           },
         });
         if (shellRes.ok && decision.nextStep) {
-          await executeNextStep(client, snapshot, decision.nextStep);
+          await executeNextStep(client, snapshot, decision.nextStep, actionIncludedNodeIds);
           await client.report({
             status: 'watching',
             activeNodeId: decision.nextStep.nodeId || null,
@@ -1765,6 +1862,7 @@ Usage:
     const serverUrl = flags.server || process.env.TMIND_SERVER_URL;
     const workflowId = flags.workflow || process.env.TMIND_WORKFLOW_ID;
     const runId = flags.run || process.env.TMIND_RUN_ID;
+    const supervisorId = flags.supervisor || process.env.TMIND_SUPERVISOR_ID || '';
     if (!serverUrl || !workflowId || !runId) {
       console.error('Missing required options: --server, --workflow, --run');
       return 1;
@@ -1773,6 +1871,7 @@ Usage:
       serverUrl: String(serverUrl),
       workflowId: String(workflowId),
       runId: String(runId),
+      ...(supervisorId ? { supervisorId: String(supervisorId) } : {}),
       aiCmd: typeof flags['ai-cmd'] === 'string' ? flags['ai-cmd'] : undefined,
       pollWaitMs: flags['poll-wait-ms'] ? Number.parseInt(String(flags['poll-wait-ms']), 10) : 25_000,
     });

@@ -22,6 +22,7 @@ export interface StartRunModalProps {
   inputConsumersByKey?: Record<string, RootDisplayParamConsumer[]>;
   missingNodeParams?: MissingNodeParamItem[];
   scopedNodeCount?: number;
+  initialSuperviseEnabled?: boolean;
   nextRunIndex: number;
   onCancel: () => void;
   onOpenInputsConfig: () => void;
@@ -42,13 +43,14 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
   inputConsumersByKey,
   missingNodeParams = [],
   scopedNodeCount,
+  initialSuperviseEnabled = false,
   nextRunIndex,
   onCancel,
   onOpenInputsConfig,
   onSubmit,
 }) => {
   const [runName, setRunName] = useState('');
-  const [superviseEnabled, setSuperviseEnabled] = useState(false);
+  const [superviseEnabled, setSuperviseEnabled] = useState(initialSuperviseEnabled);
   const [supervisorGoal, setSupervisorGoal] = useState('');
   const [showSupervisorAdvanced, setShowSupervisorAdvanced] = useState(false);
   const [supervisorMaxInterventions, setSupervisorMaxInterventions] = useState('10');
@@ -420,7 +422,7 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
                 </div>
                 <textarea
                   id="run-supervisor-goal"
-                  className="text-area supervisor-goal-input"
+                  className="textarea-input supervisor-goal-input"
                   rows={2}
                   value={supervisorGoal}
                   placeholder="留空默认：全部节点成功且无失败用例"

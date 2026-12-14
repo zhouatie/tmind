@@ -25,6 +25,8 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     hasWorkflowMemo,
     isRunMode,
     isSupervisorActive,
+    anchoredSupervisor,
+    anchoredSupervisorLive,
     isMultiSelected,
     isManualSubtree,
     isExcludedFromRun,
@@ -42,6 +44,7 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     onDelete,
     onOpenExternal,
     onOpenTreeView,
+    onClickSupervisor,
     onRenameWorkflow,
     onOpenMemo,
     onEditInputs,
@@ -123,6 +126,34 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
   const hasFailedCollapsedSubtree = isCollapsed && collapsedStatus === 'failed';
   const showCollapsedStatusDot = hasActiveCollapsedSubtree || hasFailedCollapsedSubtree;
 
+  const hasNodeSupervisor = Boolean(node.supervisor?.enabled || anchoredSupervisor);
+  const supervisorBadgeStatus = anchoredSupervisor?.status;
+  const supervisorBadgeColor = (() => {
+    if (anchoredSupervisorLive) return isRoot ? '#4DA3FF' : '#0071E3';
+    if (supervisorBadgeStatus === 'escalated' || supervisorBadgeStatus === 'failed') {
+      return isRoot ? '#FF6B60' : '#C93B2B';
+    }
+    if (supervisorBadgeStatus === 'completed') {
+      return isRoot ? '#4CD964' : '#1E8E3E';
+    }
+    return isRoot ? 'rgba(255,255,255,0.78)' : '#6A6A6A';
+  })();
+  const supervisorBadgeTitle = (() => {
+    const goalText = anchoredSupervisor?.config?.goal || node.supervisor?.goal;
+    const statusText = anchoredSupervisorLive
+      ? '巡检中'
+      : supervisorBadgeStatus === 'escalated'
+        ? '待介入'
+        : supervisorBadgeStatus === 'completed'
+          ? '已完成'
+          : supervisorBadgeStatus === 'paused'
+            ? '已暂停'
+            : supervisorBadgeStatus === 'failed'
+              ? '异常'
+              : '已挂载监工';
+    return goalText ? `监工 · ${statusText} · ${goalText}` : `监工 · ${statusText}`;
+  })();
+
   const nodePill = (
     <div
       className={`mind-node ${isRoot ? 'is-root' : ''} ${isVertical ? 'is-vertical' : ''} ${hasDetail ? 'has-detail' : ''} ${isCollapsed ? 'is-collapsed' : ''} ${selected ? 'is-selected' : ''} ${isMultiSelected ? 'is-multi-selected' : ''} ${isWaiting ? 'is-waiting' : ''} ${isSupervisorActive ? 'is-supervisor-active' : ''} ${!isRoot && node.manualOnly ? 'is-manual-only' : ''} ${!isRoot && isManualSubtree ? 'is-manual-subtree' : ''} ${!isRoot && isExcludedFromRun ? 'is-excluded-from-run' : ''} ${paramRoleClass}`}
@@ -154,6 +185,22 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
           </span>
         )}
       </span>
+
+      {hasNodeSupervisor && (
+        <button
+          type="button"
+          className={`mind-node-supervisor-badge ${anchoredSupervisorLive ? 'is-live' : ''} ${
+            supervisorBadgeStatus === 'escalated' ? 'is-escalated' : ''
+          }`}
+          title={supervisorBadgeTitle}
+          onClick={(e) => {
+            e.stopPropagation();
+            onClickSupervisor?.(node);
+          }}
+        >
+          <Icon name="sparkles" color={supervisorBadgeColor} />
+        </button>
+      )}
 
       {!isRoot && node.manualOnly && (
         <span className="mind-node-manual" title="仅手动执行">

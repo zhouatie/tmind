@@ -296,8 +296,9 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
             {results.map((entry, idx) => {
               const item = entry.tool;
               const isConfigOnly = item.manifest.mode === 'config';
+              const isSupervisor = item.manifest.mode === 'supervisor';
               const isRunnable =
-                item.available !== false && (isConfigOnly || Boolean(onRunTool));
+                item.available !== false && !isSupervisor && (isConfigOnly || Boolean(onRunTool));
               const isActive = idx === activeIndex && isRunnable;
               return (
                 <div

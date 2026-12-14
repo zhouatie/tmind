@@ -8,6 +8,7 @@ import type {
   InstalledTool,
   NodeRunStatus,
   NodeRuntimeState,
+  SupervisorRuntimeState,
   WorkflowDocument,
   WorkflowNode,
 } from './types';
@@ -34,6 +35,8 @@ export interface MindNodeData extends Record<string, unknown> {
   hasWorkflowMemo?: boolean;
   isRunMode?: boolean;
   isSupervisorActive?: boolean;
+  anchoredSupervisor?: SupervisorRuntimeState;
+  anchoredSupervisorLive?: boolean;
   isMultiSelected?: boolean;
   isManualSubtree?: boolean;
   isExcludedFromRun?: boolean;
@@ -54,6 +57,7 @@ export interface MindNodeData extends Record<string, unknown> {
   onDelete: (nodeId: string) => void;
   onOpenExternal: (url: string) => void;
   onOpenTreeView?: (node: WorkflowNode) => void;
+  onClickSupervisor?: (node: WorkflowNode) => void;
   onRenameWorkflow?: () => void;
   onOpenMemo?: () => void;
   onEditInputs: () => void;
@@ -202,10 +206,12 @@ export function estimateNodeWidth(
 ): number {
   const isRoot = node.kind === 'root';
   // padding (24) + border (2) + icon (20) + gap (8) + reserved status-dot space (14 for non-root) + optional pause/manual icons (28 each)
-  const chromeWidth =
-    isRoot
-      ? 54
-      : 68 + (node.pauseAfter ? 28 : 0) + (node.manualOnly ? 28 : 0);
+  const chromeWidth = isRoot
+    ? 54 + (node.supervisor?.enabled ? 24 : 0)
+    : 68 +
+      (node.pauseAfter ? 28 : 0) +
+      (node.manualOnly ? 28 : 0) +
+      (node.supervisor?.enabled ? 24 : 0);
   const maxBaseWidth =
     direction === 'vertical'
       ? isRoot
@@ -357,6 +363,7 @@ export function buildMindmapGraph(
     onDelete: (nodeId: string) => void;
     onOpenExternal: (url: string) => void;
     onOpenTreeView?: (node: WorkflowNode) => void;
+    onClickSupervisor?: (node: WorkflowNode) => void;
     onRenameWorkflow?: () => void;
     onOpenMemo?: () => void;
     onEditInputs: () => void;
@@ -866,7 +873,7 @@ export function isToolApplicableClient(
   parentContext: Record<string, string>,
   parentCapabilities?: Set<string>
 ): boolean {
-  if (manifest.mode === 'config') return false;
+  if (manifest.mode === 'config' || manifest.mode === 'supervisor') return false;
   const rules = manifest.applicableParents;
   if (!rules || rules.length === 0) return true;
   for (const rule of rules) {

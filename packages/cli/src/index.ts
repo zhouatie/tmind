@@ -687,7 +687,10 @@ ctlCmd
 
 ctlCmd
   .command('supervise <workflowId> <runId>')
-  .description('Attach, guide, inspect, or stop the supervisor on a run')
+  .description('Attach, guide, inspect, or stop a supervisor session on a run')
+  .option('--supervisor <id>', 'Target a specific supervisor session ID')
+  .option('--fresh', 'Start a brand new supervisor thread instead of resuming', false)
+  .option('--scope <nodeIds>', 'Comma-separated node IDs to monitor')
   .option('--goal <text>', 'Goal for the supervisor')
   .option('--max-interventions <n>', 'Max intervention rounds')
   .option('--max-node-retries <n>', 'Max retries per node')
@@ -701,6 +704,9 @@ ctlCmd
       workflowId: string,
       runId: string,
       opts: {
+        supervisor?: string;
+        fresh: boolean;
+        scope?: string;
         goal?: string;
         maxInterventions?: string;
         maxNodeRetries?: string;
@@ -713,21 +719,28 @@ ctlCmd
     ) => {
       const serverUrl = resolveControlServerUrl(ctlCmd.opts<{ server?: string }>().server);
       const base = `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/supervisor`;
+      const supQuery = opts.supervisor ? `?supervisorId=${encodeURIComponent(opts.supervisor)}` : '';
       try {
         if (opts.status) {
-          const data = await ctlRequest(serverUrl, base);
+          const data = await ctlRequest(serverUrl, `${base}${supQuery}`);
           console.log(JSON.stringify(data, null, 2));
           return;
         }
         if (opts.stop) {
-          const data = await ctlRequest(serverUrl, `${base}/stop`, { method: 'POST' });
+          const data = await ctlRequest(serverUrl, `${base}/stop`, {
+            method: 'POST',
+            body: JSON.stringify(opts.supervisor ? { supervisorId: opts.supervisor } : {}),
+          });
           console.log(JSON.stringify(data, null, 2));
           return;
         }
         if (opts.guidance) {
           const data = await ctlRequest(serverUrl, `${base}/guidance`, {
             method: 'POST',
-            body: JSON.stringify({ message: opts.guidance }),
+            body: JSON.stringify({
+              message: opts.guidance,
+              ...(opts.supervisor ? { supervisorId: opts.supervisor } : {}),
+            }),
           });
           console.log(JSON.stringify(data, null, 2));
           return;
@@ -735,7 +748,16 @@ ctlCmd
         const payload: Record<string, unknown> = {
           enabled: true,
           allowShell: opts.shell,
+          ...(opts.supervisor ? { supervisorId: opts.supervisor } : {}),
+          ...(opts.fresh ? { fresh: true } : {}),
         };
+        if (opts.scope) {
+          const scopeNodeIds = opts.scope
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean);
+          if (scopeNodeIds.length > 0) payload.scopeNodeIds = scopeNodeIds;
+        }
         if (opts.goal) payload.goal = opts.goal;
         if (opts.maxInterventions) payload.maxInterventions = Number.parseInt(opts.maxInterventions, 10);
         if (opts.maxNodeRetries) payload.maxNodeRetries = Number.parseInt(opts.maxNodeRetries, 10);

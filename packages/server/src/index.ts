@@ -29,6 +29,7 @@ import {
   ensureDir,
   ensureRunSnapshot,
   extractTreeViewFile,
+  getAncestorToolIds,
   getServerInfoFile,
   getUploadsDir,
   hasAncestorUsingInputs,
@@ -36,10 +37,13 @@ import {
   instantiatePastedSubtrees,
   mutateTreeViewNode,
   normalizeIncludedNodeIds,
+  normalizeSupervisorConfig,
   normalizeWorkflowNote,
   parseOutputJson,
   readTreeViewFile,
   replaceTreeViewDocument,
+  resolveDefaultAutoExecutionScope,
+  resolveNodeAnchoredSupervisorScope,
   resolveNodeContext,
   resolveRunWorkflowDocument,
   resolveWorkflowInputs,
@@ -782,11 +786,71 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     return meta?.filePath;
   };
 
+  const deriveSupervisorScopeLabel = (
+    doc: WorkflowDocument,
+    scopeNodeIds?: readonly string[],
+    targetNodeIds?: readonly string[],
+    explicitLabel?: string
+  ): string => {
+    if (explicitLabel && explicitLabel.trim()) {
+      return explicitLabel.trim();
+    }
+    const cleanScope = (scopeNodeIds || []).filter((id) =>
+      doc.nodes.some((n) => n.id === id && n.kind === 'tool')
+    );
+    if (cleanScope.length === 0) {
+      return '全流程';
+    }
+    const byId = new Map(doc.nodes.map((n) => [n.id, n]));
+    const cleanTargets = (targetNodeIds || []).filter((id) => {
+      const n = byId.get(id);
+      return Boolean(n && n.kind === 'tool');
+    });
+    if (cleanTargets.length === 0) {
+      const autoIds = resolveDefaultAutoExecutionScope(doc, 'root');
+      if (
+        autoIds.length > 1 &&
+        autoIds.length === cleanScope.length &&
+        autoIds.every((id) => cleanScope.includes(id))
+      ) {
+        return '全流程';
+      }
+    }
+    const truncate = (s: string) => (s.length > 26 ? `${s.slice(0, 25)}…` : s);
+    if (cleanTargets.length === 1) {
+      const node = byId.get(cleanTargets[0]);
+      return truncate((node?.title || cleanTargets[0]).trim());
+    }
+    if (cleanTargets.length > 1) {
+      const first = byId.get(cleanTargets[0]);
+      return truncate(`${(first?.title || cleanTargets[0]).trim()} 等 ${cleanTargets.length} 项`);
+    }
+    if (cleanScope.length === 1) {
+      const node = byId.get(cleanScope[0]);
+      return truncate((node?.title || cleanScope[0]).trim());
+    }
+    const scopeSet = new Set(cleanScope);
+    const leaves = cleanScope.filter(
+      (id) => !doc.nodes.some((n) => n.parentId === id && n.kind === 'tool' && scopeSet.has(n.id))
+    );
+    if (leaves.length === 1) {
+      const leaf = byId.get(leaves[0]);
+      return truncate((leaf?.title || leaves[0]).trim());
+    }
+    const headId = leaves[0] || cleanScope[0];
+    const head = byId.get(headId);
+    return truncate(`${(head?.title || headId).trim()} 等 ${cleanScope.length} 节点`);
+  };
+
   const supervisors = new SupervisorManager({
     engine,
     registry,
     getServerUrl: () => boundServerUrl,
     getRun: (workflowId, runId) => getOrLoadRun(workflowId, runId),
+    getWorkflowDoc: (workflowId, runId) => {
+      const run = getOrLoadRun(workflowId, runId);
+      return run ? getRunDoc(run) : store.load(workflowId);
+    },
     saveRun: (run) => {
       const saved = runs.save(run);
       run.updatedAt = saved.updatedAt;
@@ -797,6 +861,80 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     },
     broadcast,
   });
+
+  const resolveExecutionAnchor = (
+    doc: WorkflowDocument,
+    options: {
+      fromNodeId?: string;
+      targetNodeIds?: readonly string[];
+      includedNodeIds?: readonly string[];
+    }
+  ): string | undefined => {
+    if (options.targetNodeIds && options.targetNodeIds.length === 1) {
+      const n = doc.nodes.find((node) => node.id === options.targetNodeIds![0]);
+      if (n) return n.id;
+    }
+    if (options.fromNodeId) {
+      const n = doc.nodes.find((node) => node.id === options.fromNodeId);
+      if (n) return n.id;
+    }
+    if (!options.includedNodeIds || options.includedNodeIds.length === 0) {
+      return 'root';
+    }
+    const autoIds = resolveDefaultAutoExecutionScope(doc, 'root');
+    if (
+      autoIds.length > 0 &&
+      autoIds.length === options.includedNodeIds.length &&
+      autoIds.every((id) => options.includedNodeIds!.includes(id))
+    ) {
+      return 'root';
+    }
+    return undefined;
+  };
+
+  const spawnPresetNodeSupervisors = async (
+    doc: WorkflowDocument,
+    run: WorkflowRun,
+    options: {
+      execScope: readonly string[];
+      includedNodeIds?: readonly string[];
+      reuseCompletedNodeIds?: readonly string[];
+      includeRoot?: boolean;
+      skipAnchorIds?: ReadonlySet<string>;
+    }
+  ) => {
+    const execSet = new Set(options.execScope);
+    const reuseSet = new Set(options.reuseCompletedNodeIds || []);
+    const spawned = [];
+    for (const node of doc.nodes) {
+      if (!node.supervisor?.enabled) continue;
+      if (options.skipAnchorIds?.has(node.id)) continue;
+      if (supervisors.hasActiveAnchor(run.workflowId, run.id, node.id)) continue;
+      if (node.kind === 'root') {
+        if (!options.includeRoot) continue;
+      } else {
+        if (!execSet.has(node.id)) continue;
+        if (reuseSet.has(node.id)) continue;
+      }
+      const anchored = resolveNodeAnchoredSupervisorScope(doc, node.id, {
+        ...(options.includedNodeIds ? { includedNodeIds: options.includedNodeIds } : {}),
+      });
+      if (anchored.scopeNodeIds.length === 0) continue;
+      const label =
+        node.kind === 'root'
+          ? deriveSupervisorScopeLabel(doc, anchored.scopeNodeIds, undefined, node.supervisor.label)
+          : deriveSupervisorScopeLabel(doc, anchored.scopeNodeIds, [node.id], node.supervisor.label);
+      const st = await supervisors.start(run.workflowId, run.id, node.supervisor, {
+        fresh: true,
+        anchorNodeId: anchored.anchorNodeId,
+        scopeNodeIds: anchored.scopeNodeIds,
+        contextNodeIds: anchored.contextNodeIds,
+        label,
+      });
+      spawned.push(st);
+    }
+    return spawned;
+  };
 
   const lastSupervisorObservedNodeStatus = new Map<string, string>();
 
@@ -893,11 +1031,15 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     const run = getOrLoadRun(result.workflowId, result.runId);
     if (!run) return;
     run.states = { ...run.states, ...result.states };
-    run.status = result.status;
+    const runDoc = getRunDoc(run);
+    const computedStatus = runDoc
+      ? computeRunStatus(runDoc, run.states, run.includedNodeIds)
+      : result.status;
+    run.status = computedStatus;
     if (
-      result.status === 'success' ||
-      result.status === 'failed' ||
-      result.status === 'stopped'
+      computedStatus === 'success' ||
+      computedStatus === 'failed' ||
+      computedStatus === 'stopped'
     ) {
       run.endedAt = new Date().toISOString();
     } else {
@@ -910,11 +1052,26 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       payload: { workflowId: run.workflowId, run: toRunSummary(run) },
     });
     if (supervisors.isRunning(run.workflowId, run.id)) {
-      supervisors.enqueueTrigger(run.workflowId, run.id, {
-        kind: 'run:settled',
-        summary: `流水线阶段性结束 (status=${result.status}, ok=${result.ok}, paused=${Boolean(result.paused)})`,
-        detail: { status: result.status, ok: result.ok, paused: Boolean(result.paused) },
-      });
+      const matchNodeIds =
+        result.executedNodeIds && result.executedNodeIds.length > 0
+          ? result.executedNodeIds
+          : result.scopeNodeIds;
+      supervisors.enqueueTrigger(
+        run.workflowId,
+        run.id,
+        {
+          kind: 'run:settled',
+          summary: `流水线阶段性结束 (status=${result.status}, ok=${result.ok}, paused=${Boolean(result.paused)})`,
+          detail: {
+            status: result.status,
+            ok: result.ok,
+            paused: Boolean(result.paused),
+            ...(result.scopeNodeIds ? { scopeNodeIds: result.scopeNodeIds } : {}),
+            ...(result.executedNodeIds ? { executedNodeIds: result.executedNodeIds } : {}),
+          },
+        },
+        matchNodeIds && matchNodeIds.length > 0 ? { matchNodeIds } : {}
+      );
     }
   });
 
@@ -1047,6 +1204,12 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     const tool = await registry.getTool(id);
     if (!tool) {
       return c.json({ error: `Tool not found: ${id}` }, 404);
+    }
+    if (tool.manifest.mode === 'config' || tool.manifest.mode === 'supervisor') {
+      return c.json(
+        { error: `Tool "${tool.manifest.id}" (${tool.manifest.mode}) cannot be run as a standalone tool` },
+        400
+      );
     }
 
     const body = (await c.req.json().catch(() => ({}))) as {
@@ -1620,9 +1783,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     if (!installed) {
       return c.json({ error: `Tool not installed: ${body.toolId}` }, 404);
     }
-    if (installed.manifest.mode === 'config') {
+    if (installed.manifest.mode === 'config' || installed.manifest.mode === 'supervisor') {
       return c.json(
-        { error: `Tool "${installed.manifest.id}" is configuration-only and cannot be added as a node` },
+        { error: `Tool "${installed.manifest.id}" (${installed.manifest.mode}) cannot be added as a node` },
         400
       );
     }
@@ -1694,6 +1857,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       params?: Record<string, unknown>;
       pauseAfter?: boolean;
       manualOnly?: boolean;
+      supervisor?: Partial<SupervisorConfig> | null;
       autoRun?: boolean;
     };
 
@@ -1727,6 +1891,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       body.pauseAfter !== undefined ? Boolean(body.pauseAfter) : target.pauseAfter;
     const nextManualOnly =
       body.manualOnly !== undefined ? Boolean(body.manualOnly) : target.manualOnly;
+    const hasSupervisorUpdate = body.supervisor !== undefined;
+    const nextSupervisor = hasSupervisorUpdate
+      ? body.supervisor && body.supervisor.enabled !== false
+        ? normalizeSupervisorConfig({
+            ...body.supervisor,
+            anchorNodeId: nodeId,
+            enabled: true,
+          })
+        : undefined
+      : target.supervisor;
 
     const updatedNodes = doc.nodes.map((n) =>
       n.id === nodeId
@@ -1736,6 +1910,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
             params: nextParams,
             ...(nextPauseAfter ? { pauseAfter: true } : { pauseAfter: undefined }),
             ...(nextManualOnly ? { manualOnly: true } : { manualOnly: undefined }),
+            ...(nextSupervisor ? { supervisor: nextSupervisor } : { supervisor: undefined }),
             ...(body.params ? { resolvedTitle: undefined, resolvedContext: undefined } : {}),
           }
         : n
@@ -2115,6 +2290,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           ...(r.supervisorInterventions
             ? { supervisorInterventions: r.supervisorInterventions }
             : {}),
+          ...(r.activeSupervisorCount
+            ? { activeSupervisorCount: r.activeSupervisorCount }
+            : {}),
           createdAt: r.createdAt,
           updatedAt: r.updatedAt,
           startedAt: r.startedAt,
@@ -2227,6 +2405,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       inputs?: Record<string, unknown>;
       paramOverridesByNode?: Record<string, Record<string, unknown>>;
       includedNodeIds?: string[];
+      targetNodeIds?: string[];
       fromNodeId?: string;
       start?: boolean;
       supervisor?: Partial<SupervisorConfig>;
@@ -2234,6 +2413,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
 
     const includedNodeIds = Array.isArray(body.includedNodeIds)
       ? body.includedNodeIds.filter((id): id is string => typeof id === 'string')
+      : undefined;
+    const targetNodeIds = Array.isArray(body.targetNodeIds)
+      ? body.targetNodeIds.filter((id): id is string => typeof id === 'string')
       : undefined;
 
     const run = runs.create(doc, {
@@ -2248,9 +2430,47 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       payload: { workflowId: doc.id, run: toRunSummary(run) },
     });
 
+    const runDoc = getRunDoc(run, doc) || doc;
+    const execScope =
+      run.includedNodeIds ?? resolveDefaultAutoExecutionScope(runDoc, body.fromNodeId || 'root');
+    const skipAnchorIds = new Set<string>();
+    let startedSupervisor;
     if (body.supervisor?.enabled) {
       try {
-        await supervisors.start(doc.id, run.id, body.supervisor);
+        const anchorNodeId =
+          body.supervisor.anchorNodeId ||
+          resolveExecutionAnchor(runDoc, {
+            fromNodeId: body.fromNodeId,
+            targetNodeIds,
+            includedNodeIds: run.includedNodeIds,
+          });
+        let scopeNodeIds = execScope;
+        let contextNodeIds: string[] | undefined;
+        if (anchorNodeId) {
+          const anchored = resolveNodeAnchoredSupervisorScope(runDoc, anchorNodeId, {
+            ...(run.includedNodeIds ? { includedNodeIds: run.includedNodeIds } : {}),
+          });
+          if (anchored.scopeNodeIds.length > 0) {
+            scopeNodeIds = anchored.scopeNodeIds;
+          }
+          if (anchored.contextNodeIds.length > 0) {
+            contextNodeIds = anchored.contextNodeIds;
+          }
+          skipAnchorIds.add(anchorNodeId);
+        }
+        const label = deriveSupervisorScopeLabel(
+          runDoc,
+          scopeNodeIds,
+          targetNodeIds,
+          body.supervisor.label
+        );
+        startedSupervisor = await supervisors.start(doc.id, run.id, body.supervisor, {
+          fresh: true,
+          ...(anchorNodeId ? { anchorNodeId } : {}),
+          scopeNodeIds,
+          ...(contextNodeIds ? { contextNodeIds } : {}),
+          label,
+        });
       } catch (err) {
         return c.json(
           { error: err instanceof Error ? err.message : String(err), run },
@@ -2259,8 +2479,25 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       }
     }
 
+    // Also auto-spawn fresh supervisor threads for any preset node-level supervisors in this execution
+    try {
+      const presetSpawned = await spawnPresetNodeSupervisors(runDoc, run, {
+        execScope,
+        includedNodeIds: run.includedNodeIds,
+        includeRoot: !run.includedNodeIds && (!body.fromNodeId || body.fromNodeId === 'root'),
+        skipAnchorIds,
+      });
+      if (!startedSupervisor && presetSpawned.length > 0) {
+        startedSupervisor = presetSpawned[presetSpawned.length - 1];
+      }
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : String(err), run },
+        400
+      );
+    }
+
     if (body.start !== false) {
-      const runDoc = getRunDoc(run, doc) || doc;
       void engine
         .runWorkflow(runDoc, {
           runId: run.id,
@@ -2273,7 +2510,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         .catch(() => {});
     }
 
-    return c.json({ run }, 201);
+    return c.json({ run, ...(startedSupervisor ? { supervisor: startedSupervisor } : {}) }, 201);
   });
 
   app.get('/api/workflows/:id/runs/:runId', (c) => {
@@ -2375,10 +2612,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     if (!installed) {
       return c.json({ error: `Tool not installed: ${body.toolId}` }, 404);
     }
-    if (installed.manifest.mode === 'config') {
+    if (installed.manifest.mode === 'config' || installed.manifest.mode === 'supervisor') {
       return c.json(
         {
-          error: `Tool "${installed.manifest.id}" is configuration-only and cannot be added as a node`,
+          error: `Tool "${installed.manifest.id}" (${installed.manifest.mode}) cannot be added as a node`,
         },
         400
       );
@@ -2458,6 +2695,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       params?: Record<string, unknown>;
       pauseAfter?: boolean;
       manualOnly?: boolean;
+      supervisor?: Partial<SupervisorConfig> | null;
+      startSupervisor?: boolean;
       autoRun?: boolean;
     };
 
@@ -2492,6 +2731,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       body.pauseAfter !== undefined ? Boolean(body.pauseAfter) : target.pauseAfter;
     const nextManualOnly =
       body.manualOnly !== undefined ? Boolean(body.manualOnly) : target.manualOnly;
+    const hasSupervisorUpdate = body.supervisor !== undefined;
+    const nextSupervisor = hasSupervisorUpdate
+      ? body.supervisor && body.supervisor.enabled !== false
+        ? normalizeSupervisorConfig({
+            ...body.supervisor,
+            anchorNodeId: nodeId,
+            enabled: true,
+          })
+        : undefined
+      : target.supervisor;
 
     run.snapshot!.nodes = run.snapshot!.nodes.map((n) =>
       n.id === nodeId
@@ -2501,6 +2750,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
             params: nextParams,
             ...(nextPauseAfter ? { pauseAfter: true } : { pauseAfter: undefined }),
             ...(nextManualOnly ? { manualOnly: true } : { manualOnly: undefined }),
+            ...(nextSupervisor ? { supervisor: nextSupervisor } : { supervisor: undefined }),
           }
         : n
     );
@@ -2519,6 +2769,52 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       payload: { workflowId, run: toRunSummary(run), snapshotUpdated: true },
     });
 
+    let startedSupervisor;
+    if (hasSupervisorUpdate) {
+      if (nextSupervisor && body.startSupervisor !== false) {
+        const updatedDoc = getRunDoc(run)!;
+        const liveStates = { ...run.states, ...engine.getWorkflowStates(workflowId, run.id) };
+        const activeNodeIds = new Set(
+          Object.entries(liveStates)
+            .filter(([, st]) => st && st.status !== 'idle')
+            .map(([nid]) => nid)
+        );
+        const anchored = resolveNodeAnchoredSupervisorScope(updatedDoc, nodeId, {
+          activeNodeIds,
+        });
+        const label =
+          target.kind === 'root'
+            ? deriveSupervisorScopeLabel(updatedDoc, anchored.scopeNodeIds, undefined, nextSupervisor.label)
+            : deriveSupervisorScopeLabel(updatedDoc, anchored.scopeNodeIds, [nodeId], nextSupervisor.label);
+        try {
+          startedSupervisor = await supervisors.start(workflowId, runId, nextSupervisor, {
+            fresh: true,
+            anchorNodeId: anchored.anchorNodeId,
+            scopeNodeIds: anchored.scopeNodeIds,
+            contextNodeIds: anchored.contextNodeIds,
+            label,
+            initialTrigger: {
+              id: createId('trg'),
+              kind: 'manual_attach',
+              timestamp: new Date().toISOString(),
+              nodeId: target.kind === 'tool' ? nodeId : undefined,
+              nodeTitle: target.kind === 'tool' ? nextTitle : undefined,
+              summary: nextSupervisor.goal
+                ? `节点「${nextTitle}」挂载监工 · 目标：${nextSupervisor.goal}`
+                : `节点「${nextTitle}」挂载监工，接管后续子节点`,
+            },
+          });
+        } catch (err) {
+          return c.json(
+            { error: err instanceof Error ? err.message : String(err), run },
+            400
+          );
+        }
+      } else if (!nextSupervisor) {
+        await supervisors.stopByAnchor(workflowId, runId, nodeId, { nextStatus: 'stopped' });
+      }
+    }
+
     if (body.autoRun && target.kind === 'tool') {
       const updatedDoc = getRunDoc(run)!;
       void engine
@@ -2529,7 +2825,12 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         .catch(() => {});
     }
 
-    return c.json({ run });
+    return c.json({
+      run,
+      ...(startedSupervisor ? { supervisor: startedSupervisor } : {}),
+      sessions: supervisors.listSessions(workflowId, runId),
+      activeSupervisorIds: supervisors.getActiveSupervisorIds(workflowId, runId),
+    });
   });
 
   app.post('/api/workflows/:id/runs/:runId/nodes/batch-update', async (c) => {
@@ -2868,7 +3169,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       }
     }
 
-    await supervisors.stop(workflowId, runId, { nextStatus: 'stopped', silent: true });
+    await supervisors.stop(workflowId, runId, { all: true, nextStatus: 'stopped', silent: true });
     await engine.stopRun(workflowId, runId);
     engine.clearRunStates(workflowId, runId);
     activeRuns.delete(runCacheKey(workflowId, runId));
@@ -2925,7 +3226,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     if (!run) {
       return c.json({ error: `Run not found: ${runId}` }, 404);
     }
-    await supervisors.stop(workflowId, runId, { nextStatus: 'stopped' });
+    await supervisors.stop(workflowId, runId, { all: true, nextStatus: 'stopped' });
     await engine.stopRun(workflowId, runId);
     const liveStates = engine.getWorkflowStates(workflowId, runId);
     run.states = { ...run.states, ...liveStates };
@@ -2955,7 +3256,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         run.status === 'running' ||
         run.status === 'ready';
       if (isLive || supervisors.isRunning(workflowId, runId)) {
-        await supervisors.stop(workflowId, runId, { nextStatus: 'stopped' });
+        await supervisors.stop(workflowId, runId, { all: true, nextStatus: 'stopped' });
         await engine.stopRun(workflowId, runId);
         const liveStates = engine.getWorkflowStates(workflowId, runId);
         run.states = { ...run.states, ...liveStates };
@@ -2991,6 +3292,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       fromNodeId?: string;
       includedNodeIds?: string[];
       reuseCompletedNodeIds?: string[];
+      targetNodeIds?: string[];
+      supervisor?: Partial<SupervisorConfig>;
     };
     const rawIncluded = Array.isArray(body.includedNodeIds)
       ? body.includedNodeIds.filter((id): id is string => typeof id === 'string')
@@ -2999,6 +3302,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       rawIncluded !== undefined ? normalizeIncludedNodeIds(doc, rawIncluded) : undefined;
     const reuseCompletedNodeIds = Array.isArray(body.reuseCompletedNodeIds)
       ? body.reuseCompletedNodeIds.filter((id): id is string => typeof id === 'string')
+      : undefined;
+    const targetNodeIds = Array.isArray(body.targetNodeIds)
+      ? body.targetNodeIds.filter((id): id is string => typeof id === 'string')
       : undefined;
 
     let runMetaChanged = false;
@@ -3022,23 +3328,92 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       });
     }
 
+    const effectiveIncluded =
+      normalizedIncluded !== undefined
+        ? normalizedIncluded
+        : run.includedNodeIds
+          ? run.includedNodeIds
+          : undefined;
+
+    const execScope =
+      effectiveIncluded ?? resolveDefaultAutoExecutionScope(doc, body.fromNodeId || 'root');
+    const skipAnchorIds = new Set<string>();
+    let startedSupervisor;
+    if (body.supervisor?.enabled) {
+      try {
+        const anchorNodeId =
+          body.supervisor.anchorNodeId ||
+          resolveExecutionAnchor(doc, {
+            fromNodeId: body.fromNodeId,
+            targetNodeIds,
+            includedNodeIds: effectiveIncluded,
+          });
+        let scopeNodeIds = execScope;
+        let contextNodeIds: string[] | undefined;
+        if (anchorNodeId) {
+          const anchored = resolveNodeAnchoredSupervisorScope(doc, anchorNodeId, {
+            ...(effectiveIncluded ? { includedNodeIds: effectiveIncluded } : {}),
+          });
+          if (anchored.scopeNodeIds.length > 0) {
+            scopeNodeIds = anchored.scopeNodeIds;
+          }
+          if (anchored.contextNodeIds.length > 0) {
+            contextNodeIds = anchored.contextNodeIds;
+          }
+          skipAnchorIds.add(anchorNodeId);
+        }
+        const label = deriveSupervisorScopeLabel(
+          doc,
+          scopeNodeIds,
+          targetNodeIds,
+          body.supervisor.label
+        );
+        startedSupervisor = await supervisors.start(workflowId, runId, body.supervisor, {
+          fresh: true,
+          ...(anchorNodeId ? { anchorNodeId } : {}),
+          scopeNodeIds,
+          ...(contextNodeIds ? { contextNodeIds } : {}),
+          label,
+        });
+      } catch (err) {
+        return c.json(
+          { error: err instanceof Error ? err.message : String(err) },
+          400
+        );
+      }
+    }
+
+    try {
+      const presetSpawned = await spawnPresetNodeSupervisors(doc, run, {
+        execScope,
+        includedNodeIds: effectiveIncluded,
+        reuseCompletedNodeIds,
+        includeRoot: !normalizedIncluded && (!body.fromNodeId || body.fromNodeId === 'root'),
+        skipAnchorIds,
+      });
+      if (!startedSupervisor && presetSpawned.length > 0) {
+        startedSupervisor = presetSpawned[presetSpawned.length - 1];
+      }
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : String(err) },
+        400
+      );
+    }
+
     void engine
       .runWorkflow(doc, {
         runId: run.id,
         inputs: run.inputs,
         paramOverridesByNode: run.paramOverridesByNode,
         fromNodeId: body.fromNodeId,
-        ...(normalizedIncluded !== undefined
-          ? { includedNodeIds: normalizedIncluded }
-          : run.includedNodeIds
-            ? { includedNodeIds: run.includedNodeIds }
-            : {}),
+        ...(effectiveIncluded ? { includedNodeIds: effectiveIncluded } : {}),
         ...(reuseCompletedNodeIds?.length ? { reuseCompletedNodeIds } : {}),
         keepDaemons: true,
       })
       .catch(() => {});
 
-    return c.json({ ok: true });
+    return c.json({ ok: true, ...(startedSupervisor ? { supervisor: startedSupervisor } : {}) });
   });
 
   app.post('/api/workflows/:id/runs/:runId/nodes/:nodeId/run', async (c) => {
@@ -3056,7 +3431,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     const body = (await c.req.json().catch(() => ({}))) as {
       paramOverrides?: Record<string, unknown>;
       cascade?: boolean;
+      includedNodeIds?: string[];
+      supervisor?: Partial<SupervisorConfig>;
     };
+    const rawIncluded = Array.isArray(body.includedNodeIds)
+      ? body.includedNodeIds.filter((id): id is string => typeof id === 'string')
+      : undefined;
+    const explicitIncluded =
+      rawIncluded !== undefined ? normalizeIncludedNodeIds(doc, rawIncluded) : undefined;
     const mergedNodeOverrides =
       body.paramOverrides && typeof body.paramOverrides === 'object' && !Array.isArray(body.paramOverrides)
         ? {
@@ -3079,11 +3461,62 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         payload: { workflowId, run: toRunSummary(run) },
       });
     }
+    const nodeExecScope = body.cascade
+      ? resolveNodeAnchoredSupervisorScope(doc, nodeId, {
+          ...(explicitIncluded ? { includedNodeIds: explicitIncluded } : {}),
+        }).scopeNodeIds
+      : [nodeId];
+    const skipAnchorIds = new Set<string>();
+    let startedSupervisor;
+    if (body.supervisor?.enabled) {
+      try {
+        const anchorNodeId = body.supervisor.anchorNodeId || nodeId;
+        const contextNodeIds = getAncestorToolIds(doc, anchorNodeId).filter(
+          (id) => !nodeExecScope.includes(id)
+        );
+        const label = deriveSupervisorScopeLabel(
+          doc,
+          nodeExecScope,
+          [nodeId],
+          body.supervisor.label
+        );
+        skipAnchorIds.add(anchorNodeId);
+        startedSupervisor = await supervisors.start(workflowId, runId, body.supervisor, {
+          fresh: true,
+          anchorNodeId,
+          scopeNodeIds: nodeExecScope,
+          ...(contextNodeIds.length > 0 ? { contextNodeIds } : {}),
+          label,
+        });
+      } catch (err) {
+        return c.json(
+          { error: err instanceof Error ? err.message : String(err) },
+          400
+        );
+      }
+    }
+    try {
+      const presetSpawned = await spawnPresetNodeSupervisors(doc, run, {
+        execScope: nodeExecScope,
+        includedNodeIds: body.cascade ? explicitIncluded : [nodeId],
+        includeRoot: false,
+        skipAnchorIds,
+      });
+      if (!startedSupervisor && presetSpawned.length > 0) {
+        startedSupervisor = presetSpawned[presetSpawned.length - 1];
+      }
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : String(err) },
+        400
+      );
+    }
     if (body.cascade) {
       const scopedIncluded =
-        run.includedNodeIds && run.includedNodeIds.includes(nodeId)
+        explicitIncluded ??
+        (run.includedNodeIds && run.includedNodeIds.includes(nodeId)
           ? run.includedNodeIds
-          : undefined;
+          : undefined);
       void engine
         .runWorkflow(doc, {
           runId: run.id,
@@ -3101,12 +3534,27 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           inputs: run.inputs,
           paramOverrides: mergedNodeOverrides,
         })
+        .then((outcome) => {
+          if (supervisors.isRunning(workflowId, run.id)) {
+            supervisors.enqueueTrigger(
+              workflowId,
+              run.id,
+              {
+                kind: 'run:settled',
+                nodeId,
+                summary: `节点执行阶段性结束 (status=${outcome.status})`,
+                detail: { status: outcome.status, executedNodeIds: [nodeId] },
+              },
+              { matchNodeIds: [nodeId] }
+            );
+          }
+        })
         .catch(() => {});
     }
-    return c.json({ ok: true });
+    return c.json({ ok: true, ...(startedSupervisor ? { supervisor: startedSupervisor } : {}) });
   });
 
-  app.post('/api/workflows/:id/runs/:runId/nodes/:nodeId/continue', (c) => {
+  app.post('/api/workflows/:id/runs/:runId/nodes/:nodeId/continue', async (c) => {
     const workflowId = c.req.param('id');
     const runId = c.req.param('runId');
     const nodeId = c.req.param('nodeId');
@@ -3118,6 +3566,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     if (!doc) {
       return c.json({ error: `Workflow not found: ${workflowId}` }, 404);
     }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      includedNodeIds?: string[];
+    };
+    const rawIncluded = Array.isArray(body.includedNodeIds)
+      ? body.includedNodeIds.filter((id): id is string => typeof id === 'string')
+      : undefined;
+    const explicitIncluded =
+      rawIncluded !== undefined ? normalizeIncludedNodeIds(doc, rawIncluded) : undefined;
     const current = engine.getNodeState(workflowId, nodeId, run.id);
     if (current?.status === 'running') {
       return c.json({ error: 'Node is currently running' }, 409);
@@ -3132,9 +3588,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       });
     }
     const scopedIncluded =
-      run.includedNodeIds && run.includedNodeIds.includes(nodeId)
+      explicitIncluded ??
+      (run.includedNodeIds && run.includedNodeIds.includes(nodeId)
         ? run.includedNodeIds
-        : undefined;
+        : undefined);
     void engine
       .continueFromNode(doc, nodeId, {
         runId: run.id,
@@ -3172,7 +3629,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       input?: string;
       targetTreeNode?: TreeFollowUpTarget;
       continueOnSuccess?: boolean;
+      includedNodeIds?: string[];
     };
+    const rawIncluded = Array.isArray(body.includedNodeIds)
+      ? body.includedNodeIds.filter((id): id is string => typeof id === 'string')
+      : undefined;
+    const explicitIncluded =
+      rawIncluded !== undefined ? normalizeIncludedNodeIds(doc, rawIncluded) : undefined;
     const input = typeof body.input === 'string' ? body.input.trim() : '';
     if (!input) {
       return c.json({ error: 'Follow-up input is required' }, 400);
@@ -3207,9 +3670,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     }
 
     const scopedIncluded =
-      run.includedNodeIds && run.includedNodeIds.includes(nodeId)
+      explicitIncluded ??
+      (run.includedNodeIds && run.includedNodeIds.includes(nodeId)
         ? run.includedNodeIds
-        : undefined;
+        : undefined);
     void engine
       .followUpNode(doc, nodeId, input, {
         runId: run.id,
@@ -3230,6 +3694,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   app.get('/api/workflows/:id/runs/:runId/inspect', async (c) => {
     const workflowId = c.req.param('id');
     const runId = c.req.param('runId');
+    const supervisorId = c.req.query('supervisorId')?.trim() || undefined;
     const run = getOrLoadRun(workflowId, runId);
     if (!run) {
       return c.json({ error: `Run not found: ${runId}` }, 404);
@@ -3243,8 +3708,26 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     const toolsById = new Map(allTools.map((t) => [t.manifest.id, t.manifest]));
     const liveStates = { ...run.states, ...engine.getWorkflowStates(workflowId, runId) };
     const effectiveInputs = resolveWorkflowInputs(doc, run.inputs);
+    const selectedSupervisor = supervisors.getSession(workflowId, runId, supervisorId);
+    const allSupervisorSessions = supervisors.listSessions(workflowId, runId);
+    const scopeNodeIds =
+      supervisorId && selectedSupervisor?.scopeNodeIds?.length
+        ? supervisors.getEffectiveScopeNodeIds(workflowId, runId, selectedSupervisor.id) ??
+          selectedSupervisor.scopeNodeIds
+        : undefined;
+    const scopeSet = scopeNodeIds ? new Set(scopeNodeIds) : undefined;
+    const contextNodeIds =
+      supervisorId && selectedSupervisor?.contextNodeIds?.length
+        ? selectedSupervisor.contextNodeIds.filter((id) => !scopeSet?.has(id))
+        : undefined;
+    const contextSet = contextNodeIds ? new Set(contextNodeIds) : undefined;
+    const visibleDocNodes = scopeSet
+      ? doc.nodes.filter(
+          (n) => n.kind === 'root' || scopeSet.has(n.id) || Boolean(contextSet?.has(n.id))
+        )
+      : doc.nodes;
 
-    const nodes = doc.nodes.map((node) => {
+    const nodes = visibleDocNodes.map((node) => {
       const manifest = node.toolId ? toolsById.get(node.toolId) : undefined;
       const st = liveStates[node.id];
       const resolvedContext =
@@ -3292,6 +3775,18 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         resolvedTitle: st?.resolvedTitle,
         pauseAfter: Boolean(node.pauseAfter),
         manualOnly: Boolean(node.manualOnly),
+        ...(scopeSet
+          ? {
+              supervisorRole:
+                node.kind === 'root'
+                  ? 'root'
+                  : scopeSet.has(node.id)
+                    ? 'scope'
+                    : contextSet?.has(node.id)
+                      ? 'context'
+                      : undefined,
+            }
+          : {}),
         ...(manifest
           ? {
               toolName: manifest.name,
@@ -3331,13 +3826,19 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       run: {
         id: run.id,
         name: run.name,
-        status: computeRunStatus(doc, liveStates, run.includedNodeIds),
+        status: computeRunStatus(doc, liveStates, scopeNodeIds ?? run.includedNodeIds),
         inputs: run.inputs,
         ...(run.includedNodeIds?.length ? { includedNodeIds: run.includedNodeIds } : {}),
+        ...(selectedSupervisor?.anchorNodeId
+          ? { anchorNodeId: selectedSupervisor.anchorNodeId }
+          : {}),
+        ...(scopeNodeIds?.length ? { scopeNodeIds } : {}),
+        ...(contextNodeIds?.length ? { contextNodeIds } : {}),
         startedAt: run.startedAt,
         updatedAt: run.updatedAt,
         ...(run.endedAt ? { endedAt: run.endedAt } : {}),
-        supervisor: run.supervisor || null,
+        supervisor: selectedSupervisor || null,
+        ...(allSupervisorSessions.length > 0 ? { supervisors: allSupervisorSessions } : {}),
       },
       nodes,
     });
@@ -3385,16 +3886,25 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   app.get('/api/workflows/:id/runs/:runId/supervisor', (c) => {
     const workflowId = c.req.param('id');
     const runId = c.req.param('runId');
+    const supervisorId = c.req.query('supervisorId')?.trim() || undefined;
     const run = getOrLoadRun(workflowId, runId);
     if (!run) {
       return c.json({ error: `Run not found: ${runId}` }, 404);
     }
     const limitParam = Number.parseInt(c.req.query('limit') || '500', 10);
     const limit = Number.isFinite(limitParam) && limitParam > 0 ? Math.min(2000, limitParam) : 500;
+    const state = supervisors.getSession(workflowId, runId, supervisorId) || null;
+    const resolvedId = state?.id || supervisorId;
+    const sessions = supervisors.listSessions(workflowId, runId);
+    const activeSupervisorIds = supervisors.getActiveSupervisorIds(workflowId, runId);
     return c.json({
-      state: run.supervisor || null,
-      active: supervisors.isRunning(workflowId, runId),
-      events: supervisors.listEvents(workflowId, runId, limit),
+      state,
+      active: resolvedId
+        ? supervisors.isRunning(workflowId, runId, resolvedId)
+        : activeSupervisorIds.length > 0,
+      events: supervisors.listEvents(workflowId, runId, limit, resolvedId),
+      sessions,
+      activeSupervisorIds,
     });
   });
 
@@ -3409,11 +3919,67 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     if (!run) {
       return c.json({ error: `Run not found: ${runId}` }, 404);
     }
+    const runDoc = getRunDoc(run, doc) || doc;
     const body = (await c.req.json().catch(() => ({}))) as Partial<SupervisorConfig> & {
+      supervisorId?: string;
+      fresh?: boolean;
       resetBudget?: boolean;
+      targetNodeIds?: string[];
     };
+    const validToolIds = new Set(
+      runDoc.nodes.filter((n) => n.kind === 'tool').map((n) => n.id)
+    );
+    const anchorNodeId =
+      typeof body.anchorNodeId === 'string' &&
+      runDoc.nodes.some((n) => n.id === body.anchorNodeId)
+        ? body.anchorNodeId
+        : undefined;
+    const explicitScope = Array.isArray(body.scopeNodeIds)
+      ? body.scopeNodeIds.filter((id): id is string => typeof id === 'string' && validToolIds.has(id))
+      : undefined;
+    const targetNodeIds = Array.isArray(body.targetNodeIds)
+      ? body.targetNodeIds.filter((id): id is string => typeof id === 'string' && validToolIds.has(id))
+      : undefined;
+
+    let effectiveScope: string[] | undefined;
+    let effectiveContext: string[] | undefined;
+    if (anchorNodeId) {
+      const liveStates = { ...run.states, ...engine.getWorkflowStates(workflowId, run.id) };
+      const activeNodeIds = new Set(
+        Object.entries(liveStates)
+          .filter(([, st]) => st && st.status !== 'idle')
+          .map(([nid]) => nid)
+      );
+      const anchored = resolveNodeAnchoredSupervisorScope(runDoc, anchorNodeId, {
+        ...(explicitScope && explicitScope.length > 0
+          ? { includedNodeIds: explicitScope }
+          : { activeNodeIds }),
+      });
+      effectiveScope = anchored.scopeNodeIds;
+      effectiveContext = anchored.contextNodeIds.length > 0 ? anchored.contextNodeIds : undefined;
+    } else if (explicitScope && explicitScope.length > 0) {
+      effectiveScope = explicitScope;
+    } else if (body.fresh) {
+      effectiveScope = run.includedNodeIds ?? resolveDefaultAutoExecutionScope(runDoc, 'root');
+    }
+
+    const label =
+      effectiveScope || body.label || anchorNodeId
+        ? deriveSupervisorScopeLabel(
+            runDoc,
+            effectiveScope,
+            targetNodeIds || (anchorNodeId && anchorNodeId !== 'root' ? [anchorNodeId] : undefined),
+            body.label
+          )
+        : undefined;
     try {
       const state = await supervisors.start(workflowId, runId, body, {
+        ...(body.supervisorId ? { supervisorId: body.supervisorId } : {}),
+        ...(body.fresh ? { fresh: true } : {}),
+        ...(anchorNodeId ? { anchorNodeId } : {}),
+        ...(effectiveScope ? { scopeNodeIds: effectiveScope } : {}),
+        ...(effectiveContext ? { contextNodeIds: effectiveContext } : {}),
+        ...(label ? { label } : {}),
         resetBudget: Boolean(body.resetBudget),
         initialTrigger: {
           id: createId('trg'),
@@ -3421,10 +3987,17 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           timestamp: new Date().toISOString(),
           summary: body.goal?.trim()
             ? `人工派驻监工接管 · 目标：${body.goal.trim()}`
-            : '人工派驻监工接管当前轮次',
+            : label && label !== '全流程'
+              ? `人工派驻监工接管「${label}」`
+              : '人工派驻监工接管当前轮次',
         },
       });
-      return c.json({ ok: true, state });
+      return c.json({
+        ok: true,
+        state,
+        sessions: supervisors.listSessions(workflowId, runId),
+        activeSupervisorIds: supervisors.getActiveSupervisorIds(workflowId, runId),
+      });
     } catch (err) {
       return c.json(
         { error: err instanceof Error ? err.message : String(err) },
@@ -3440,8 +4013,23 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     if (!run) {
       return c.json({ error: `Run not found: ${runId}` }, 404);
     }
-    await supervisors.stop(workflowId, runId, { nextStatus: 'paused' });
-    return c.json({ ok: true, state: run.supervisor || null });
+    const body = (await c.req.json().catch(() => ({}))) as {
+      supervisorId?: string;
+      all?: boolean;
+    };
+    const supervisorId = body.supervisorId || c.req.query('supervisorId')?.trim() || undefined;
+    await supervisors.stop(workflowId, runId, {
+      ...(supervisorId ? { supervisorId } : {}),
+      ...(body.all ? { all: true } : {}),
+      nextStatus: 'paused',
+    });
+    const state = supervisors.getSession(workflowId, runId, supervisorId) || null;
+    return c.json({
+      ok: true,
+      state,
+      sessions: supervisors.listSessions(workflowId, runId),
+      activeSupervisorIds: supervisors.getActiveSupervisorIds(workflowId, runId),
+    });
   });
 
   app.post('/api/workflows/:id/runs/:runId/supervisor/guidance', async (c) => {
@@ -3451,10 +4039,23 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     if (!run) {
       return c.json({ error: `Run not found: ${runId}` }, 404);
     }
-    const body = (await c.req.json().catch(() => ({}))) as { message?: string };
+    const body = (await c.req.json().catch(() => ({}))) as {
+      message?: string;
+      supervisorId?: string;
+    };
     try {
-      const result = await supervisors.sendGuidance(workflowId, runId, body.message || '');
-      return c.json({ ok: true, ...result });
+      const result = await supervisors.sendGuidance(
+        workflowId,
+        runId,
+        body.message || '',
+        body.supervisorId
+      );
+      return c.json({
+        ok: true,
+        ...result,
+        sessions: supervisors.listSessions(workflowId, runId),
+        activeSupervisorIds: supervisors.getActiveSupervisorIds(workflowId, runId),
+      });
     } catch (err) {
       return c.json(
         { error: err instanceof Error ? err.message : String(err) },
@@ -3466,16 +4067,19 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   app.get('/api/workflows/:id/runs/:runId/supervisor/next-trigger', async (c) => {
     const workflowId = c.req.param('id');
     const runId = c.req.param('runId');
+    const supervisorId = c.req.query('supervisorId')?.trim() || undefined;
     const waitMsParam = Number.parseInt(c.req.query('waitMs') || '25000', 10);
     const waitMs = Number.isFinite(waitMsParam) ? waitMsParam : 25000;
-    const res = await supervisors.waitForNextTriggers(workflowId, runId, waitMs);
+    const res = await supervisors.waitForNextTriggers(workflowId, runId, waitMs, supervisorId);
     return c.json(res);
   });
 
   app.post('/api/workflows/:id/runs/:runId/supervisor/events', async (c) => {
     const workflowId = c.req.param('id');
     const runId = c.req.param('runId');
+    const querySupId = c.req.query('supervisorId')?.trim() || undefined;
     const body = (await c.req.json().catch(() => ({}))) as {
+      supervisorId?: string;
       status?: SupervisorStatus;
       interventions?: number;
       incrementInterventions?: boolean;
@@ -3493,7 +4097,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       };
     };
     try {
-      const result = supervisors.applyReport(workflowId, runId, body);
+      const result = supervisors.applyReport(workflowId, runId, body, querySupId || body.supervisorId);
       return c.json({ ok: true, ...result });
     } catch (err) {
       return c.json(

@@ -6,6 +6,11 @@ import {
   resolveDefaultAutoExecutionScope,
 } from './execution-scope.js';
 import { createId, normalizeWorkflowNote, resolveWorkflowInputs } from './workflow-store.js';
+import {
+  getRunSupervisors,
+  isSupervisorStatusLive,
+  selectPrimarySupervisor,
+} from './supervisor-store.js';
 import type {
   NodeRuntimeState,
   RunStatus,
@@ -170,6 +175,7 @@ export function createWorkflowRunSnapshot(doc: WorkflowDocument): WorkflowRunSna
       params: clonedParams,
       ...(node.pauseAfter ? { pauseAfter: true } : {}),
       ...(node.manualOnly ? { manualOnly: true } : {}),
+      ...(node.supervisor ? { supervisor: deepClone(node.supervisor) } : {}),
       createdAt: node.createdAt,
     };
   });
@@ -221,6 +227,10 @@ export function resolveRunWorkflowDocument(
 
 export function toRunSummary(run: WorkflowRun): WorkflowRunSummary {
   const cleanableCount = countCleanableStates(run.states);
+  const sessions = getRunSupervisors(run);
+  const primarySupervisor = selectPrimarySupervisor(sessions);
+  const activeSupervisorCount = sessions.filter((s) => isSupervisorStatusLive(s.status)).length;
+  const totalInterventions = sessions.reduce((sum, s) => sum + (s.interventions || 0), 0);
   return {
     id: run.id,
     workflowId: run.workflowId,
@@ -234,10 +244,9 @@ export function toRunSummary(run: WorkflowRun): WorkflowRunSummary {
       ? { includedNodeIds: run.includedNodeIds }
       : {}),
     ...(cleanableCount > 0 ? { cleanableCount } : {}),
-    ...(run.supervisor?.status ? { supervisorStatus: run.supervisor.status } : {}),
-    ...(run.supervisor && run.supervisor.interventions > 0
-      ? { supervisorInterventions: run.supervisor.interventions }
-      : {}),
+    ...(primarySupervisor?.status ? { supervisorStatus: primarySupervisor.status } : {}),
+    ...(totalInterventions > 0 ? { supervisorInterventions: totalInterventions } : {}),
+    ...(activeSupervisorCount > 0 ? { activeSupervisorCount } : {}),
     createdAt: run.createdAt,
     updatedAt: run.updatedAt,
     startedAt: run.startedAt,
@@ -356,26 +365,29 @@ export class RunStore {
           ? 'stopped'
           : parsed.status;
 
-      let nextSupervisor = parsed.supervisor;
-      if (
-        options.normalizeDeadActive &&
-        nextSupervisor &&
-        (nextSupervisor.status === 'watching' ||
-          nextSupervisor.status === 'diagnosing' ||
-          nextSupervisor.status === 'acting')
-      ) {
-        nextSupervisor = {
-          ...nextSupervisor,
-          status: 'stopped',
-          activeNodeId: undefined,
-          endedAt: nextSupervisor.endedAt || new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        };
-      }
+      const rawSupervisors = getRunSupervisors(parsed);
+      const nextSupervisors =
+        rawSupervisors.length > 0
+          ? rawSupervisors.map((sup) => {
+              if (options.normalizeDeadActive && isSupervisorStatusLive(sup.status)) {
+                return {
+                  ...sup,
+                  status: 'stopped' as const,
+                  pid: undefined,
+                  activeNodeId: undefined,
+                  endedAt: sup.endedAt || new Date().toISOString(),
+                  updatedAt: new Date().toISOString(),
+                };
+              }
+              return sup;
+            })
+          : undefined;
+      const nextSupervisor = nextSupervisors ? selectPrimarySupervisor(nextSupervisors) : undefined;
 
       return {
         ...parsed,
         ...(nextSupervisor ? { supervisor: nextSupervisor } : {}),
+        ...(nextSupervisors ? { supervisors: nextSupervisors } : {}),
         status: nextStatus,
         states: hydratedStates,
       };
