@@ -623,6 +623,11 @@ export class ExecutionEngine extends EventEmitter {
     );
   }
 
+  clearNodeState(workflowId: string, nodeId: string, runId?: string): void {
+    const normalized = normalizeRunId(runId);
+    this.states.delete(stateKey(workflowId, normalized, nodeId));
+  }
+
   clearRunStates(workflowId: string, runId?: string): void {
     const normalized = normalizeRunId(runId);
     const prefix = `${workflowId}:${normalized}:`;

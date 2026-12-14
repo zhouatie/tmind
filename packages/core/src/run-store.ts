@@ -1,12 +1,15 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { ensureDir, getRunsDir } from './paths.js';
-import { createId, resolveWorkflowInputs } from './workflow-store.js';
+import { createId, normalizeWorkflowNote, resolveWorkflowInputs } from './workflow-store.js';
 import type {
   NodeRuntimeState,
   RunStatus,
+  ToolParamField,
   WorkflowDocument,
+  WorkflowNode,
   WorkflowRun,
+  WorkflowRunSnapshot,
   WorkflowRunSummary,
 } from './types.js';
 
@@ -125,6 +128,78 @@ export function countCleanableStates(
     }
   }
   return count;
+}
+
+function deepClone<T>(value: T): T {
+  try {
+    return structuredClone(value);
+  } catch {
+    return JSON.parse(JSON.stringify(value)) as T;
+  }
+}
+
+export function createWorkflowRunSnapshot(doc: WorkflowDocument): WorkflowRunSnapshot {
+  const normalizedNote = normalizeWorkflowNote(doc.note);
+  const clonedNodes: WorkflowNode[] = doc.nodes.map((node) => {
+    const clonedParams =
+      node.params && typeof node.params === 'object' && !Array.isArray(node.params)
+        ? deepClone(node.params)
+        : {};
+    return {
+      id: node.id,
+      parentId: node.parentId,
+      kind: node.kind,
+      ...(node.toolId ? { toolId: node.toolId } : {}),
+      title: node.title,
+      params: clonedParams,
+      ...(node.pauseAfter ? { pauseAfter: true } : {}),
+      createdAt: node.createdAt,
+    };
+  });
+  const clonedInputs: ToolParamField[] | undefined =
+    Array.isArray(doc.inputs) && doc.inputs.length > 0 ? deepClone(doc.inputs) : undefined;
+
+  return {
+    name: doc.name,
+    ...(normalizedNote ? { note: normalizedNote } : {}),
+    ...(clonedInputs ? { inputs: clonedInputs } : {}),
+    nodes: clonedNodes,
+  };
+}
+
+export function ensureRunSnapshot(
+  run: WorkflowRun,
+  blueprintDoc: WorkflowDocument
+): WorkflowRunSnapshot {
+  if (run.snapshot && Array.isArray(run.snapshot.nodes)) {
+    return run.snapshot;
+  }
+  const snapshot = createWorkflowRunSnapshot(blueprintDoc);
+  run.snapshot = snapshot;
+  return snapshot;
+}
+
+export function resolveRunWorkflowDocument(
+  run: WorkflowRun | undefined,
+  blueprintDoc?: WorkflowDocument
+): WorkflowDocument | undefined {
+  if (!run) {
+    return blueprintDoc;
+  }
+  if (run.snapshot && Array.isArray(run.snapshot.nodes)) {
+    return {
+      version: 1,
+      id: run.workflowId,
+      name: run.snapshot.name || blueprintDoc?.name || run.name,
+      ...(run.snapshot.note !== undefined ? { note: run.snapshot.note } : {}),
+      updatedAt: run.updatedAt,
+      ...(run.snapshot.inputs && run.snapshot.inputs.length > 0
+        ? { inputs: run.snapshot.inputs }
+        : {}),
+      nodes: run.snapshot.nodes,
+    };
+  }
+  return blueprintDoc;
 }
 
 export function toRunSummary(run: WorkflowRun): WorkflowRunSummary {
@@ -253,8 +328,9 @@ export class RunStore {
         hydratedStates[nodeId] = next;
       }
 
+      const effectiveDoc = resolveRunWorkflowDocument(parsed, options.doc);
       const nextStatus = mutated
-        ? computeRunStatus(options.doc, hydratedStates)
+        ? computeRunStatus(effectiveDoc, hydratedStates)
         : options.normalizeDeadActive &&
             (parsed.status === 'running' || parsed.status === 'ready')
           ? 'stopped'
@@ -324,6 +400,7 @@ export class RunStore {
       ...(Object.keys(cleanedOverrides).length > 0
         ? { paramOverridesByNode: cleanedOverrides }
         : {}),
+      snapshot: createWorkflowRunSnapshot(doc),
       createdAt: now,
       updatedAt: now,
       startedAt: now,

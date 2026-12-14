@@ -9,8 +9,11 @@ import {
   ToolRegistry,
   WorkflowStore,
   createEmptyWorkflow,
+  createWorkflowRunSnapshot,
+  ensureRunSnapshot,
   hasAncestorUsingInputs,
   renderTemplate,
+  resolveRunWorkflowDocument,
   sanitizeParameterizedBlueprintNodes,
 } from '../dist/index.js';
 
@@ -902,5 +905,68 @@ test('child node inherits persisted parent outputFile and output after engine re
     assert.equal(childRes.status, 'success');
     assert.match(childRes.output, /冒烟1/);
     assert.match(childRes.output, /n_parent\.out/);
+  });
+});
+
+test('RunStore captures isolated pipeline snapshot and resolves run document independently from blueprint', async () => {
+  await withTempHome(async () => {
+    const wfStore = new WorkflowStore();
+    const runStore = new RunStore();
+
+    const doc = createEmptyWorkflow('Snapshot Isolation');
+    doc.note = 'Blueprint note';
+    doc.inputs = [{ key: 'env', label: '环境', type: 'text', default: 'staging' }];
+    doc.nodes.push({
+      id: 'n_1',
+      parentId: 'root',
+      kind: 'tool',
+      toolId: 'step-a',
+      title: 'Step A',
+      params: { flag: 'v1', nested: { retries: 1 } },
+      resolvedTitle: 'Blueprint runtime title',
+      resolvedContext: { cwd: '/tmp/blueprint-only' },
+      createdAt: new Date().toISOString(),
+    });
+    wfStore.save(doc);
+
+    const run = runStore.create(doc, { name: 'Round 1' });
+    assert.ok(run.snapshot);
+    assert.equal(run.snapshot.note, 'Blueprint note');
+    assert.equal(run.snapshot.nodes.length, 2);
+    const snapNode = run.snapshot.nodes.find((n) => n.id === 'n_1');
+    assert.deepEqual(snapNode?.params, { flag: 'v1', nested: { retries: 1 } });
+    // Blueprint-only runtime fields are stripped from run snapshots
+    assert.equal(snapNode?.resolvedTitle, undefined);
+    assert.equal(snapNode?.resolvedContext, undefined);
+
+    // Mutate blueprint in-memory and on-disk -> run snapshot must remain untouched
+    doc.nodes[1].params.flag = 'v2-blueprint';
+    doc.nodes[1].params.nested.retries = 9;
+    doc.note = 'Updated blueprint note';
+    wfStore.save(doc);
+
+    const reloadedRun = runStore.load(doc.id, run.id);
+    assert.equal(reloadedRun?.snapshot?.note, 'Blueprint note');
+    assert.deepEqual(reloadedRun?.snapshot?.nodes.find((n) => n.id === 'n_1')?.params, {
+      flag: 'v1',
+      nested: { retries: 1 },
+    });
+
+    const resolvedDoc = resolveRunWorkflowDocument(reloadedRun, doc);
+    assert.equal(resolvedDoc?.note, 'Blueprint note');
+    assert.equal(resolvedDoc?.nodes.find((n) => n.id === 'n_1')?.params.flag, 'v1');
+
+    // Legacy run without snapshot falls back to blueprint for reads and lazily clones on ensureRunSnapshot
+    const legacyRun = {
+      ...reloadedRun,
+      snapshot: undefined,
+    };
+    const fallbackDoc = resolveRunWorkflowDocument(legacyRun, doc);
+    assert.equal(fallbackDoc?.nodes.find((n) => n.id === 'n_1')?.params.flag, 'v2-blueprint');
+
+    const materialized = ensureRunSnapshot(legacyRun, doc);
+    materialized.nodes.find((n) => n.id === 'n_1').params.flag = 'legacy-custom';
+    assert.equal(doc.nodes[1].params.flag, 'v2-blueprint');
+    assert.equal(createWorkflowRunSnapshot(doc).nodes[1].params.flag, 'v2-blueprint');
   });
 });

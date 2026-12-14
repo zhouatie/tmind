@@ -152,6 +152,13 @@ import {
   writeSystemClipboard,
   type NodeClipboardEnvelope,
 } from './clipboard';
+import {
+  decodeMemoScopeKey,
+  encodeMemoScopeKey,
+  getCollapsedScopeKey,
+  getEffectiveRunNodeParams,
+  resolveDisplayedWorkflow,
+} from './run-snapshot';
 
 const nodeTypes = {
   mindNode: MindNode,
@@ -254,7 +261,8 @@ const WorkspaceCanvas: React.FC = () => {
     onConfirmForce?: () => Promise<void>;
     onSkipCleanup?: () => Promise<void>;
   } | null>(null);
-  const [showInputsModal, setShowInputsModal] = useState(false);
+  const [inputsModalScope, setInputsModalScope] = useState<'current' | 'blueprint' | null>(null);
+  const showInputsModal = inputsModalScope !== null;
   const [showMemoDrawer, setShowMemoDrawer] = useState(false);
   const [showSupervisorDrawer, setShowSupervisorDrawer] = useState(false);
   const [supervisorState, setSupervisorState] = useState<SupervisorRuntimeState | null>(null);
@@ -387,14 +395,19 @@ const WorkspaceCanvas: React.FC = () => {
     );
   }, []);
 
+  const displayWorkflow = useMemo(
+    () => resolveDisplayedWorkflow(activeWorkflow, activeRunId, activeRun),
+    [activeWorkflow, activeRunId, activeRun]
+  );
+
   const states = useMemo<Record<string, NodeRuntimeState>>(
     () => (activeRunId ? activeRun?.states || {} : blueprintStates),
     [activeRunId, activeRun, blueprintStates]
   );
 
   const primaryActiveNodeId = useMemo(
-    () => findPrimaryActiveNodeId(activeWorkflow, states),
-    [activeWorkflow, states]
+    () => findPrimaryActiveNodeId(displayWorkflow, states),
+    [displayWorkflow, states]
   );
   primaryActiveNodeIdRef.current = primaryActiveNodeId;
 
@@ -509,35 +522,39 @@ const WorkspaceCanvas: React.FC = () => {
     [applySmartViewport]
   );
 
-  const syncWorkflowCollapsedState = useCallback((doc: WorkflowDocument | null) => {
-    if (!doc) {
-      collapsedWorkflowIdRef.current = null;
-      collapsedNodeIdsRef.current = new Set();
-      setCollapsedNodeIds((prev) => (prev.size === 0 ? prev : new Set()));
-      return;
-    }
-    const isWorkflowSwitch = collapsedWorkflowIdRef.current !== doc.id;
-    collapsedWorkflowIdRef.current = doc.id;
-    const base = isWorkflowSwitch
-      ? readCollapsedNodesPreference(doc.id)
-      : collapsedNodeIdsRef.current;
-    const { next, changed } = pruneCollapsedNodeIds(doc, base);
-    if (isWorkflowSwitch || changed) {
-      collapsedNodeIdsRef.current = next;
-      setCollapsedNodeIds(next);
-      if (changed) {
-        writeCollapsedNodesPreference(doc.id, next);
+  const syncWorkflowCollapsedState = useCallback(
+    (doc: WorkflowDocument | null, runId: string | null = activeRunIdRef.current) => {
+      if (!doc) {
+        collapsedWorkflowIdRef.current = null;
+        collapsedNodeIdsRef.current = new Set();
+        setCollapsedNodeIds((prev) => (prev.size === 0 ? prev : new Set()));
+        return;
       }
-    }
-  }, []);
+      const scopeKey = getCollapsedScopeKey(doc.id, runId);
+      const isScopeSwitch = collapsedWorkflowIdRef.current !== scopeKey;
+      collapsedWorkflowIdRef.current = scopeKey;
+      const base = isScopeSwitch
+        ? readCollapsedNodesPreference(scopeKey)
+        : collapsedNodeIdsRef.current;
+      const { next, changed } = pruneCollapsedNodeIds(doc, base);
+      if (isScopeSwitch || changed) {
+        collapsedNodeIdsRef.current = next;
+        setCollapsedNodeIds(next);
+        if (changed) {
+          writeCollapsedNodesPreference(scopeKey, next);
+        }
+      }
+    },
+    []
+  );
 
   const applyWorkflowLayoutDirection = useCallback(
-    (doc: WorkflowDocument) => {
+    (doc: WorkflowDocument, runId: string | null = null) => {
       const nextDir = resolveWorkflowLayoutDirection(doc);
       measuredByIdRef.current.clear();
       layoutDirectionRef.current = nextDir;
       setLayoutDirection(nextDir);
-      syncWorkflowCollapsedState(doc);
+      syncWorkflowCollapsedState(doc, runId);
     },
     [syncWorkflowCollapsedState]
   );
@@ -621,7 +638,13 @@ const WorkspaceCanvas: React.FC = () => {
   const loadWorkflowById = useCallback(
     async (id: string, options: { autoSelectActiveRun?: boolean } = {}) => {
       const res = await api.getWorkflow(id);
-      applyWorkflowLayoutDirection(res.workflow);
+      const isBackgroundRefreshWhileInRun =
+        !options.autoSelectActiveRun &&
+        activeWorkflowIdRef.current === res.workflow.id &&
+        Boolean(activeRunIdRef.current);
+      if (!isBackgroundRefreshWhileInRun) {
+        applyWorkflowLayoutDirection(res.workflow, options.autoSelectActiveRun ? null : activeRunIdRef.current);
+      }
       setActiveWorkflow(res.workflow);
       setWorkflows((prev) =>
         prev.map((w) => (w.id === res.workflow.id ? res.workflow : w))
@@ -669,7 +692,7 @@ const WorkspaceCanvas: React.FC = () => {
       setPendingTool(null);
       setEditingNode(null);
       setShowSaveModal(false);
-      setShowInputsModal(false);
+      setInputsModalScope(null);
       setShowStartRunModal(false);
       lastVisitedChildByParentRef.current.clear();
       measuredByIdRef.current.clear();
@@ -827,6 +850,9 @@ const WorkspaceCanvas: React.FC = () => {
             const payload = msg.payload as {
               workflowId: string;
               run: WorkflowRunSummary;
+              snapshotUpdated?: boolean;
+              noteOnly?: boolean;
+              note?: string;
             };
             const wf = workflowsRef.current.find((w) => w.id === payload.workflowId);
             if (wf) {
@@ -844,18 +870,37 @@ const WorkspaceCanvas: React.FC = () => {
               );
             });
             if (payload.run.id === activeRunIdRef.current) {
-              setActiveRun((prev) =>
-                prev && prev.id === payload.run.id
-                  ? {
-                      ...prev,
-                      status: payload.run.status,
-                      name: payload.run.name,
-                      updatedAt: payload.run.updatedAt,
-                      endedAt: payload.run.endedAt,
-                      archivedAt: payload.run.archivedAt,
-                    }
-                  : prev
-              );
+              if (payload.snapshotUpdated && !payload.noteOnly) {
+                void loadRunDetail(payload.workflowId, payload.run.id);
+              } else {
+                const normalizedIncomingNote =
+                  payload.note !== undefined
+                    ? normalizeMemoText(payload.note) || undefined
+                    : undefined;
+                setActiveRun((prev) =>
+                  prev && prev.id === payload.run.id
+                    ? {
+                        ...prev,
+                        status: payload.run.status,
+                        name: payload.run.name,
+                        updatedAt: payload.run.updatedAt,
+                        endedAt: payload.run.endedAt,
+                        archivedAt: payload.run.archivedAt,
+                        paramOverridesByNode: payload.run.paramOverridesByNode,
+                        ...(payload.noteOnly && prev.snapshot
+                          ? {
+                              snapshot: {
+                                ...prev.snapshot,
+                                ...(normalizedIncomingNote
+                                  ? { note: normalizedIncomingNote }
+                                  : { note: undefined }),
+                              },
+                            }
+                          : {}),
+                      }
+                    : prev
+                );
+              }
             }
           } else if (msg.type === 'runs:updated') {
             const payload = msg.payload as {
@@ -988,16 +1033,16 @@ const WorkspaceCanvas: React.FC = () => {
       if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
       ws?.close();
     };
-  }, [loadGlobalRuns, loadTools, loadWorkflowById, syncWorkflowsAfterChange]);
+  }, [loadGlobalRuns, loadRunDetail, loadTools, loadWorkflowById, syncWorkflowsAfterChange]);
 
-  // Prune stale selected & collapsed node IDs whenever the workflow node list updates
+  // Prune stale selected & collapsed node IDs whenever the displayed workflow node list updates
   useEffect(() => {
-    syncWorkflowCollapsedState(activeWorkflow);
-    if (!activeWorkflow) {
+    syncWorkflowCollapsedState(displayWorkflow, activeRunId);
+    if (!displayWorkflow) {
       setSelectedNodeIds((prev) => (prev.size === 0 ? prev : new Set()));
       return;
     }
-    const existingIds = new Set(activeWorkflow.nodes.map((n) => n.id));
+    const existingIds = new Set(displayWorkflow.nodes.map((n) => n.id));
     setSelectedNodeIds((prev) => {
       let changed = false;
       const next = new Set<string>();
@@ -1010,12 +1055,12 @@ const WorkspaceCanvas: React.FC = () => {
       }
       return changed ? next : prev;
     });
-  }, [activeWorkflow, syncWorkflowCollapsedState]);
+  }, [displayWorkflow, activeRunId, syncWorkflowCollapsedState]);
 
   const handleToggleCollapseNode = useCallback(
     (nodeId: string) => {
-      if (!activeWorkflow) return;
-      const hasChild = activeWorkflow.nodes.some((n) => n.parentId === nodeId);
+      if (!displayWorkflow) return;
+      const hasChild = displayWorkflow.nodes.some((n) => n.parentId === nodeId);
       if (!hasChild) return;
 
       const currentFlowNode = graphNodesRef.current.find((n) => n.id === nodeId);
@@ -1031,10 +1076,13 @@ const WorkspaceCanvas: React.FC = () => {
       const nextCollapsed = toggleNodeCollapsed(collapsedNodeIdsRef.current, nodeId);
       collapsedNodeIdsRef.current = nextCollapsed;
       setCollapsedNodeIds(nextCollapsed);
-      writeCollapsedNodesPreference(activeWorkflow.id, nextCollapsed);
+      writeCollapsedNodesPreference(
+        getCollapsedScopeKey(displayWorkflow.id, activeRunIdRef.current),
+        nextCollapsed
+      );
 
       if (!wasCollapsed) {
-        const hiddenIds = getDescendantNodeIds(activeWorkflow, nodeId);
+        const hiddenIds = getDescendantNodeIds(displayWorkflow, nodeId);
         if (hiddenIds.size > 0) {
           setSelectedNodeIds((prev) => {
             let changed = false;
@@ -1057,7 +1105,7 @@ const WorkspaceCanvas: React.FC = () => {
         }
       }
     },
-    [activeWorkflow]
+    [displayWorkflow]
   );
 
   const expandParentBranch = useCallback((doc: WorkflowDocument, parentId: string) => {
@@ -1065,24 +1113,30 @@ const WorkspaceCanvas: React.FC = () => {
     if (!changed) return;
     collapsedNodeIdsRef.current = next;
     setCollapsedNodeIds(next);
-    writeCollapsedNodesPreference(doc.id, next);
+    writeCollapsedNodesPreference(
+      getCollapsedScopeKey(doc.id, activeRunIdRef.current),
+      next
+    );
   }, []);
 
   const expandAncestorsForNode = useCallback(
     (nodeId: string): boolean => {
-      if (!activeWorkflow) return false;
+      if (!displayWorkflow) return false;
       const { next, changed } = expandAncestorsOfNode(
-        activeWorkflow,
+        displayWorkflow,
         collapsedNodeIdsRef.current,
         nodeId
       );
       if (!changed) return false;
       collapsedNodeIdsRef.current = next;
       setCollapsedNodeIds(next);
-      writeCollapsedNodesPreference(activeWorkflow.id, next);
+      writeCollapsedNodesPreference(
+        getCollapsedScopeKey(displayWorkflow.id, activeRunIdRef.current),
+        next
+      );
       return true;
     },
-    [activeWorkflow]
+    [displayWorkflow]
   );
 
   const handleOpenMenu = useCallback(
@@ -1225,20 +1279,25 @@ const WorkspaceCanvas: React.FC = () => {
     [loadGlobalRuns]
   );
 
+  const blueprintRequiredInputs = useMemo(
+    () => analyzeWorkflowRequiredInputs(activeWorkflow, toolsById, blueprintStates, false),
+    [activeWorkflow, toolsById, blueprintStates]
+  );
+
   const requiredInputs = useMemo(
-    () => analyzeWorkflowRequiredInputs(activeWorkflow, toolsById, states, Boolean(activeRunId)),
-    [activeWorkflow, toolsById, states, activeRunId]
+    () => analyzeWorkflowRequiredInputs(displayWorkflow, toolsById, states, Boolean(activeRunId)),
+    [displayWorkflow, toolsById, states, activeRunId]
   );
 
   const rootDisplayParams = useMemo(
     () =>
       buildRootDisplayParams(
-        activeWorkflow,
+        displayWorkflow,
         toolsById,
         requiredInputs,
         activeRunId ? activeRun : null
       ),
-    [activeWorkflow, toolsById, requiredInputs, activeRunId, activeRun]
+    [displayWorkflow, toolsById, requiredInputs, activeRunId, activeRun]
   );
 
   useEffect(() => {
@@ -1249,20 +1308,20 @@ const WorkspaceCanvas: React.FC = () => {
 
   const inputConsumersByKey = useMemo(() => {
     const map: Record<string, RootDisplayParamConsumer[]> = {};
-    for (const item of requiredInputs.inputs) {
+    for (const item of blueprintRequiredInputs.inputs) {
       map[item.field.key] = getUniqueConsumerNodes(item.usedByNodes);
     }
     return map;
-  }, [requiredInputs.inputs]);
+  }, [blueprintRequiredInputs.inputs]);
 
   const handleTriggerNewRun = useCallback(() => {
     if (!activeWorkflow) return;
-    if (requiredInputs.totalCount > 0) {
+    if (blueprintRequiredInputs.totalCount > 0) {
       setShowStartRunModal(true);
       return;
     }
     void handleCreateAndStartRun();
-  }, [activeWorkflow, requiredInputs.totalCount, handleCreateAndStartRun]);
+  }, [activeWorkflow, blueprintRequiredInputs.totalCount, handleCreateAndStartRun]);
 
   const handleRunNode = useCallback(
     async (nodeId: string) => {
@@ -1395,6 +1454,33 @@ const WorkspaceCanvas: React.FC = () => {
     [executeCleanup]
   );
 
+  const applyUpdatedRun = useCallback((updatedRun: WorkflowRun) => {
+    if (
+      activeWorkflowIdRef.current === updatedRun.workflowId &&
+      activeRunIdRef.current === updatedRun.id
+    ) {
+      setActiveRun(updatedRun);
+    }
+    if (activeWorkflowIdRef.current === updatedRun.workflowId) {
+      setRuns((prev) =>
+        prev.map((r) =>
+          r.id === updatedRun.id
+            ? {
+                ...r,
+                name: updatedRun.name,
+                status: updatedRun.status,
+                inputs: updatedRun.inputs,
+                paramOverridesByNode: updatedRun.paramOverridesByNode,
+                updatedAt: updatedRun.updatedAt,
+                endedAt: updatedRun.endedAt,
+                archivedAt: updatedRun.archivedAt,
+              }
+            : r
+        )
+      );
+    }
+  }, []);
+
   const applyDeletedWorkflow = useCallback((workflow: WorkflowDocument) => {
     setActiveWorkflow(workflow);
     const remainingIds = new Set(workflow.nodes.map((n) => n.id));
@@ -1407,13 +1493,36 @@ const WorkspaceCanvas: React.FC = () => {
     });
   }, []);
 
+  const applyDeletedRun = useCallback(
+    (updatedRun: WorkflowRun) => {
+      applyUpdatedRun(updatedRun);
+      const remainingIds = new Set((updatedRun.snapshot?.nodes || []).map((n) => n.id));
+      if (remainingIds.size > 0) {
+        setSelectedNodeIds((prev) => {
+          const next = new Set<string>();
+          for (const id of prev) {
+            if (remainingIds.has(id)) next.add(id);
+          }
+          return next;
+        });
+      }
+    },
+    [applyUpdatedRun]
+  );
+
   const handleDeleteNode = useCallback(
     async (nodeId: string) => {
       const wfId = activeWorkflowIdRef.current;
       if (!wfId) return;
+      const runId = activeRunIdRef.current;
       try {
-        const res = await api.deleteNode(wfId, nodeId, { cleanup: true, force: false });
-        applyDeletedWorkflow(res.workflow);
+        if (runId) {
+          const res = await api.deleteRunNode(wfId, runId, nodeId, { cleanup: true, force: false });
+          applyDeletedRun(res.run);
+        } else {
+          const res = await api.deleteNode(wfId, nodeId, { cleanup: true, force: false });
+          applyDeletedWorkflow(res.workflow);
+        }
       } catch (err) {
         if (err instanceof CleanupConflictError) {
           setCleanupConfirm({
@@ -1424,13 +1533,26 @@ const WorkspaceCanvas: React.FC = () => {
             skipLabel: '仅删除节点',
             onConfirmForce: err.needsForce
               ? async () => {
-                  const res = await api.deleteNode(wfId, nodeId, { cleanup: true, force: true });
-                  applyDeletedWorkflow(res.workflow);
+                  if (runId) {
+                    const res = await api.deleteRunNode(wfId, runId, nodeId, {
+                      cleanup: true,
+                      force: true,
+                    });
+                    applyDeletedRun(res.run);
+                  } else {
+                    const res = await api.deleteNode(wfId, nodeId, { cleanup: true, force: true });
+                    applyDeletedWorkflow(res.workflow);
+                  }
                 }
               : undefined,
             onSkipCleanup: async () => {
-              const res = await api.deleteNode(wfId, nodeId, { cleanup: false });
-              applyDeletedWorkflow(res.workflow);
+              if (runId) {
+                const res = await api.deleteRunNode(wfId, runId, nodeId, { cleanup: false });
+                applyDeletedRun(res.run);
+              } else {
+                const res = await api.deleteNode(wfId, nodeId, { cleanup: false });
+                applyDeletedWorkflow(res.workflow);
+              }
             },
           });
           return;
@@ -1438,19 +1560,19 @@ const WorkspaceCanvas: React.FC = () => {
         showToast(err instanceof Error ? err.message : String(err));
       }
     },
-    [applyDeletedWorkflow, showToast]
+    [applyDeletedRun, applyDeletedWorkflow, showToast]
   );
 
   const handleBatchDeleteNodes = useCallback(
     async (nodeIds: Iterable<string>) => {
       const wfId = activeWorkflowIdRef.current;
       if (!wfId) return;
+      const runId = activeRunIdRef.current;
       const ids = Array.from(nodeIds).filter((id) => id !== 'root');
       if (ids.length === 0) return;
 
-      const applyBatchRes = (res: { workflow: WorkflowDocument; deletedIds: string[] }) => {
-        setActiveWorkflow(res.workflow);
-        const deletedSet = new Set(res.deletedIds);
+      const applyBatchDeletedIds = (deletedIds: string[]) => {
+        const deletedSet = new Set(deletedIds);
         setSelectedNodeIds((prev) => {
           const next = new Set<string>();
           for (const id of prev) {
@@ -1458,14 +1580,24 @@ const WorkspaceCanvas: React.FC = () => {
           }
           return next;
         });
-        if (res.deletedIds.length > 0) {
-          showToast(`已删除 ${res.deletedIds.length} 个节点`);
+        if (deletedIds.length > 0) {
+          showToast(`已删除 ${deletedIds.length} 个节点`);
         }
       };
 
       try {
-        const res = await api.batchDeleteNodes(wfId, ids, { cleanup: true, force: false });
-        applyBatchRes(res);
+        if (runId) {
+          const res = await api.batchDeleteRunNodes(wfId, runId, ids, {
+            cleanup: true,
+            force: false,
+          });
+          applyUpdatedRun(res.run);
+          applyBatchDeletedIds(res.deletedIds);
+        } else {
+          const res = await api.batchDeleteNodes(wfId, ids, { cleanup: true, force: false });
+          setActiveWorkflow(res.workflow);
+          applyBatchDeletedIds(res.deletedIds);
+        }
       } catch (err) {
         if (err instanceof CleanupConflictError) {
           setCleanupConfirm({
@@ -1476,16 +1608,33 @@ const WorkspaceCanvas: React.FC = () => {
             skipLabel: '仅删除节点',
             onConfirmForce: err.needsForce
               ? async () => {
-                  const res = await api.batchDeleteNodes(wfId, ids, {
-                    cleanup: true,
-                    force: true,
-                  });
-                  applyBatchRes(res);
+                  if (runId) {
+                    const res = await api.batchDeleteRunNodes(wfId, runId, ids, {
+                      cleanup: true,
+                      force: true,
+                    });
+                    applyUpdatedRun(res.run);
+                    applyBatchDeletedIds(res.deletedIds);
+                  } else {
+                    const res = await api.batchDeleteNodes(wfId, ids, {
+                      cleanup: true,
+                      force: true,
+                    });
+                    setActiveWorkflow(res.workflow);
+                    applyBatchDeletedIds(res.deletedIds);
+                  }
                 }
               : undefined,
             onSkipCleanup: async () => {
-              const res = await api.batchDeleteNodes(wfId, ids, { cleanup: false });
-              applyBatchRes(res);
+              if (runId) {
+                const res = await api.batchDeleteRunNodes(wfId, runId, ids, { cleanup: false });
+                applyUpdatedRun(res.run);
+                applyBatchDeletedIds(res.deletedIds);
+              } else {
+                const res = await api.batchDeleteNodes(wfId, ids, { cleanup: false });
+                setActiveWorkflow(res.workflow);
+                applyBatchDeletedIds(res.deletedIds);
+              }
             },
           });
           return;
@@ -1493,14 +1642,14 @@ const WorkspaceCanvas: React.FC = () => {
         showToast(err instanceof Error ? err.message : String(err));
       }
     },
-    [showToast]
+    [applyUpdatedRun, showToast]
   );
 
   const handleCopyNodes = useCallback(
     (nodeIds?: Iterable<string>) => {
-      if (!activeWorkflow) return false;
+      if (!displayWorkflow) return false;
       const targetIds = nodeIds ? Array.from(nodeIds) : Array.from(selectedNodeIdsRef.current);
-      const envelope = buildClipboardEnvelope(activeWorkflow, targetIds);
+      const envelope = buildClipboardEnvelope(displayWorkflow, targetIds);
       if (!envelope) return false;
       setClipboard(envelope);
       clipboardRef.current = envelope;
@@ -1509,63 +1658,102 @@ const WorkspaceCanvas: React.FC = () => {
       showToast(`已复制 ${envelope.nodes.length} 个节点`);
       return true;
     },
-    [activeWorkflow, showToast]
+    [displayWorkflow, showToast]
   );
 
   const handleCutNodes = useCallback(
     async (nodeIds?: Iterable<string>) => {
-      if (!activeWorkflow) return;
+      if (!displayWorkflow) return;
       const targetIds = nodeIds ? Array.from(nodeIds) : Array.from(selectedNodeIdsRef.current);
-      const envelope = buildClipboardEnvelope(activeWorkflow, targetIds);
+      const envelope = buildClipboardEnvelope(displayWorkflow, targetIds);
       if (!envelope) return;
       setClipboard(envelope);
       clipboardRef.current = envelope;
       writeClipboardStorage(envelope);
       writeSystemClipboard(envelope);
 
-      const res = await api.batchDeleteNodes(
-        activeWorkflow.id,
-        envelope.nodes.map((n) => n.id)
-      );
-      setActiveWorkflow(res.workflow);
+      const runId = activeRunIdRef.current;
+      if (runId) {
+        const res = await api.batchDeleteRunNodes(
+          displayWorkflow.id,
+          runId,
+          envelope.nodes.map((n) => n.id)
+        );
+        applyUpdatedRun(res.run);
+      } else {
+        const res = await api.batchDeleteNodes(
+          displayWorkflow.id,
+          envelope.nodes.map((n) => n.id)
+        );
+        setActiveWorkflow(res.workflow);
+      }
       clearSelection();
       showToast(`已剪切 ${envelope.nodes.length} 个节点`);
     },
-    [activeWorkflow, clearSelection, showToast]
+    [applyUpdatedRun, displayWorkflow, clearSelection, showToast]
   );
 
   const handlePasteNodes = useCallback(
     async (explicitTargetParentId?: string, overrideEnvelope?: NodeClipboardEnvelope | null) => {
-      if (!activeWorkflow) return;
+      if (!displayWorkflow) return;
       const envelope = overrideEnvelope || clipboardRef.current || readClipboardStorage();
       if (!envelope || envelope.nodes.length === 0) return;
 
       const targetParentId =
         explicitTargetParentId ||
-        resolvePasteTargetParentId(activeWorkflow, selectedNodeIdsRef.current);
+        resolvePasteTargetParentId(displayWorkflow, selectedNodeIdsRef.current);
       if (!targetParentId) return;
 
-      const res = await api.pasteNodes(activeWorkflow.id, {
-        parentId: targetParentId,
-        nodes: envelope.nodes,
-      });
-      expandParentBranch(res.workflow, targetParentId);
-      setActiveWorkflow(res.workflow);
-      if (res.pastedRootIds.length > 0) {
-        setSelectedNodeIds(new Set(res.pastedRootIds));
+      const runId = activeRunIdRef.current;
+      if (runId) {
+        const res = await api.pasteRunNodes(displayWorkflow.id, runId, {
+          parentId: targetParentId,
+          nodes: envelope.nodes,
+        });
+        const nextDoc = resolveDisplayedWorkflow(activeWorkflow, runId, res.run);
+        if (nextDoc) {
+          expandParentBranch(nextDoc, targetParentId);
+        }
+        applyUpdatedRun(res.run);
+        if (res.pastedRootIds.length > 0) {
+          setSelectedNodeIds(new Set(res.pastedRootIds));
+        }
+        showToast(`已粘贴 ${res.pastedNodes.length} 个节点`);
+      } else {
+        const res = await api.pasteNodes(displayWorkflow.id, {
+          parentId: targetParentId,
+          nodes: envelope.nodes,
+        });
+        expandParentBranch(res.workflow, targetParentId);
+        setActiveWorkflow(res.workflow);
+        if (res.pastedRootIds.length > 0) {
+          setSelectedNodeIds(new Set(res.pastedRootIds));
+        }
+        showToast(`已粘贴 ${res.pastedNodes.length} 个节点`);
       }
-      showToast(`已粘贴 ${res.pastedNodes.length} 个节点`);
     },
-    [activeWorkflow, expandParentBranch, showToast]
+    [activeWorkflow, applyUpdatedRun, displayWorkflow, expandParentBranch, showToast]
   );
 
-  const handleTogglePauseAfter = useCallback(async (node: WorkflowNode) => {
-    if (!activeWorkflowIdRef.current || node.kind !== 'tool') return;
-    const res = await api.updateNode(activeWorkflowIdRef.current, node.id, {
-      pauseAfter: !node.pauseAfter,
-    });
-    setActiveWorkflow(res.workflow);
-  }, []);
+  const handleTogglePauseAfter = useCallback(
+    async (node: WorkflowNode) => {
+      const wfId = activeWorkflowIdRef.current;
+      if (!wfId || node.kind !== 'tool') return;
+      const runId = activeRunIdRef.current;
+      if (runId) {
+        const res = await api.updateRunNode(wfId, runId, node.id, {
+          pauseAfter: !node.pauseAfter,
+        });
+        applyUpdatedRun(res.run);
+      } else {
+        const res = await api.updateNode(wfId, node.id, {
+          pauseAfter: !node.pauseAfter,
+        });
+        setActiveWorkflow(res.workflow);
+      }
+    },
+    [applyUpdatedRun]
+  );
 
   const handleStartEditNode = useCallback(
     (node: WorkflowNode) => {
@@ -1579,25 +1767,35 @@ const WorkspaceCanvas: React.FC = () => {
     [installedById]
   );
 
-  const handleSaveWorkflowInputs = useCallback(async (inputs: ToolParamField[]) => {
-    if (!activeWorkflowIdRef.current) return;
-    const res = await api.updateWorkflow(activeWorkflowIdRef.current, { inputs });
-    setActiveWorkflow(res.workflow);
-    setWorkflows((prev) =>
-      prev.map((w) => (w.id === res.workflow.id ? res.workflow : w))
-    );
-  }, []);
+  const handleSaveWorkflowInputs = useCallback(
+    async (inputs: ToolParamField[], forceBlueprint = false) => {
+      const wfId = activeWorkflowIdRef.current;
+      if (!wfId) return;
+      const runId = forceBlueprint ? null : activeRunIdRef.current;
+      if (runId) {
+        const res = await api.updateRunSnapshot(wfId, runId, { snapshotInputs: inputs });
+        applyUpdatedRun(res.run);
+      } else {
+        const res = await api.updateWorkflow(wfId, { inputs });
+        setActiveWorkflow(res.workflow);
+        setWorkflows((prev) =>
+          prev.map((w) => (w.id === res.workflow.id ? res.workflow : w))
+        );
+      }
+    },
+    [applyUpdatedRun]
+  );
 
   const appendWorkflowInputs = useCallback(
     async (additions: ToolParamField[]) => {
-      if (!activeWorkflow || additions.length === 0) return;
-      const existing = activeWorkflow.inputs || [];
+      if (!displayWorkflow || additions.length === 0) return;
+      const existing = displayWorkflow.inputs || [];
       const existingKeys = new Set(existing.map((f) => f.key));
       const toAdd = additions.filter((f) => f.key && !existingKeys.has(f.key));
       if (toAdd.length === 0) return;
       await handleSaveWorkflowInputs([...existing, ...toAdd]);
     },
-    [activeWorkflow, handleSaveWorkflowInputs]
+    [displayWorkflow, handleSaveWorkflowInputs]
   );
 
   const handleDeclareInferredInput = useCallback(
@@ -1609,8 +1807,8 @@ const WorkspaceCanvas: React.FC = () => {
 
   const handlePromoteMissingParam = useCallback(
     async (item: MissingNodeParamItem) => {
-      if (!activeWorkflow) return;
-      const existingInputs = activeWorkflow.inputs || [];
+      if (!displayWorkflow) return;
+      const existingInputs = displayWorkflow.inputs || [];
       const key = suggestInputKey(
         item.field.key,
         existingInputs.map((f) => f.key)
@@ -1625,13 +1823,22 @@ const WorkspaceCanvas: React.FC = () => {
         ...(item.field.default !== undefined ? { default: item.field.default } : {}),
       };
       await handleSaveWorkflowInputs([...existingInputs, nextField]);
-      const nodeRes = await api.updateNode(activeWorkflow.id, item.nodeId, {
-        params: { [item.field.key]: `{{inputs.${key}}}` },
-        autoRun: false,
-      });
-      setActiveWorkflow(nodeRes.workflow);
+      const runId = activeRunIdRef.current;
+      if (runId) {
+        const nodeRes = await api.updateRunNode(displayWorkflow.id, runId, item.nodeId, {
+          params: { [item.field.key]: `{{inputs.${key}}}` },
+          autoRun: false,
+        });
+        applyUpdatedRun(nodeRes.run);
+      } else {
+        const nodeRes = await api.updateNode(displayWorkflow.id, item.nodeId, {
+          params: { [item.field.key]: `{{inputs.${key}}}` },
+          autoRun: false,
+        });
+        setActiveWorkflow(nodeRes.workflow);
+      }
     },
-    [activeWorkflow, handleSaveWorkflowInputs]
+    [applyUpdatedRun, displayWorkflow, handleSaveWorkflowInputs]
   );
 
   const handleSwitchRunView = useCallback(
@@ -2135,25 +2342,37 @@ const WorkspaceCanvas: React.FC = () => {
     handleOpenMemoDrawer();
   }, [activeWorkflow, showMemoDrawer, handleOpenMemoDrawer]);
 
-  const handleSaveWorkflowNote = useCallback(async (workflowId: string, note: string) => {
-    const res = await api.updateWorkflowNote(workflowId, note);
-    setActiveWorkflow((prev) =>
-      prev && prev.id === res.workflow.id ? { ...prev, note: res.workflow.note } : prev
-    );
-    setWorkflows((prev) =>
-      prev.map((w) =>
-        w.id === res.workflow.id ? { ...w, note: res.workflow.note, updatedAt: res.workflow.updatedAt } : w
-      )
-    );
-  }, []);
+  const handleSaveWorkflowNote = useCallback(
+    async (scopeKey: string, note: string) => {
+      const { workflowId, runId } = decodeMemoScopeKey(scopeKey);
+      if (runId) {
+        const res = await api.updateRunSnapshot(workflowId, runId, { note });
+        applyUpdatedRun(res.run);
+        return;
+      }
+      const res = await api.updateWorkflowNote(workflowId, note);
+      setActiveWorkflow((prev) =>
+        prev && prev.id === res.workflow.id ? { ...prev, note: res.workflow.note } : prev
+      );
+      setWorkflows((prev) =>
+        prev.map((w) =>
+          w.id === res.workflow.id
+            ? { ...w, note: res.workflow.note, updatedAt: res.workflow.updatedAt }
+            : w
+        )
+      );
+    },
+    [applyUpdatedRun]
+  );
 
   const handleToggleRootMemoChecklist = useCallback(
     (lineIndex: number) => {
-      if (!activeWorkflow) return;
-      const nextNote = toggleMemoChecklistLine(activeWorkflow.note || '', lineIndex);
-      void handleSaveWorkflowNote(activeWorkflow.id, nextNote);
+      if (!displayWorkflow) return;
+      const nextNote = toggleMemoChecklistLine(displayWorkflow.note || '', lineIndex);
+      const scopeKey = encodeMemoScopeKey(displayWorkflow.id, activeRunIdRef.current);
+      void handleSaveWorkflowNote(scopeKey, nextNote);
     },
-    [activeWorkflow, handleSaveWorkflowNote]
+    [displayWorkflow, handleSaveWorkflowNote]
   );
 
   const handleSelectRoot = useCallback(() => {
@@ -2161,9 +2380,9 @@ const WorkspaceCanvas: React.FC = () => {
     setNodePicker(null);
     setPinnedParamId(null);
     const rootNode =
-      activeWorkflow?.nodes.find((n) => n.parentId === null) || activeWorkflow?.nodes[0];
+      displayWorkflow?.nodes.find((n) => n.parentId === null) || displayWorkflow?.nodes[0];
     selectSingleNode(rootNode?.id ?? 'root');
-  }, [activeWorkflow, selectSingleNode]);
+  }, [displayWorkflow, selectSingleNode]);
 
   const handleHoverRootParam = useCallback(
     (paramId: string | null, expectedPrevId?: string) => {
@@ -2205,20 +2424,20 @@ const WorkspaceCanvas: React.FC = () => {
         return;
       }
       const rootNode =
-        activeWorkflow?.nodes.find((n) => n.parentId === null) || activeWorkflow?.nodes[0];
+        displayWorkflow?.nodes.find((n) => n.parentId === null) || displayWorkflow?.nodes[0];
       if (rootNode) {
         selectSingleNode(rootNode.id);
       }
       setPinnedParamId((prev) => (prev === item.id ? null : item.id));
     },
-    [activeWorkflow, handleFocusNode, selectSingleNode]
+    [displayWorkflow, handleFocusNode, selectSingleNode]
   );
 
   const graph = useMemo(() => {
-    if (!activeWorkflow) return { nodes: [], edges: [] };
+    if (!displayWorkflow) return { nodes: [], edges: [] };
     void fontsReady;
     return buildMindmapGraph(
-      activeWorkflow,
+      displayWorkflow,
       toolsById,
       states,
       {
@@ -2234,9 +2453,9 @@ const WorkspaceCanvas: React.FC = () => {
         onDelete: (id) => void handleDeleteNode(id),
         onOpenExternal: handleOpenExternal,
         onOpenTreeView: handleOpenTreeView,
-        onRenameWorkflow: handleOpenRenameActiveWorkflow,
+        onRenameWorkflow: activeRunId ? undefined : handleOpenRenameActiveWorkflow,
         onOpenMemo: handleOpenMemoDrawer,
-        onEditInputs: () => setShowInputsModal(true),
+        onEditInputs: () => setInputsModalScope('current'),
         onStartRun: handleTriggerNewRun,
         onToggleCollapse: handleToggleCollapseNode,
         onSelectRoot: handleSelectRoot,
@@ -2251,7 +2470,7 @@ const WorkspaceCanvas: React.FC = () => {
       }
     );
   }, [
-    activeWorkflow,
+    displayWorkflow,
     toolsById,
     states,
     fontsReady,
@@ -2409,22 +2628,22 @@ const WorkspaceCanvas: React.FC = () => {
   }, []);
 
   const singleSelectedToolNodeId = useMemo(() => {
-    if (selectedNodeIds.size !== 1 || !activeWorkflow) return null;
+    if (selectedNodeIds.size !== 1 || !displayWorkflow) return null;
     const id = Array.from(selectedNodeIds)[0];
-    const node = activeWorkflow.nodes.find((n) => n.id === id);
+    const node = displayWorkflow.nodes.find((n) => n.id === id);
     return node?.kind === 'tool' ? node.id : null;
-  }, [activeWorkflow, selectedNodeIds]);
+  }, [displayWorkflow, selectedNodeIds]);
 
   const paramHighlight = useMemo(
     () =>
       computeParamHighlightState(
-        activeWorkflow,
+        displayWorkflow,
         rootDisplayParams,
         hoveredParamId ?? pinnedParamId,
         hoveredToolNodeId ?? singleSelectedToolNodeId
       ),
     [
-      activeWorkflow,
+      displayWorkflow,
       rootDisplayParams,
       hoveredParamId,
       pinnedParamId,
@@ -2434,7 +2653,7 @@ const WorkspaceCanvas: React.FC = () => {
   );
 
   const flowNodes = useMemo(() => {
-    const contextKey = `${activeWorkflow?.id ?? ''}:${layoutDirection}`;
+    const contextKey = `${activeWorkflow?.id ?? ''}:${activeRunId ?? 'blueprint'}:${layoutDirection}`;
     const isSameMeasureContext = measureContextKeyRef.current === contextKey;
     if (!isSameMeasureContext) {
       measuredByIdRef.current.clear();
@@ -2547,7 +2766,7 @@ const WorkspaceCanvas: React.FC = () => {
     const isAdditive = e.metaKey || e.ctrlKey || e.shiftKey;
     if (!isAdditive) {
       selectSingleNode(node.id);
-      const wfNode = activeWorkflow?.nodes.find((n) => n.id === node.id);
+      const wfNode = displayWorkflow?.nodes.find((n) => n.id === node.id);
       if (wfNode?.parentId) {
         lastVisitedChildByParentRef.current.set(wfNode.parentId, wfNode.id);
       }
@@ -2556,7 +2775,7 @@ const WorkspaceCanvas: React.FC = () => {
 
   const handleNodeMouseEnter: NodeMouseHandler = (_e, node) => {
     hoveredNodeIdRef.current = node.id;
-    const wfNode = activeWorkflow?.nodes.find((n) => n.id === node.id);
+    const wfNode = displayWorkflow?.nodes.find((n) => n.id === node.id);
     if (wfNode?.kind === 'tool') {
       setHoveredToolNodeId(node.id);
     }
@@ -2589,7 +2808,7 @@ const WorkspaceCanvas: React.FC = () => {
   }, [store]);
 
   const handleSelectToolFromPicker = async (tool: InstalledTool) => {
-    if (!nodePicker || !activeWorkflow) return;
+    if (!nodePicker || !displayWorkflow) return;
     const parentNode = nodePicker.node;
     const hasParams = (tool.manifest.params?.length || 0) > 0;
 
@@ -2598,9 +2817,25 @@ const WorkspaceCanvas: React.FC = () => {
       return;
     }
 
-    const shouldAutoRun =
-      !activeRunId && (activeWorkflow.inputs?.length || 0) === 0;
-    const res = await api.createNode(activeWorkflow.id, {
+    const runId = activeRunIdRef.current;
+    if (runId) {
+      const res = await api.createRunNode(displayWorkflow.id, runId, {
+        parentId: parentNode.id,
+        toolId: tool.manifest.id,
+        params: {},
+        autoRun: false,
+      });
+      const nextDoc = resolveDisplayedWorkflow(activeWorkflow, runId, res.run);
+      if (nextDoc) {
+        expandParentBranch(nextDoc, parentNode.id);
+      }
+      applyUpdatedRun(res.run);
+      selectSingleNode(res.node.id);
+      return;
+    }
+
+    const shouldAutoRun = (displayWorkflow.inputs?.length || 0) === 0;
+    const res = await api.createNode(displayWorkflow.id, {
       parentId: parentNode.id,
       toolId: tool.manifest.id,
       params: {},
@@ -2617,25 +2852,40 @@ const WorkspaceCanvas: React.FC = () => {
     autoRun: boolean,
     newWorkflowInputs?: ToolParamField[]
   ) => {
-    if (!pendingTool || !activeWorkflow) return;
+    if (!pendingTool || !displayWorkflow) return;
     if (newWorkflowInputs?.length) {
       await appendWorkflowInputs(newWorkflowInputs);
     }
-    const inRunMode = Boolean(activeRunId);
-    const res = await api.createNode(activeWorkflow.id, {
+    const runId = activeRunIdRef.current;
+    if (runId) {
+      const res = await api.createRunNode(displayWorkflow.id, runId, {
+        parentId: pendingTool.parentNode.id,
+        toolId: pendingTool.tool.manifest.id,
+        params,
+        pauseAfter,
+        autoRun,
+      });
+      const nextDoc = resolveDisplayedWorkflow(activeWorkflow, runId, res.run);
+      if (nextDoc) {
+        expandParentBranch(nextDoc, pendingTool.parentNode.id);
+      }
+      applyUpdatedRun(res.run);
+      setPendingTool(null);
+      selectSingleNode(res.node.id);
+      return;
+    }
+
+    const res = await api.createNode(displayWorkflow.id, {
       parentId: pendingTool.parentNode.id,
       toolId: pendingTool.tool.manifest.id,
       params,
       pauseAfter,
-      autoRun: autoRun && !inRunMode,
+      autoRun,
     });
     expandParentBranch(res.workflow, pendingTool.parentNode.id);
     setActiveWorkflow(res.workflow);
     setPendingTool(null);
     selectSingleNode(res.node.id);
-    if (autoRun && activeRunId) {
-      await api.runRunNode(activeWorkflow.id, activeRunId, res.node.id);
-    }
   };
 
   const handleSaveEditNode = async (
@@ -2644,23 +2894,32 @@ const WorkspaceCanvas: React.FC = () => {
     autoRun: boolean,
     newWorkflowInputs?: ToolParamField[]
   ) => {
-    if (!editingNode || !activeWorkflow) return;
+    if (!editingNode || !displayWorkflow) return;
     if (newWorkflowInputs?.length) {
       await appendWorkflowInputs(newWorkflowInputs);
     }
-    const inRunMode = Boolean(activeRunId);
-    const res = await api.updateNode(activeWorkflow.id, editingNode.node.id, {
+    const targetId = editingNode.node.id;
+    const runId = activeRunIdRef.current;
+    if (runId) {
+      const res = await api.updateRunNode(displayWorkflow.id, runId, targetId, {
+        params,
+        pauseAfter,
+        autoRun,
+      });
+      applyUpdatedRun(res.run);
+      selectSingleNode(targetId);
+      setEditingNode(null);
+      return;
+    }
+
+    const res = await api.updateNode(displayWorkflow.id, targetId, {
       params,
       pauseAfter,
-      autoRun: autoRun && !inRunMode,
+      autoRun,
     });
     setActiveWorkflow(res.workflow);
-    selectSingleNode(editingNode.node.id);
-    const targetId = editingNode.node.id;
+    selectSingleNode(targetId);
     setEditingNode(null);
-    if (autoRun && activeRunId) {
-      await api.runRunNode(activeWorkflow.id, activeRunId, targetId);
-    }
   };
 
   const handleSwitchWorkflow = async (id: string) => {
@@ -2727,7 +2986,8 @@ const WorkspaceCanvas: React.FC = () => {
 
   const handleSaveAsNewWorkflow = async (name: string) => {
     if (!activeWorkflow) return;
-    const res = await api.saveWorkflowAs(activeWorkflow.id, name);
+    const runId = activeRunIdRef.current || undefined;
+    const res = await api.saveWorkflowAs(activeWorkflow.id, name, { runId });
     setWorkflows((prev) => [res.workflow, ...prev]);
     applyWorkflowLayoutDirection(res.workflow);
     setActiveWorkflow(res.workflow);
@@ -2743,8 +3003,10 @@ const WorkspaceCanvas: React.FC = () => {
 
   const handleSaveAsTemplate = async (name: string, clearParams: boolean) => {
     if (!activeWorkflow) return;
+    const fromRunId = activeRunIdRef.current || undefined;
     await api.saveAsTemplate({
       fromWorkflowId: activeWorkflow.id,
+      ...(fromRunId ? { fromRunId } : {}),
       name,
       clearParams,
     });
@@ -2875,11 +3137,11 @@ const WorkspaceCanvas: React.FC = () => {
   );
 
   const waitingNodeIds = useMemo(() => {
-    if (!activeWorkflow) return [] as string[];
-    return activeWorkflow.nodes
+    if (!displayWorkflow) return [] as string[];
+    return displayWorkflow.nodes
       .filter((n) => n.kind === 'tool' && states[n.id]?.status === 'waiting')
       .map((n) => n.id);
-  }, [activeWorkflow, states]);
+  }, [displayWorkflow, states]);
 
   const handleContinueWaiting = useCallback(async () => {
     if (waitingNodeIds.length === 0) return;
@@ -2896,29 +3158,29 @@ const WorkspaceCanvas: React.FC = () => {
   const selectedNode = useMemo(
     () =>
       singleSelectedNodeId
-        ? activeWorkflow?.nodes.find((n) => n.id === singleSelectedNodeId) || null
+        ? displayWorkflow?.nodes.find((n) => n.id === singleSelectedNodeId) || null
         : null,
-    [activeWorkflow, singleSelectedNodeId]
+    [displayWorkflow, singleSelectedNodeId]
   );
   selectedNodeRef.current = selectedNode;
 
   const selectedToolNodeIds = useMemo(() => {
-    if (!activeWorkflow || selectedNodeIds.size === 0) return [] as string[];
-    return activeWorkflow.nodes
+    if (!displayWorkflow || selectedNodeIds.size === 0) return [] as string[];
+    return displayWorkflow.nodes
       .filter((n) => n.kind === 'tool' && selectedNodeIds.has(n.id))
       .map((n) => n.id);
-  }, [activeWorkflow, selectedNodeIds]);
+  }, [displayWorkflow, selectedNodeIds]);
 
   const hasClipboardNodes = Boolean(clipboard && clipboard.nodes.length > 0);
 
   const hasChildrenById = useMemo(() => {
     const map = new Set<string>();
-    if (!activeWorkflow) return map;
-    for (const n of activeWorkflow.nodes) {
+    if (!displayWorkflow) return map;
+    for (const n of displayWorkflow.nodes) {
       if (n.parentId) map.add(n.parentId);
     }
     return map;
-  }, [activeWorkflow]);
+  }, [displayWorkflow]);
 
   // Canvas keyboard controls
   useEffect(() => {
@@ -2942,7 +3204,7 @@ const WorkspaceCanvas: React.FC = () => {
           deletingWorkflow ||
           renamingWorkflow
       );
-      if (!activeWorkflow || hasBlockingOverlay) {
+      if (!displayWorkflow || hasBlockingOverlay) {
         return;
       }
 
@@ -2983,7 +3245,7 @@ const WorkspaceCanvas: React.FC = () => {
       const effectiveClipboard = clipboardRef.current || readClipboardStorage();
 
       const shortcutAction = resolveCanvasShortcutAction(e, {
-        hasActiveWorkflow: Boolean(activeWorkflow),
+        hasActiveWorkflow: Boolean(displayWorkflow),
         hasBlockingOverlay,
         hasOpenDropdown,
         isEditable,
@@ -3087,7 +3349,7 @@ const WorkspaceCanvas: React.FC = () => {
         const navAnchorId =
           singleSelectedNodeId || (selectedNodeIds.size > 0 ? Array.from(selectedNodeIds)[0] : null);
         const nextId = findNextMindmapNode(
-          activeWorkflow,
+          displayWorkflow,
           graph.nodes,
           navAnchorId,
           e.key as NavDirection,
@@ -3128,12 +3390,12 @@ const WorkspaceCanvas: React.FC = () => {
         );
         const focusedId = activeFlowNode?.getAttribute('data-id');
         if (focusedId) {
-          targetNode = activeWorkflow.nodes.find((n) => n.id === focusedId) || null;
+          targetNode = displayWorkflow.nodes.find((n) => n.id === focusedId) || null;
         }
       }
       if (!targetNode && hoveredNodeIdRef.current) {
         targetNode =
-          activeWorkflow.nodes.find((n) => n.id === hoveredNodeIdRef.current) || null;
+          displayWorkflow.nodes.find((n) => n.id === hoveredNodeIdRef.current) || null;
       }
       if (!targetNode) return;
 
@@ -3160,7 +3422,7 @@ const WorkspaceCanvas: React.FC = () => {
           deletingWorkflow ||
           renamingWorkflow
       );
-      if (!activeWorkflow || hasBlockingOverlay) return;
+      if (!displayWorkflow || hasBlockingOverlay) return;
       const targetEl = e.target as HTMLElement | null;
       if (
         isEditableTarget(targetEl) ||
@@ -3185,7 +3447,7 @@ const WorkspaceCanvas: React.FC = () => {
       window.removeEventListener('paste', handleWindowPaste);
     };
   }, [
-    activeWorkflow,
+    displayWorkflow,
     graph.nodes,
     states,
     selectedNodeIds,
@@ -3236,11 +3498,11 @@ const WorkspaceCanvas: React.FC = () => {
   const activeInputValues = activeRunId ? activeRun?.inputs : undefined;
 
   const pickerContextInfo = useMemo(() => {
-    if (!nodePicker || !activeWorkflow) {
+    if (!nodePicker || !displayWorkflow) {
       return { context: {} as Record<string, string>, tools: [] as InstalledTool[] };
     }
     const { context: parentCtx, capabilities } = resolveClientNodeContext(
-      activeWorkflow,
+      displayWorkflow,
       nodePicker.node.id,
       toolsById,
       states,
@@ -3253,10 +3515,10 @@ const WorkspaceCanvas: React.FC = () => {
         isToolApplicableClient(t.manifest, nodePicker.node, parentCtx, capabilities)
       ),
     };
-  }, [nodePicker, activeWorkflow, tools, toolsById, states, activeInputValues, activeRunId]);
+  }, [nodePicker, displayWorkflow, tools, toolsById, states, activeInputValues, activeRunId]);
 
   const selectedNodeFollowUp = useMemo(() => {
-    if (!selectedNode || selectedNode.kind !== 'tool' || !selectedNode.toolId || !activeWorkflow) {
+    if (!selectedNode || selectedNode.kind !== 'tool' || !selectedNode.toolId || !displayWorkflow) {
       return { config: undefined, canFollowUp: false };
     }
     const manifest = toolsById.get(selectedNode.toolId);
@@ -3265,7 +3527,7 @@ const WorkspaceCanvas: React.FC = () => {
       return { config: undefined, canFollowUp: false };
     }
     const { context } = resolveClientNodeContext(
-      activeWorkflow,
+      displayWorkflow,
       selectedNode.id,
       toolsById,
       states,
@@ -3278,35 +3540,35 @@ const WorkspaceCanvas: React.FC = () => {
         ? requiredKeys.every((k) => Boolean(context[k]))
         : Boolean(states[selectedNode.id] || (!activeRunId && selectedNode.resolvedContext));
     return { config, canFollowUp: hasRequiredContext };
-  }, [selectedNode, activeWorkflow, toolsById, states, activeInputValues, activeRunId]);
+  }, [selectedNode, displayWorkflow, toolsById, states, activeInputValues, activeRunId]);
 
   const pendingParentInfo = useMemo(() => {
-    if (!pendingTool || !activeWorkflow) {
+    if (!pendingTool || !displayWorkflow) {
       return { context: {} as Record<string, string>, capabilities: new Set<string>() };
     }
     return resolveClientNodeContext(
-      activeWorkflow,
+      displayWorkflow,
       pendingTool.parentNode.id,
       toolsById,
       states,
       activeInputValues,
       Boolean(activeRunId)
     );
-  }, [pendingTool, activeWorkflow, toolsById, states, activeInputValues, activeRunId]);
+  }, [pendingTool, displayWorkflow, toolsById, states, activeInputValues, activeRunId]);
 
   const editingParentInfo = useMemo(() => {
-    if (!editingNode || !activeWorkflow || !editingNode.node.parentId) {
+    if (!editingNode || !displayWorkflow || !editingNode.node.parentId) {
       return { context: {} as Record<string, string>, capabilities: new Set<string>() };
     }
     return resolveClientNodeContext(
-      activeWorkflow,
+      displayWorkflow,
       editingNode.node.parentId,
       toolsById,
       states,
       activeInputValues,
       Boolean(activeRunId)
     );
-  }, [editingNode, activeWorkflow, toolsById, states, activeInputValues, activeRunId]);
+  }, [editingNode, displayWorkflow, toolsById, states, activeInputValues, activeRunId]);
 
   const workflowOptions = useMemo(
     () => workflows.map((wf) => ({ value: wf.id, label: wf.name })),
@@ -3346,7 +3608,7 @@ const WorkspaceCanvas: React.FC = () => {
 
   const hasWaiting = waitingNodeIds.length > 0;
   const runActionLabel =
-    runs.length > 0 || requiredInputs.totalCount > 0 ? '新一轮' : '执行';
+    runs.length > 0 || blueprintRequiredInputs.totalCount > 0 ? '新一轮' : '执行';
 
   return (
     <div className={`app-shell ${sidebarOpen ? 'is-sidebar-docked' : ''}`}>
@@ -3497,11 +3759,11 @@ const WorkspaceCanvas: React.FC = () => {
             </>
           )}
 
-          {activeWorkflow && (
+          {displayWorkflow && (
             <button
               type="button"
               className={`icon-btn icon-btn--ghost ${
-                hasWorkflowMemo(activeWorkflow.note) ? '' : 'icon-btn-square'
+                hasWorkflowMemo(displayWorkflow.note) ? '' : 'icon-btn-square'
               } ${showMemoDrawer ? 'is-active' : ''}`}
               title="流水线备注"
               aria-label="流水线备注"
@@ -3509,7 +3771,7 @@ const WorkspaceCanvas: React.FC = () => {
               onClick={handleToggleMemoDrawer}
             >
               <Icon name="note" color={showMemoDrawer ? '#0071E3' : undefined} />
-              {hasWorkflowMemo(activeWorkflow.note) && (
+              {hasWorkflowMemo(displayWorkflow.note) && (
                 <span className="topbar-note-dot" aria-hidden="true" />
               )}
             </button>
@@ -3523,7 +3785,7 @@ const WorkspaceCanvas: React.FC = () => {
               }`}
               title="流水线输入"
               aria-label="流水线输入"
-              onClick={() => setShowInputsModal(true)}
+              onClick={() => setInputsModalScope('current')}
             >
               <Icon name="settings" />
               {requiredInputs.totalCount > 0 && (
@@ -3820,7 +4082,7 @@ const WorkspaceCanvas: React.FC = () => {
           anchorRect={nodePicker.anchorRect}
           tools={pickerContextInfo.tools}
           parentContext={pickerContextInfo.context}
-          workflowInputs={activeWorkflow?.inputs}
+          workflowInputs={displayWorkflow?.inputs}
           inputValues={activeInputValues}
           onSelectTool={(t) => void handleSelectToolFromPicker(t)}
           onOpenToolsModal={() => setShowToolsModal(true)}
@@ -3847,8 +4109,8 @@ const WorkspaceCanvas: React.FC = () => {
           hasChildren={hasChildrenById.has(contextMenu.node.id)}
           isCollapsed={collapsedNodeIds.has(contextMenu.node.id)}
           collapsedCount={
-            activeWorkflow && collapsedNodeIds.has(contextMenu.node.id)
-              ? summarizeHiddenSubtree(activeWorkflow, contextMenu.node.id, states).count
+            displayWorkflow && collapsedNodeIds.has(contextMenu.node.id)
+              ? summarizeHiddenSubtree(displayWorkflow, contextMenu.node.id, states).count
               : 0
           }
           externalUrl={states[contextMenu.node.id]?.externalUrl}
@@ -3865,10 +4127,10 @@ const WorkspaceCanvas: React.FC = () => {
           multiSelectToolCount={selectedToolNodeIds.length}
           onAddChild={(node) => handleOpenPicker(node)}
           onToggleCollapse={handleToggleCollapseNode}
-          onRenameWorkflow={handleOpenRenameActiveWorkflow}
+          onRenameWorkflow={activeRunId ? undefined : handleOpenRenameActiveWorkflow}
           onOpenMemo={handleOpenMemoDrawer}
           onEditNode={handleStartEditNode}
-          onEditInputs={() => setShowInputsModal(true)}
+          onEditInputs={() => setInputsModalScope('current')}
           onStartRun={handleTriggerNewRun}
           onRunNode={(id) => void handleRunNode(id)}
           onContinueNode={(id) => void handleContinueNode(id)}
@@ -3901,10 +4163,10 @@ const WorkspaceCanvas: React.FC = () => {
           tool={pendingTool.tool}
           parentContext={pendingParentInfo.context}
           parentCapabilities={pendingParentInfo.capabilities}
-          workflowInputs={activeWorkflow?.inputs}
+          workflowInputs={displayWorkflow?.inputs}
           inputValues={activeInputValues}
           ancestorUsesInputs={hasAncestorInputTemplate(
-            activeWorkflow?.nodes,
+            displayWorkflow?.nodes,
             pendingTool.parentNode.id,
             true
           )}
@@ -3919,14 +4181,14 @@ const WorkspaceCanvas: React.FC = () => {
           tool={editingNode.tool}
           parentContext={editingParentInfo.context}
           parentCapabilities={editingParentInfo.capabilities}
-          workflowInputs={activeWorkflow?.inputs}
+          workflowInputs={displayWorkflow?.inputs}
           inputValues={activeInputValues}
           ancestorUsesInputs={hasAncestorInputTemplate(
-            activeWorkflow?.nodes,
+            displayWorkflow?.nodes,
             editingNode.node.parentId,
             true
           )}
-          initialValues={editingNode.node.params}
+          initialValues={getEffectiveRunNodeParams(editingNode.node, activeRunId, activeRun)}
           initialPauseAfter={Boolean(editingNode.node.pauseAfter)}
           mode="edit"
           onCancel={() => setEditingNode(null)}
@@ -3954,10 +4216,10 @@ const WorkspaceCanvas: React.FC = () => {
         />
       )}
 
-      {showMemoDrawer && activeWorkflow && (
+      {showMemoDrawer && displayWorkflow && (
         <WorkflowMemoDrawer
-          workflowId={activeWorkflow.id}
-          note={activeWorkflow.note || ''}
+          workflowId={encodeMemoScopeKey(displayWorkflow.id, activeRunId)}
+          note={displayWorkflow.note || ''}
           onSaveNote={handleSaveWorkflowNote}
           onClose={() => setShowMemoDrawer(false)}
         />
@@ -4080,9 +4342,9 @@ const WorkspaceCanvas: React.FC = () => {
           );
         })()}
 
-      {!showSupervisorDrawer && !showMemoDrawer && !activeToolRun && selectedNode && selectedNode.kind === 'root' && activeWorkflow && (
+      {!showSupervisorDrawer && !showMemoDrawer && !activeToolRun && selectedNode && selectedNode.kind === 'root' && displayWorkflow && (
         <WorkflowInputsDrawer
-          workflow={activeWorkflow}
+          workflow={displayWorkflow}
           toolsById={toolsById}
           requiredInputs={requiredInputs}
           activeRun={activeRunId ? activeRun : null}
@@ -4090,10 +4352,10 @@ const WorkspaceCanvas: React.FC = () => {
           pinnedParamId={pinnedParamId}
           onHoverParam={handleHoverRootParam}
           onFocusNode={handleFocusNode}
-          onRenameWorkflow={handleOpenRenameActiveWorkflow}
+          onRenameWorkflow={activeRunId ? undefined : handleOpenRenameActiveWorkflow}
           onOpenMemo={handleOpenMemoDrawer}
           onToggleMemoChecklist={handleToggleRootMemoChecklist}
-          onEditInputs={() => setShowInputsModal(true)}
+          onEditInputs={() => setInputsModalScope('current')}
           onStartRun={handleTriggerNewRun}
           onEditNode={handleStartEditNode}
           onPromoteMissingParam={handlePromoteMissingParam}
@@ -4113,7 +4375,7 @@ const WorkspaceCanvas: React.FC = () => {
             selectedNode,
             selectedNode.toolId ? toolsById.get(selectedNode.toolId) : undefined,
             states[selectedNode.id],
-            activeWorkflow?.inputs,
+            displayWorkflow?.inputs,
             { isRunMode: Boolean(activeRunId) }
           );
           return (
@@ -4145,8 +4407,8 @@ const WorkspaceCanvas: React.FC = () => {
           const standaloneMatch =
             isStandalone && activeToolRun?.id === treeModalTarget.runId ? activeToolRun : null;
           const targetWorkflowNode =
-            !isStandalone && activeWorkflow
-              ? activeWorkflow.nodes.find((n) => n.id === treeModalTarget.nodeId) || null
+            !isStandalone && displayWorkflow
+              ? displayWorkflow.nodes.find((n) => n.id === treeModalTarget.nodeId) || null
               : null;
           const targetRuntime = isStandalone
             ? standaloneMatch?.state
@@ -4160,12 +4422,12 @@ const WorkspaceCanvas: React.FC = () => {
               standaloneMatch,
               toolsById.get(standaloneMatch.toolId)
             );
-          } else if (targetWorkflowNode && targetWorkflowNode.kind === 'tool' && targetWorkflowNode.toolId && activeWorkflow) {
+          } else if (targetWorkflowNode && targetWorkflowNode.kind === 'tool' && targetWorkflowNode.toolId && displayWorkflow) {
             const manifest = toolsById.get(targetWorkflowNode.toolId);
             const config = manifest?.followUp;
             if (config) {
               const { context } = resolveClientNodeContext(
-                activeWorkflow,
+                displayWorkflow,
                 targetWorkflowNode.id,
                 toolsById,
                 states,
@@ -4253,30 +4515,33 @@ const WorkspaceCanvas: React.FC = () => {
           );
         })()}
 
-      {showInputsModal && activeWorkflow && (
+      {inputsModalScope && (inputsModalScope === 'blueprint' ? activeWorkflow : displayWorkflow) && (
         <WorkflowInputsModal
-          initialInputs={activeWorkflow.inputs || []}
-          onCancel={() => setShowInputsModal(false)}
-          onSave={handleSaveWorkflowInputs}
+          initialInputs={
+            (inputsModalScope === 'blueprint' ? activeWorkflow : displayWorkflow)?.inputs || []
+          }
+          onCancel={() => setInputsModalScope(null)}
+          onSave={(inputs) => handleSaveWorkflowInputs(inputs, inputsModalScope === 'blueprint')}
         />
       )}
 
       {showStartRunModal && activeWorkflow && (
         <StartRunModal
           workflowName={activeWorkflow.name}
-          inputs={requiredInputs.inputs.map((i) => i.field)}
+          inputs={blueprintRequiredInputs.inputs.map((i) => i.field)}
           inputConsumersByKey={inputConsumersByKey}
-          missingNodeParams={requiredInputs.missingNodeParams}
+          missingNodeParams={blueprintRequiredInputs.missingNodeParams}
           nextRunIndex={runs.length + 1}
           onCancel={() => setShowStartRunModal(false)}
-          onOpenInputsConfig={() => setShowInputsModal(true)}
+          onOpenInputsConfig={() => setInputsModalScope('blueprint')}
           onSubmit={handleCreateAndStartRun}
         />
       )}
 
-      {showSaveModal && activeWorkflow && (
+      {showSaveModal && displayWorkflow && (
         <SaveModal
-          workflow={activeWorkflow}
+          workflow={displayWorkflow}
+          isRunMode={Boolean(activeRunId)}
           onSaveCurrent={handleSaveCurrentWorkflow}
           onSaveAsWorkflow={handleSaveAsNewWorkflow}
           onSaveAsTemplate={handleSaveAsTemplate}

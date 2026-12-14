@@ -396,6 +396,13 @@ export interface NodeIssuesEvent {
   state: NodeRuntimeState;
 }
 
+export interface WorkflowRunSnapshot {
+  name?: string;
+  note?: string;
+  inputs?: ToolParamField[];
+  nodes: WorkflowNode[];
+}
+
 export interface WorkflowRun {
   version: 1;
   id: string;
@@ -404,6 +411,7 @@ export interface WorkflowRun {
   status: RunStatus;
   inputs: Record<string, unknown>;
   paramOverridesByNode?: Record<string, Record<string, unknown>>;
+  snapshot?: WorkflowRunSnapshot;
   supervisor?: SupervisorRuntimeState;
   createdAt: string;
   updatedAt: string;

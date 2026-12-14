@@ -5,6 +5,7 @@ import { Icon } from './Icon';
 
 export interface SaveModalProps {
   workflow: WorkflowDocument;
+  isRunMode?: boolean;
   onSaveCurrent: (name: string) => Promise<void>;
   onSaveAsWorkflow: (name: string) => Promise<void>;
   onSaveAsTemplate: (name: string, clearParams: boolean) => Promise<void>;
@@ -13,6 +14,7 @@ export interface SaveModalProps {
 
 export const SaveModal: React.FC<SaveModalProps> = ({
   workflow,
+  isRunMode = false,
   onSaveCurrent,
   onSaveAsWorkflow,
   onSaveAsTemplate,
@@ -38,6 +40,8 @@ export const SaveModal: React.FC<SaveModalProps> = ({
     try {
       if (mode === 'template') {
         await onSaveAsTemplate(trimmed, clearParams);
+      } else if (isRunMode) {
+        await onSaveAsWorkflow(trimmed);
       } else {
         await onSaveCurrent(trimmed);
       }
@@ -125,7 +129,7 @@ export const SaveModal: React.FC<SaveModalProps> = ({
           {error && <p className="error-text">{error}</p>}
 
           <div className="modal-footer">
-            {mode === 'workflow' && (
+            {mode === 'workflow' && !isRunMode && (
               <button
                 type="button"
                 className="icon-btn"
@@ -140,7 +144,7 @@ export const SaveModal: React.FC<SaveModalProps> = ({
               className="primary-btn"
               disabled={submitting || !name.trim()}
             >
-              {mode === 'template' ? '存为模板' : '保存'}
+              {mode === 'template' ? '存为模板' : isRunMode ? '另存为新工作流' : '保存'}
             </button>
           </div>
         </form>

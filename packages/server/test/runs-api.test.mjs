@@ -645,3 +645,344 @@ test('blueprint execution stores runtime title separately and never pollutes par
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('blueprint and run snapshot edits do not sync bidirectionally', async () => {
+  const prevHome = process.env.TMIND_HOME;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmind-server-snapshot-isolation-'));
+  process.env.TMIND_HOME = tmpDir;
+
+  let server;
+  try {
+    server = await startServer({ port: 0, host: '127.0.0.1', workspaceCwd: tmpDir });
+    const base = server.url;
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'echo-step',
+          name: 'Echo Step',
+          category: 'Test',
+          mode: 'oneshot',
+          titleTemplate: '{{params.msg}}',
+          params: [{ key: 'msg', label: '消息', type: 'text', required: true }],
+          command: 'printf "echo:%s" {{shell:params.msg}}',
+        },
+      }),
+    });
+
+    // 1. Create workflow blueprint with note, inputs, and nodes A (pauseAfter) -> B
+    const wf = (
+      await (
+        await fetch(`${base}/api/workflows`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Snapshot Flow' }),
+        })
+      ).json()
+    ).workflow;
+
+    await fetch(`${base}/api/workflows/${wf.id}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        note: 'Blueprint initial note',
+        inputs: [{ key: 'tag', label: '标签', type: 'text', default: 'v1' }],
+      }),
+    });
+
+    const nodeA = (
+      await (
+        await fetch(`${base}/api/workflows/${wf.id}/nodes`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            parentId: 'root',
+            toolId: 'echo-step',
+            params: { msg: 'A-{{inputs.tag}}' },
+            pauseAfter: true,
+            autoRun: false,
+          }),
+        })
+      ).json()
+    ).node;
+
+    const nodeB = (
+      await (
+        await fetch(`${base}/api/workflows/${wf.id}/nodes`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            parentId: nodeA.id,
+            toolId: 'echo-step',
+            params: { msg: 'B-original' },
+            autoRun: false,
+          }),
+        })
+      ).json()
+    ).node;
+
+    // 2. Launch Run 1 (with a paramOverride on B) -> pauses at A
+    const run1 = (
+      await (
+        await fetch(`${base}/api/workflows/${wf.id}/runs`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: 'Run 1',
+            inputs: { tag: 'r1' },
+            paramOverridesByNode: { [nodeB.id]: { msg: 'B-override' } },
+          }),
+        })
+      ).json()
+    ).run;
+
+    await waitFor(async () => {
+      const r = await (await fetch(`${base}/api/workflows/${wf.id}/runs/${run1.id}`)).json();
+      return r.run.status === 'waiting' ? r.run : null;
+    });
+
+    // 3. Edit Blueprint: modify B's params, add C, update note -> must NOT affect Run 1
+    await fetch(`${base}/api/workflows/${wf.id}/nodes/${nodeB.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ params: { msg: 'B-blueprint-edited' }, autoRun: false }),
+    });
+    const nodeC = (
+      await (
+        await fetch(`${base}/api/workflows/${wf.id}/nodes`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            parentId: nodeA.id,
+            toolId: 'echo-step',
+            params: { msg: 'C-blueprint-only' },
+            autoRun: false,
+          }),
+        })
+      ).json()
+    ).node;
+    await fetch(`${base}/api/workflows/${wf.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ note: 'Blueprint edited note' }),
+    });
+
+    const run1AfterBpEdit = (
+      await (await fetch(`${base}/api/workflows/${wf.id}/runs/${run1.id}`)).json()
+    ).run;
+    assert.equal(run1AfterBpEdit.snapshot.note, 'Blueprint initial note');
+    assert.equal(run1AfterBpEdit.snapshot.nodes.some((n) => n.id === nodeC.id), false);
+    assert.equal(
+      run1AfterBpEdit.snapshot.nodes.find((n) => n.id === nodeB.id)?.params.msg,
+      'B-original'
+    );
+
+    // 4. Launch Run 2 -> should snapshot the UPDATED Blueprint (with C and edited B)
+    const run2 = (
+      await (
+        await fetch(`${base}/api/workflows/${wf.id}/runs`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Run 2', inputs: { tag: 'r2' }, start: false }),
+        })
+      ).json()
+    ).run;
+    assert.equal(run2.snapshot.note, 'Blueprint edited note');
+    assert.equal(run2.snapshot.nodes.some((n) => n.id === nodeC.id), true);
+    assert.equal(
+      run2.snapshot.nodes.find((n) => n.id === nodeB.id)?.params.msg,
+      'B-blueprint-edited'
+    );
+
+    // 5. Edit Run 1's snapshot: edit B (clears old override!), add D under B, paste E under A, edit note & inputs
+    const editRunBRes = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs/${run1.id}/nodes/${nodeB.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ params: { msg: 'B-run1-custom' }, autoRun: false }),
+      })
+    ).json();
+    assert.equal(
+      editRunBRes.run.snapshot.nodes.find((n) => n.id === nodeB.id)?.params.msg,
+      'B-run1-custom'
+    );
+    assert.equal(editRunBRes.run.paramOverridesByNode?.[nodeB.id], undefined);
+
+    const addRunDRes = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs/${run1.id}/nodes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          parentId: nodeB.id,
+          toolId: 'echo-step',
+          params: { msg: 'D-run1-only' },
+          autoRun: false,
+        }),
+      })
+    ).json();
+    const nodeD = addRunDRes.node;
+    assert.ok(nodeD.id);
+
+    const pasteRunRes = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs/${run1.id}/nodes/paste`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          parentId: nodeA.id,
+          nodes: [
+            {
+              id: 'clip_1',
+              parentId: null,
+              toolId: 'echo-step',
+              title: 'E-pasted',
+              params: { msg: 'E-pasted' },
+            },
+          ],
+        }),
+      })
+    ).json();
+    const pastedId = pasteRunRes.pastedRootIds[0];
+    assert.ok(pastedId);
+
+    // Delete pasted node from Run 1
+    const delPastedRes = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs/${run1.id}/nodes/${pastedId}`, {
+        method: 'DELETE',
+      })
+    ).json();
+    assert.equal(delPastedRes.run.snapshot.nodes.some((n) => n.id === pastedId), false);
+
+    // Update Run 1 snapshot note & inputs
+    const patchMetaRes = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs/${run1.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          note: 'Run 1 custom note',
+          snapshotInputs: [{ key: 'custom', label: '自定义', type: 'text' }],
+        }),
+      })
+    ).json();
+    assert.equal(patchMetaRes.run.snapshot.note, 'Run 1 custom note');
+    assert.equal(patchMetaRes.run.snapshot.inputs.length, 1);
+
+    // 6. Continue Run 1 -> executes Run 1's customized B ('B-run1-custom') and custom D ('D-run1-only'), NOT Blueprint's C
+    const contResp = await fetch(
+      `${base}/api/workflows/${wf.id}/runs/${run1.id}/nodes/${nodeA.id}/continue`,
+      { method: 'POST' }
+    );
+    assert.equal(contResp.status, 200);
+
+    const finishedRun1 = await waitFor(async () => {
+      const r = await (await fetch(`${base}/api/workflows/${wf.id}/runs/${run1.id}`)).json();
+      return r.run.status === 'success' ? r.run : null;
+    });
+    assert.equal(finishedRun1.states[nodeB.id].output.trim(), 'echo:B-run1-custom');
+    assert.equal(finishedRun1.states[nodeD.id].output.trim(), 'echo:D-run1-only');
+    assert.equal(finishedRun1.states[nodeC.id], undefined);
+
+    // Inspect API reflects Run 1's customized snapshot nodes
+    const inspectData = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs/${run1.id}/inspect`)
+    ).json();
+    assert.equal(inspectData.nodes.some((n) => n.id === nodeD.id), true);
+    assert.equal(inspectData.nodes.some((n) => n.id === nodeC.id), false);
+
+    // 7. Verify Blueprint and Run 2 remain completely unaffected by Run 1's edits
+    const bpAfterRunEdits = (await (await fetch(`${base}/api/workflows/${wf.id}`)).json()).workflow;
+    assert.equal(bpAfterRunEdits.note, 'Blueprint edited note');
+    assert.equal(bpAfterRunEdits.inputs[0].key, 'tag');
+    assert.equal(bpAfterRunEdits.nodes.some((n) => n.id === nodeD.id), false);
+    assert.equal(bpAfterRunEdits.nodes.some((n) => n.id === nodeC.id), true);
+    assert.equal(
+      bpAfterRunEdits.nodes.find((n) => n.id === nodeB.id)?.params.msg,
+      'B-blueprint-edited'
+    );
+
+    const run2AfterRun1Edits = (
+      await (await fetch(`${base}/api/workflows/${wf.id}/runs/${run2.id}`)).json()
+    ).run;
+    assert.equal(run2AfterRun1Edits.snapshot.note, 'Blueprint edited note');
+    assert.equal(run2AfterRun1Edits.snapshot.nodes.some((n) => n.id === nodeD.id), false);
+    assert.equal(run2AfterRun1Edits.snapshot.nodes.some((n) => n.id === nodeC.id), true);
+
+    // 8. Save-as workflow & template from Run 1 preserves Run 1's custom snapshot without touching Blueprint
+    const savedAsWf = (
+      await (
+        await fetch(`${base}/api/workflows/${wf.id}/save-as`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'From Run 1', runId: run1.id }),
+        })
+      ).json()
+    ).workflow;
+    assert.equal(savedAsWf.note, 'Run 1 custom note');
+    assert.equal(
+      savedAsWf.nodes.some((n) => n.params?.msg === 'D-run1-only'),
+      true
+    );
+    assert.equal(
+      savedAsWf.nodes.some((n) => n.params?.msg === 'C-blueprint-only'),
+      false
+    );
+
+    const savedTpl = (
+      await (
+        await fetch(`${base}/api/templates`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fromWorkflowId: wf.id,
+            fromRunId: run1.id,
+            name: 'Template From Run 1',
+          }),
+        })
+      ).json()
+    ).template;
+    assert.equal(
+      savedTpl.nodes.some((n) => n.params?.msg === 'D-run1-only'),
+      true
+    );
+
+    // 9. Legacy run without persisted snapshot lazily materializes snapshot on edit without mutating blueprint
+    const runFilePath = path.join(tmpDir, 'runs', wf.id, run2.id, 'run.json');
+    const rawRun2 = JSON.parse(fs.readFileSync(runFilePath, 'utf-8'));
+    delete rawRun2.snapshot;
+    fs.writeFileSync(runFilePath, JSON.stringify(rawRun2, null, 2), 'utf-8');
+
+    // Restart server to clear in-memory activeRuns cache
+    await server.close();
+    server = await startServer({ port: 0, host: '127.0.0.1', workspaceCwd: tmpDir });
+    const base2 = server.url;
+
+    const legacyEditRes = await (
+      await fetch(`${base2}/api/workflows/${wf.id}/runs/${run2.id}/nodes/${nodeB.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ params: { msg: 'B-legacy-run-edit' }, autoRun: false }),
+      })
+    ).json();
+    assert.equal(
+      legacyEditRes.run.snapshot.nodes.find((n) => n.id === nodeB.id)?.params.msg,
+      'B-legacy-run-edit'
+    );
+
+    const bpAfterLegacyEdit = (await (await fetch(`${base2}/api/workflows/${wf.id}`)).json()).workflow;
+    assert.equal(
+      bpAfterLegacyEdit.nodes.find((n) => n.id === nodeB.id)?.params.msg,
+      'B-blueprint-edited'
+    );
+  } finally {
+    if (server) {
+      await server.close();
+    }
+    if (prevHome === undefined) {
+      delete process.env.TMIND_HOME;
+    } else {
+      process.env.TMIND_HOME = prevHome;
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

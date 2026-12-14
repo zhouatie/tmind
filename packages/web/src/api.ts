@@ -237,10 +237,17 @@ export const api = {
       method: 'DELETE',
     });
   },
-  saveWorkflowAs(id: string, name: string): Promise<{ workflow: WorkflowDocument }> {
+  saveWorkflowAs(
+    id: string,
+    name: string,
+    options?: { runId?: string }
+  ): Promise<{ workflow: WorkflowDocument }> {
     return request(`/api/workflows/${encodeURIComponent(id)}/save-as`, {
       method: 'POST',
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({
+        name,
+        ...(options?.runId ? { runId: options.runId } : {}),
+      }),
     });
   },
 
@@ -249,6 +256,7 @@ export const api = {
   },
   saveAsTemplate(payload: {
     fromWorkflowId: string;
+    fromRunId?: string;
     name: string;
     clearParams?: boolean;
   }): Promise<{ template: TemplateDocument }> {
@@ -499,6 +507,122 @@ export const api = {
   getRun(workflowId: string, runId: string): Promise<{ run: WorkflowRun }> {
     return request(
       `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}`
+    );
+  },
+  updateRunSnapshot(
+    workflowId: string,
+    runId: string,
+    payload: {
+      name?: string;
+      note?: string;
+      snapshotInputs?: ToolParamField[];
+    }
+  ): Promise<{ run: WorkflowRun }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+  createRunNode(
+    workflowId: string,
+    runId: string,
+    payload: {
+      parentId: string;
+      toolId: string;
+      title?: string;
+      params?: Record<string, unknown>;
+      pauseAfter?: boolean;
+      autoRun?: boolean;
+    }
+  ): Promise<{ run: WorkflowRun; node: WorkflowNode }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+  updateRunNode(
+    workflowId: string,
+    runId: string,
+    nodeId: string,
+    payload: {
+      title?: string;
+      params?: Record<string, unknown>;
+      pauseAfter?: boolean;
+      autoRun?: boolean;
+    }
+  ): Promise<{ run: WorkflowRun }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+  deleteRunNode(
+    workflowId: string,
+    runId: string,
+    nodeId: string,
+    options?: { cleanup?: boolean; force?: boolean }
+  ): Promise<{ run: WorkflowRun; deletedIds: string[] }> {
+    const params = new URLSearchParams();
+    if (options?.cleanup) params.set('cleanup', '1');
+    if (options?.force) params.set('force', '1');
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}${qs}`,
+      { method: 'DELETE' }
+    );
+  },
+  batchDeleteRunNodes(
+    workflowId: string,
+    runId: string,
+    nodeIds: string[],
+    options?: { cleanup?: boolean; force?: boolean }
+  ): Promise<{ run: WorkflowRun; deletedIds: string[] }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/batch-delete`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          nodeIds,
+          ...(options?.cleanup ? { cleanup: true } : {}),
+          ...(options?.force ? { force: true } : {}),
+        }),
+      }
+    );
+  },
+  pasteRunNodes(
+    workflowId: string,
+    runId: string,
+    payload: {
+      parentId: string;
+      nodes: Array<{
+        id: string;
+        parentId: string | null;
+        toolId: string;
+        title: string;
+        params: Record<string, unknown>;
+        pauseAfter?: boolean;
+      }>;
+    }
+  ): Promise<{
+    run: WorkflowRun;
+    pastedRootIds: string[];
+    pastedNodes: WorkflowNode[];
+  }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/paste`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
     );
   },
   deleteRun(
