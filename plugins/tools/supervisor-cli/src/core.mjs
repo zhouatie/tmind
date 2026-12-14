@@ -5,59 +5,24 @@ import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { TmindControlClient } from './client.mjs';
 
-const DECISION_SCHEMA = {
-  type: 'object',
-  additionalProperties: false,
-  required: ['diagnosis', 'action'],
-  properties: {
-    diagnosis: {
-      type: 'string',
-      description: '简明扼要的根因诊断（中文，1-3 句）',
-    },
-    action: {
-      type: 'string',
-      enum: [
-        'follow_up',
-        'run_node',
-        'continue_node',
-        'stop_node',
-        'tree_select_and_run',
-        'shell',
-        'wait',
-        'complete',
-        'escalate',
-      ],
-    },
-    nodeId: { type: 'string' },
-    message: { type: 'string' },
-    continueOnSuccess: { type: 'boolean' },
-    cascade: { type: 'boolean' },
-    waitForCompletion: { type: 'boolean' },
-    command: { type: 'string' },
-    cwd: { type: 'string' },
-    selectedTreeNodeIds: {
-      type: 'array',
-      items: { type: 'string' },
-    },
-    waitSeconds: { type: 'number' },
-    reason: { type: 'string' },
-    nextStep: {
-      type: 'object',
-      additionalProperties: false,
-      properties: {
-        action: {
-          type: 'string',
-          enum: ['run_node', 'continue_node', 'follow_up', 'stop_node'],
-        },
-        nodeId: { type: 'string' },
-        cascade: { type: 'boolean' },
-        message: { type: 'string' },
-        continueOnSuccess: { type: 'boolean' },
-      },
-      required: ['action', 'nodeId'],
-    },
-  },
-};
+const VALID_ACTIONS = new Set([
+  'follow_up',
+  'run_node',
+  'continue_node',
+  'stop_node',
+  'tree_select_and_run',
+  'shell',
+  'wait',
+  'complete',
+  'escalate',
+]);
+
+const VALID_NEXT_STEP_ACTIONS = new Set([
+  'run_node',
+  'continue_node',
+  'follow_up',
+  'stop_node',
+]);
 
 const DANGEROUS_SHELL_PATTERNS = [
   /(^|[;&|\s])rm\s+-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*\s+(\/(\s|$)|~(\/|\s|$)|\$HOME(\/|\s|$))/,
@@ -119,6 +84,484 @@ export function extractJsonObject(rawText) {
   if (firstBrace >= 0 && lastBrace > firstBrace) {
     const sliced = tryParse(text.slice(firstBrace, lastBrace + 1));
     if (sliced) return sliced;
+  }
+
+  return null;
+}
+
+export function parseAgentEnvelope(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) {
+    return { text: '', threadId: '', threadLink: '', error: '', isEnvelope: false };
+  }
+
+  const tryParseObj = (str) => {
+    try {
+      const parsed = JSON.parse(str);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  };
+
+  let obj = tryParseObj(text);
+  if (!obj) {
+    const lines = text
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter(Boolean);
+    for (let i = lines.length - 1; i >= 0; i -= 1) {
+      if (lines[i].startsWith('{')) {
+        const candidate = tryParseObj(lines[i]);
+        if (candidate) {
+          obj = candidate;
+          break;
+        }
+      }
+    }
+  }
+
+  if (
+    obj &&
+    typeof obj.action !== 'string' &&
+    (typeof obj.reply === 'string' ||
+      typeof obj.text === 'string' ||
+      typeof obj.threadId === 'string' ||
+      typeof obj.backend === 'string')
+  ) {
+    const innerText =
+      typeof obj.reply === 'string'
+        ? obj.reply
+        : typeof obj.text === 'string'
+          ? obj.text
+          : '';
+    return {
+      text: innerText.trim(),
+      threadId: typeof obj.threadId === 'string' ? obj.threadId.trim() : '',
+      threadLink: typeof obj.threadLink === 'string' ? obj.threadLink.trim() : '',
+      error: typeof obj.error === 'string' ? obj.error.trim() : '',
+      isEnvelope: true,
+    };
+  }
+
+  return { text, threadId: '', threadLink: '', error: '', isEnvelope: false };
+}
+
+function stripInlineWrappers(raw) {
+  let s = String(raw || '').trim();
+  s = s.replace(/^\*\*([\s\S]*)\*\*$/, '$1').trim();
+  s = s.replace(/^`([^`]*)`$/, '$1').trim();
+  s = s.replace(/^["'“”‘’](.*)["'“”‘’]$/, '$1').trim();
+  return s;
+}
+
+function parseBoolValue(raw) {
+  const s = stripInlineWrappers(raw).toLowerCase();
+  if (!s) return undefined;
+  if (/^(true|yes|y|1|是|开启|启用)$/.test(s)) return true;
+  if (/^(false|no|n|0|否|关闭|禁用)$/.test(s)) return false;
+  return undefined;
+}
+
+function parseActionToken(raw, allowedSet) {
+  const cleaned = stripInlineWrappers(raw).toLowerCase();
+  if (!cleaned) return '';
+  if (allowedSet.has(cleaned)) return cleaned;
+  const backtickMatch = String(raw || '').match(/`([a-z_]+)`/i);
+  if (backtickMatch && allowedSet.has(backtickMatch[1].toLowerCase())) {
+    return backtickMatch[1].toLowerCase();
+  }
+  const tokenMatch = cleaned.match(
+    /\b(follow_up|run_node|continue_node|stop_node|tree_select_and_run|shell|wait|complete|escalate)\b/
+  );
+  if (tokenMatch && allowedSet.has(tokenMatch[1])) {
+    return tokenMatch[1];
+  }
+  return '';
+}
+
+function parseNodeIdValue(raw) {
+  const str = String(raw || '').trim();
+  if (!str) return '';
+  const backtickMatch = str.match(/`([^`\s]+)`/);
+  const candidate = backtickMatch
+    ? backtickMatch[1].trim()
+    : stripInlineWrappers(str)
+        .split(/[\s（(]/)[0]
+        ?.trim() || '';
+  if (!candidate || /^(无|none|null|n\/a|-|—)$/i.test(candidate)) {
+    return '';
+  }
+  return candidate;
+}
+
+function parseIdListValue(raw) {
+  const str = stripInlineWrappers(raw);
+  if (!str || /^(无|none|null|n\/a|-|—)$/i.test(str)) return [];
+  return str
+    .split(/[,，、\s]+/)
+    .map((item) => stripInlineWrappers(item))
+    .filter((item) => item && !/^(无|none|null|-)$/i.test(item));
+}
+
+function unwrapCodeFence(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return '';
+  const fenceMatch = text.match(/^```[^\n]*\n([\s\S]*?)\n```$/);
+  if (fenceMatch) {
+    return fenceMatch[1].trim();
+  }
+  const innerFence = text.match(/```[^\n]*\n([\s\S]*?)\n```/);
+  if (innerFence) {
+    return innerFence[1].trim();
+  }
+  return stripInlineWrappers(text);
+}
+
+function mapSectionHeading(rawHeading) {
+  const normalized = stripInlineWrappers(rawHeading)
+    .replace(/[（(][^）)]*[）)]/g, '')
+    .replace(/[：:]\s*$/, '')
+    .trim()
+    .toLowerCase();
+  if (
+    normalized === '诊断' ||
+    normalized === '根因诊断' ||
+    normalized === '状态诊断' ||
+    normalized === '分析' ||
+    normalized === '根因分析' ||
+    normalized === 'diagnosis'
+  ) {
+    return 'diagnosis';
+  }
+  if (
+    normalized === '决策' ||
+    normalized === '决策动作' ||
+    normalized === '处理方案' ||
+    normalized === '行动' ||
+    normalized === '执行决策' ||
+    normalized === 'decision'
+  ) {
+    return 'decision';
+  }
+  if (
+    normalized === '发送指令' ||
+    normalized === '修复指令' ||
+    normalized === '追加指令' ||
+    normalized === '指令内容' ||
+    normalized === '指令' ||
+    normalized === 'message'
+  ) {
+    return 'message';
+  }
+  if (
+    normalized === '后续指令' ||
+    normalized === '下一步指令' ||
+    normalized === 'next message' ||
+    normalized === 'next_message'
+  ) {
+    return 'nextMessage';
+  }
+  if (
+    normalized === '执行命令' ||
+    normalized === '修复命令' ||
+    normalized === 'shell命令' ||
+    normalized === 'shell 命令' ||
+    normalized === '命令' ||
+    normalized === 'command'
+  ) {
+    return 'command';
+  }
+  if (
+    normalized === '结论' ||
+    normalized === '原因' ||
+    normalized === '说明' ||
+    normalized === '验收结论' ||
+    normalized === '升级原因' ||
+    normalized === 'reason'
+  ) {
+    return 'reason';
+  }
+  return '';
+}
+
+function parseDecisionKeyValues(text) {
+  const result = {};
+  const nextStep = {};
+  const lines = String(text || '').split('\n');
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    const cleaned = trimmed.replace(/^(?:[-*+]\s+|\d+[.)]\s+)/, '').trim();
+    const sepMatch = cleaned.match(/^([^:：]+?)\s*[:：]\s*(.*)$/);
+    if (!sepMatch) continue;
+    const rawKey = stripInlineWrappers(sepMatch[1])
+      .replace(/[（(][^）)]*[）)]/g, '')
+      .trim()
+      .toLowerCase();
+    const val = sepMatch[2].trim();
+    if (!rawKey || !val) continue;
+
+    if (rawKey === '动作' || rawKey === '决策动作' || rawKey === 'action') {
+      const act = parseActionToken(val, VALID_ACTIONS);
+      if (act) result.action = act;
+    } else if (
+      rawKey === '目标节点' ||
+      rawKey === '节点' ||
+      rawKey === '节点id' ||
+      rawKey === 'nodeid' ||
+      rawKey === 'node'
+    ) {
+      const nid = parseNodeIdValue(val);
+      if (nid) result.nodeId = nid;
+    } else if (
+      rawKey === '等待秒数' ||
+      rawKey === '等待时间' ||
+      rawKey === '等待' ||
+      rawKey === 'waitseconds'
+    ) {
+      const numMatch = val.match(/\d+(?:\.\d+)?/);
+      if (numMatch) {
+        const num = Number(numMatch[0]);
+        if (Number.isFinite(num)) result.waitSeconds = num;
+      }
+    } else if (rawKey === '级联下游' || rawKey === '级联' || rawKey === 'cascade') {
+      const b = parseBoolValue(val);
+      if (typeof b === 'boolean') result.cascade = b;
+    } else if (
+      rawKey === '完成后继续下游' ||
+      rawKey === '成功后继续下游' ||
+      rawKey === '成功后自动推进' ||
+      rawKey === '自动推进' ||
+      rawKey === 'continueonsuccess'
+    ) {
+      const b = parseBoolValue(val);
+      if (typeof b === 'boolean') result.continueOnSuccess = b;
+    } else if (rawKey === '等待完成' || rawKey === 'waitforcompletion') {
+      const b = parseBoolValue(val);
+      if (typeof b === 'boolean') result.waitForCompletion = b;
+    } else if (rawKey === '工作目录' || rawKey === 'cwd') {
+      const cwd = stripInlineWrappers(val);
+      if (cwd && !/^(无|none|null|-)$/i.test(cwd)) result.cwd = cwd;
+    } else if (
+      rawKey === '选中用例' ||
+      rawKey === '目标用例' ||
+      rawKey === '用例id' ||
+      rawKey === 'selectedtreenodeids'
+    ) {
+      const ids = parseIdListValue(val);
+      if (ids.length > 0) result.selectedTreeNodeIds = ids;
+    } else if (rawKey === '原因' || rawKey === '结论' || rawKey === '说明' || rawKey === 'reason') {
+      const reason = stripInlineWrappers(val);
+      if (reason && !/^(无|none|null|-)$/i.test(reason)) result.reason = reason;
+    } else if (rawKey === '执行命令' || rawKey === '命令' || rawKey === 'command') {
+      const cmd = stripInlineWrappers(val);
+      if (cmd && !/^(无|none|null|-)$/i.test(cmd)) result.command = cmd;
+    } else if (
+      rawKey === '后续动作' ||
+      rawKey === '下一步动作' ||
+      rawKey === 'nextaction' ||
+      rawKey === 'nextstep.action'
+    ) {
+      const act = parseActionToken(val, VALID_NEXT_STEP_ACTIONS);
+      if (act) nextStep.action = act;
+    } else if (
+      rawKey === '后续节点' ||
+      rawKey === '下一步节点' ||
+      rawKey === 'nextnodeid' ||
+      rawKey === 'nextstep.nodeid'
+    ) {
+      const nid = parseNodeIdValue(val);
+      if (nid) nextStep.nodeId = nid;
+    } else if (
+      rawKey === '后续级联' ||
+      rawKey === '下一步级联' ||
+      rawKey === 'nextcascade' ||
+      rawKey === 'nextstep.cascade'
+    ) {
+      const b = parseBoolValue(val);
+      if (typeof b === 'boolean') nextStep.cascade = b;
+    } else if (
+      rawKey === '后续继续下游' ||
+      rawKey === '下一步继续下游' ||
+      rawKey === 'nextstep.continueonsuccess'
+    ) {
+      const b = parseBoolValue(val);
+      if (typeof b === 'boolean') nextStep.continueOnSuccess = b;
+    } else if (rawKey === '后续步骤' || rawKey === '下一步' || rawKey === 'nextstep') {
+      const act = parseActionToken(val, VALID_NEXT_STEP_ACTIONS);
+      if (act) {
+        nextStep.action = act;
+        const afterAct = val
+          .replace(new RegExp(`\`?${act}\`?`, 'i'), '')
+          .replace(/^[\s:：\-–—>→]+/, '')
+          .trim();
+        const nid = parseNodeIdValue(afterAct);
+        if (nid) nextStep.nodeId = nid;
+        const cascadeMatch = val.match(/(?:cascade|级联(?:下游)?)\s*[:=：]\s*([^\s)）,，]+)/i);
+        if (cascadeMatch) {
+          const b = parseBoolValue(cascadeMatch[1]);
+          if (typeof b === 'boolean') nextStep.cascade = b;
+        }
+      }
+    }
+  }
+
+  return { fields: result, nextStep };
+}
+
+export function parseMarkdownDecision(rawText) {
+  const text = String(rawText || '').replace(/\r\n/g, '\n').trim();
+  if (!text) return null;
+
+  const sections = {
+    diagnosis: [],
+    decision: [],
+    message: [],
+    nextMessage: [],
+    command: [],
+    reason: [],
+  };
+  const preamble = [];
+  let current = '';
+  let inFence = false;
+
+  for (const line of text.split('\n')) {
+    const trimmed = line.trim();
+    if (/^```/.test(trimmed)) {
+      inFence = !inFence;
+      if (current) sections[current].push(line);
+      else preamble.push(line);
+      continue;
+    }
+
+    if (!inFence) {
+      const headingMatch = trimmed.match(/^#{1,4}\s+(.+?)\s*$/);
+      if (headingMatch) {
+        const mapped = mapSectionHeading(headingMatch[1]);
+        if (mapped) {
+          current = mapped;
+          continue;
+        }
+      }
+
+      const allowBoldSectionSwitch =
+        current !== 'message' && current !== 'nextMessage' && current !== 'command';
+      if (allowBoldSectionSwitch) {
+        const boldMatch = trimmed.match(/^\*\*([^*]+?)\*\*\s*[:：]?\s*(.*)$/);
+        if (boldMatch) {
+          const mapped = mapSectionHeading(boldMatch[1]);
+          if (mapped) {
+            current = mapped;
+            if (boldMatch[2]?.trim()) {
+              sections[current].push(boldMatch[2].trim());
+            }
+            continue;
+          }
+        }
+      }
+    }
+
+    if (current) {
+      sections[current].push(line);
+    } else {
+      preamble.push(line);
+    }
+  }
+
+  const decisionSource =
+    sections.decision.length > 0 ? sections.decision.join('\n') : preamble.join('\n');
+  const { fields, nextStep } = parseDecisionKeyValues(decisionSource);
+  if (!fields.action || !VALID_ACTIONS.has(fields.action)) {
+    return null;
+  }
+
+  const diagnosisText = sections.diagnosis.join('\n').trim();
+  const messageText = sections.message.join('\n').trim();
+  const nextMessageText = sections.nextMessage.join('\n').trim();
+  const commandText = unwrapCodeFence(sections.command.join('\n'));
+  const reasonText = sections.reason.join('\n').trim();
+
+  const decision = {
+    diagnosis: diagnosisText || reasonText || fields.reason || '完成状态分析',
+    action: fields.action,
+  };
+
+  if (fields.nodeId) decision.nodeId = fields.nodeId;
+  if (messageText) decision.message = messageText;
+  if (typeof fields.continueOnSuccess === 'boolean') {
+    decision.continueOnSuccess = fields.continueOnSuccess;
+  }
+  if (typeof fields.cascade === 'boolean') {
+    decision.cascade = fields.cascade;
+  }
+  if (typeof fields.waitForCompletion === 'boolean') {
+    decision.waitForCompletion = fields.waitForCompletion;
+  }
+  if (commandText || fields.command) {
+    decision.command = commandText || fields.command;
+  }
+  if (fields.cwd) decision.cwd = fields.cwd;
+  if (fields.selectedTreeNodeIds?.length) {
+    decision.selectedTreeNodeIds = fields.selectedTreeNodeIds;
+  }
+  if (typeof fields.waitSeconds === 'number') {
+    decision.waitSeconds = fields.waitSeconds;
+  }
+  if (reasonText || fields.reason) {
+    decision.reason = reasonText || fields.reason;
+  }
+
+  if (nextStep.action && nextStep.nodeId && VALID_NEXT_STEP_ACTIONS.has(nextStep.action)) {
+    decision.nextStep = {
+      action: nextStep.action,
+      nodeId: nextStep.nodeId,
+      ...(typeof nextStep.cascade === 'boolean' ? { cascade: nextStep.cascade } : {}),
+      ...(typeof nextStep.continueOnSuccess === 'boolean'
+        ? { continueOnSuccess: nextStep.continueOnSuccess }
+        : {}),
+      ...(nextMessageText ? { message: nextMessageText } : {}),
+    };
+  }
+
+  return decision;
+}
+
+export function parseDecision(rawText) {
+  const envelope = parseAgentEnvelope(rawText);
+  const text = envelope.text;
+  if (!text) return null;
+
+  // Backwards compatibility: direct JSON decision (e.g., custom --ai-cmd or mock brain)
+  if (text.startsWith('{')) {
+    const directJson = extractJsonObject(text);
+    if (
+      directJson &&
+      typeof directJson.action === 'string' &&
+      VALID_ACTIONS.has(directJson.action)
+    ) {
+      return directJson;
+    }
+  }
+
+  // Primary format: human-readable structured Markdown
+  const mdDecision = parseMarkdownDecision(text);
+  if (mdDecision) {
+    return mdDecision;
+  }
+
+  // Fallback: fenced or embedded JSON object
+  const fallbackJson = extractJsonObject(text);
+  if (
+    fallbackJson &&
+    typeof fallbackJson.action === 'string' &&
+    VALID_ACTIONS.has(fallbackJson.action)
+  ) {
+    return fallbackJson;
   }
 
   return null;
@@ -221,7 +664,22 @@ function runSubprocess(command, { cwd, env, timeoutMs = 120_000 } = {}) {
   });
 }
 
-function buildDecisionPrompt({ snapshot, triggers, logsByNode, history, config }) {
+export function buildSupervisorThreadTitle(snapshot) {
+  const wfName = String(snapshot.workflow?.name || snapshot.workflow?.id || '流水线').trim();
+  const runName = String(snapshot.run?.name || '').trim();
+  const base = runName ? `监工 · ${wfName} · ${runName}` : `监工 · ${wfName}`;
+  return base.length > 64 ? `${base.slice(0, 61)}...` : base;
+}
+
+export function buildDecisionPrompt({
+  snapshot,
+  triggers,
+  logsByNode,
+  history,
+  config,
+  isFollowUp = false,
+  turnNumber = 1,
+}) {
   const goalText = config.goal || '让所有流水线节点成功执行，且所有自动化测试/导图用例无失败或阻塞项';
   const nodeLines = (snapshot.nodes || [])
     .filter((n) => n.kind === 'tool')
@@ -266,13 +724,30 @@ function buildDecisionPrompt({ snapshot, triggers, logsByNode, history, config }
     .join('\n');
 
   const logSections = Object.entries(logsByNode || {})
-    .map(([nodeId, text]) => `### Node ${nodeId} 日志尾部\n\`\`\`\n${String(text || '').slice(-4000)}\n\`\`\``)
+    .map(([nodeId, text]) => `#### Node ${nodeId} 日志尾部\n\`\`\`\n${String(text || '').slice(-4000)}\n\`\`\``)
     .join('\n\n');
 
   const historyText = (history || [])
     .slice(-12)
     .map((e) => `- [R${e.round}/${e.kind}${e.action ? `:${e.action}` : ''}] ${e.summary}`)
     .join('\n');
+
+  if (isFollowUp) {
+    return `## 流水线状态更新（第 ${turnNumber} 次巡检）
+- Run: ${snapshot.run?.name || snapshot.run?.id} (status=${snapshot.run?.status})
+- 预算: 已介入 ${snapshot.run?.supervisor?.interventions ?? 0} / ${config.maxInterventions} 次，单节点最大重试 ${config.maxNodeRetries} 次
+- 允许轻量 Shell 修环境: ${config.allowShell ? '是' : '否'}
+
+### 本次唤醒触发事件
+${triggerText || '- (manual check)'}
+
+### 流水线节点最新状态
+${nodeLines || '(无工具节点)'}
+
+${logSections ? `### 相关节点日志证据\n${logSections}` : ''}
+
+请继续使用清晰易读的中文 Markdown 输出本轮判断（包含 \`### 诊断\` 与 \`### 决策\`，按需附 \`### 发送指令\` / \`### 执行命令\` / \`### 结论\`），不要输出裸 JSON。`;
+  }
 
   return `你是一个事件驱动的通用流水线监工（Supervisor），负责盯紧当前工作流轮次直至达成目标。
 你不绑定任何特定插件，必须完全根据节点元数据、日志和结构化树结果做出精准、最小代价的决策。
@@ -298,24 +773,54 @@ ${historyText ? `## 历史监工轨迹\n${historyText}` : ''}
 
 ## 决策准则（极其重要）
 1. **代码/业务 Bug 闭环**：如果测试/构建/校验节点失败、卡死，或完成后 treeView 中存在 failed/blocked 用例，先分析根因：
-   - 若上游存在 \`followUp=READY\` 的编码/对话会话节点，优先使用 \`action: "follow_up"\` 向该节点发送**完整、结构化、可直接动手的修复指令**（包含失败用例名、报错栈、相关截图/报告路径、复现方式），设 \`continueOnSuccess: false\`、\`waitForCompletion: true\`，并在 \`nextStep\` 中指定修复完成后要重新执行的节点（例如 \`{ "action": "run_node", "nodeId": "<测试节点ID>", "cascade": true }\`）。
+   - 若上游存在 \`followUp=READY\` 的编码/对话会话节点，优先使用 \`follow_up\` 向该节点发送**完整、结构化、可直接动手的修复指令**（包含失败用例名、报错栈、相关截图/报告路径、复现方式），设 \`完成后继续下游: false\`、\`等待完成: true\`，并在后续步骤中指定修复完成后要重新执行的节点（例如 \`后续动作: run_node\`、\`后续节点: <测试节点ID>\`、\`后续级联: true\`）。
    - 如果报错源于上游 \`daemon\` 服务崩溃或未就绪，先重启该 daemon 节点或修复代码后再重启服务并重跑测试。
-2. **卡死处理**：若节点触发 \`node:stalled\`，先看日志判断是慢速正常推进（用 \`action: "wait"\`）还是真正挂死（用 \`action: "stop_node"\`，必要时配合 \`nextStep\` 或在下一轮修复重跑）。
-3. **轻量环境自愈**：仅当确认是环境类卡点（如端口占用、锁文件残留、缺失本地依赖、临时进程卡住）且允许 shell 时，用 \`action: "shell"\` 执行简短安全的修复命令，并用 \`nextStep\` 重跑受影响节点。不要用 shell 直接越权篡改业务代码（业务代码优先交给支持 \`followUp\` 的开发节点）。
+2. **卡死处理**：若节点触发 \`node:stalled\`，先看日志判断是慢速正常推进（用 \`wait\`）还是真正挂死（用 \`stop_node\`，必要时配合后续动作或在下一轮修复重跑）。
+3. **轻量环境自愈**：仅当确认是环境类卡点（如端口占用、锁文件残留、缺失本地依赖、临时进程卡住）且允许 shell 时，用 \`shell\` 执行简短安全的修复命令，并用后续步骤重跑受影响节点。不要用 shell 直接越权篡改业务代码（业务代码优先交给支持 \`followUp\` 的开发节点）。
 4. **人工闸门尊重**：若节点标有 \`HUMAN_GATE_ONLY=true\` 且处于 \`waiting\`，严禁调用 \`continue_node\` 自动放行，请使用 \`escalate\` 请人工确认。
 5. **等待中的会话节点**：如果普通 \`waiting\` 节点（非 \`HUMAN_GATE_ONLY\`）卡在等待推进，且上游已有明确目标/任务未完成，可用 \`continue_node\` 推进或 \`follow_up\` 追加明确指示。
-6. **目标达成**：如果所有必要节点均 \`success\` 或 \`ready\`，且无失败/阻塞用例，且满足 Goal，返回 \`action: "complete"\`。
-7. **无法自动解决**：遇到需要人工凭证/权限、需求歧义、或连续无进展时，返回 \`action: "escalate"\` 并在 \`reason\` 中给出清晰排查结论与建议动作。
+6. **目标达成**：如果所有必要节点均 \`success\` 或 \`ready\`，且无失败/阻塞用例，且满足 Goal，返回 \`complete\`。
+7. **无法自动解决**：遇到需要人工凭证/权限、需求歧义、或连续无进展时，返回 \`escalate\` 并在 \`### 结论\` 中给出清晰排查结论与建议动作。
 
-请严格只输出一个符合 JSON Schema 的 JSON 对象，不要输出任何额外说明文字。`;
+## 输出格式（必须遵守，供人工阅读且便于程序解析）
+请使用清晰、简洁的中文 Markdown 回复，**不要输出裸 JSON**。固定包含 \`### 诊断\` 和 \`### 决策\` 两个段落，按动作需要附带 \`### 发送指令\`、\`### 执行命令\` 或 \`### 结论\`：
+
+\`\`\`markdown
+### 诊断
+（1-3 句简明扼要的中文根因诊断与当前进展判断）
+
+### 决策
+- 动作：<follow_up | run_node | continue_node | stop_node | tree_select_and_run | shell | wait | complete | escalate>
+- 目标节点：<nodeId，若无则省略此行>
+- 等待秒数：<仅 wait 时填写，如 30>
+- 级联下游：<true | false，仅 run_node / tree_select_and_run 时按需填写>
+- 等待完成：<true | false，仅 follow_up 时按需填写>
+- 完成后继续下游：<true | false，仅 follow_up 时按需填写>
+- 选中用例：<逗号分隔的 treeNodeId，仅 tree_select_and_run 时填写>
+- 工作目录：<仅 shell 需要覆盖目录时填写>
+- 后续动作：<run_node | continue_node | follow_up | stop_node，按需填写>
+- 后续节点：<nodeId，配合后续动作填写>
+- 后续级联：<true | false，配合后续动作填写>
+
+### 发送指令
+（仅动作是 follow_up 时提供，直接写给目标节点的完整修复指令）
+
+### 执行命令
+\`\`\`bash
+（仅动作是 shell 时提供）
+\`\`\`
+
+### 结论
+（仅 complete 或 escalate 时提供，说明验收结论或需要人工处理的建议）
+\`\`\`
+
+省略当前动作不需要的可选行与可选段落，只保留真正相关的字段。`;
 }
 
-async function askAiDecision({ prompt, config, aiCmd }) {
+async function invokeAgentOnce({ prompt, config, aiCmd, cwd, title, threadId }) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmind-supervisor-'));
   const promptFile = path.join(tmpDir, 'prompt.md');
-  const schemaFile = path.join(tmpDir, 'schema.json');
   fs.writeFileSync(promptFile, prompt, 'utf-8');
-  fs.writeFileSync(schemaFile, JSON.stringify(DECISION_SCHEMA, null, 2), 'utf-8');
 
   try {
     let cmd;
@@ -325,8 +830,15 @@ async function askAiDecision({ prompt, config, aiCmd }) {
       const parts = [
         'agent-cli run --caller supervisor --mode text --json',
         `--prompt-file ${shellQuote(promptFile)}`,
-        `--output-schema ${shellQuote(schemaFile)}`,
       ];
+      if (cwd) {
+        parts.push(`--cwd ${shellQuote(cwd)}`);
+      }
+      if (threadId) {
+        parts.push(`--thread ${shellQuote(threadId)}`);
+      } else if (title) {
+        parts.push(`--title ${shellQuote(title)}`);
+      }
       if (config.profile) {
         parts.push(`--profile ${shellQuote(config.profile)}`);
       }
@@ -337,22 +849,108 @@ async function askAiDecision({ prompt, config, aiCmd }) {
     }
 
     const res = await runSubprocess(cmd, {
+      cwd,
       timeoutMs: 180_000,
       env: {
         TMIND_SUPERVISOR_PROMPT_FILE: promptFile,
-        TMIND_SUPERVISOR_SCHEMA_FILE: schemaFile,
+        ...(threadId ? { TMIND_SUPERVISOR_THREAD_ID: threadId } : {}),
       },
     });
 
-    const parsed = extractJsonObject(res.stdout) || extractJsonObject(res.stderr);
-    if (!parsed || typeof parsed.action !== 'string') {
-      const errDetail = (res.stderr || res.stdout || 'empty response').trim().slice(-1000);
-      throw new Error(`监工决策模型返回无效结果 (exit=${res.exitCode}): ${errDetail}`);
-    }
-    return parsed;
+    const envelope = parseAgentEnvelope(res.stdout);
+    const decision = parseDecision(res.stdout) || parseDecision(res.stderr);
+    return {
+      res,
+      envelope,
+      decision,
+      threadId: envelope.threadId || (res.ok ? threadId || '' : ''),
+      threadLink: envelope.threadLink || '',
+    };
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+}
+
+async function askAiDecision({
+  initialPrompt,
+  followUpPrompt,
+  config,
+  aiCmd,
+  cwd,
+  title,
+  threadId,
+}) {
+  const activePrompt = threadId && followUpPrompt && !aiCmd ? followUpPrompt : initialPrompt;
+  let attempt = await invokeAgentOnce({
+    prompt: activePrompt,
+    config,
+    aiCmd,
+    cwd,
+    title,
+    threadId,
+  });
+
+  // If sending to a previously saved thread failed (e.g. thread was deleted externally), start a fresh thread once
+  if (!attempt.decision && threadId && !aiCmd && !attempt.res.ok) {
+    attempt = await invokeAgentOnce({
+      prompt: initialPrompt,
+      config,
+      aiCmd,
+      cwd,
+      title,
+      threadId: '',
+    });
+  }
+
+  // If model replied cleanly but missed the structured format, gently ask once to reformat on the same thread
+  if (!attempt.decision && attempt.res.ok && !aiCmd) {
+    const repairPrompt = `上一条回复未能解析出有效的决策动作。请仅按以下 Markdown 格式重新给出决策（不要输出裸 JSON）：
+
+### 诊断
+（1-2 句诊断说明）
+
+### 决策
+- 动作：<follow_up | run_node | continue_node | stop_node | tree_select_and_run | shell | wait | complete | escalate>
+- 目标节点：<nodeId，如有>`;
+    const retryThreadId = attempt.threadId || threadId || '';
+    const repaired = await invokeAgentOnce({
+      prompt: retryThreadId ? repairPrompt : `${initialPrompt}\n\n${repairPrompt}`,
+      config,
+      aiCmd,
+      cwd,
+      title,
+      threadId: retryThreadId,
+    });
+    if (repaired.decision) {
+      return {
+        decision: repaired.decision,
+        threadId: repaired.threadId || retryThreadId,
+        threadLink: repaired.threadLink || attempt.threadLink || '',
+      };
+    }
+    attempt = repaired;
+  }
+
+  if (!attempt.decision || typeof attempt.decision.action !== 'string') {
+    const errDetail = (
+      attempt.envelope.error ||
+      attempt.res.stderr ||
+      attempt.res.stdout ||
+      'empty response'
+    )
+      .trim()
+      .slice(-1000);
+    const err = new Error(`监工决策模型返回无效结果 (exit=${attempt.res.exitCode}): ${errDetail}`);
+    err.threadId = attempt.threadId || threadId || '';
+    err.threadLink = attempt.threadLink || '';
+    throw err;
+  }
+
+  return {
+    decision: attempt.decision,
+    threadId: attempt.threadId || threadId || '',
+    threadLink: attempt.threadLink || '',
+  };
 }
 
 function shellQuote(str) {
@@ -456,6 +1054,9 @@ export async function runWatchLoop(options) {
   let lastFailureFingerprint = null;
   let sameFingerprintStreak = 0;
   let pendingSyntheticTriggers = [];
+  let sessionId = '';
+  let sessionLink = '';
+  let turnNumber = 0;
 
   const loadConfigFromSnapshot = (snap) => {
     const raw = snap.run?.supervisor?.config || {};
@@ -513,6 +1114,14 @@ export async function runWatchLoop(options) {
     const interventions = supState?.interventions ?? 0;
     const nodeRetries = supState?.nodeRetries || {};
 
+    // Hydrate persisted supervisor session for this run (ensures 1 run = 1 thread even across pause/resume)
+    if (!sessionId && supState?.context?.sessionId) {
+      sessionId = String(supState.context.sessionId).trim();
+    }
+    if (!sessionLink && (supState?.externalUrl || supState?.context?.sessionLink)) {
+      sessionLink = String(supState.externalUrl || supState.context?.sessionLink || '').trim();
+    }
+
     // Fast-path: if run settled cleanly with all nodes healthy & no custom goal requiring extra check
     const hasUserGuidance = triggers.some((t) => t.kind === 'user_guidance');
     const isHealthy = isPipelineHealthyAndDone(snapshot);
@@ -529,6 +1138,24 @@ export async function runWatchLoop(options) {
         },
       });
       return 0;
+    }
+
+    // Skip noisy intermediate run:settled triggers when downstream nodes are still actively running without issues
+    const isOnlyRunSettled =
+      triggers.length > 0 && triggers.every((t) => t.kind === 'run:settled');
+    const hasRunningNodes = (snapshot.nodes || []).some(
+      (n) => n.kind === 'tool' && n.status === 'running'
+    );
+    const hasActionableProblems = (snapshot.nodes || []).some(
+      (n) =>
+        n.kind === 'tool' &&
+        (n.status === 'failed' ||
+          n.status === 'waiting' ||
+          Boolean(n.stalledAt) ||
+          (n.treeViewSummary?.failedItems?.length || 0) > 0)
+    );
+    if (isOnlyRunSettled && hasRunningNodes && !hasActionableProblems && !hasUserGuidance) {
+      continue;
     }
 
     // Record incoming trigger summary
@@ -626,24 +1253,74 @@ export async function runWatchLoop(options) {
       })
     );
 
-    const prompt = buildDecisionPrompt({
+    turnNumber += 1;
+    const initialPrompt = buildDecisionPrompt({
       snapshot,
       triggers,
       logsByNode,
       history: supInfo?.events || [],
       config,
+      isFollowUp: false,
+      turnNumber,
     });
+    const followUpPrompt = sessionId
+      ? buildDecisionPrompt({
+          snapshot,
+          triggers,
+          logsByNode,
+          history: supInfo?.events || [],
+          config,
+          isFollowUp: true,
+          turnNumber,
+        })
+      : '';
+    const threadTitle = buildSupervisorThreadTitle(snapshot);
+    const defaultCwd = findDefaultCwd(snapshot, triggers[0]?.nodeId);
+
+    const buildSessionPatch = (nextThreadId, nextThreadLink) => {
+      let patch = null;
+      if (nextThreadId && nextThreadId !== sessionId) {
+        sessionId = nextThreadId;
+        patch = { ...(patch || {}), context: { sessionId } };
+      }
+      if (nextThreadLink && nextThreadLink !== sessionLink) {
+        sessionLink = nextThreadLink;
+        patch = {
+          ...(patch || {}),
+          context: {
+            ...(patch?.context || {}),
+            ...(sessionId ? { sessionId } : {}),
+            sessionLink,
+          },
+          externalUrl: sessionLink,
+        };
+      }
+      return patch;
+    };
 
     let decision;
+    let sessionPatch = null;
     try {
-      decision = await askAiDecision({ prompt, config, aiCmd });
+      const aiRes = await askAiDecision({
+        initialPrompt,
+        followUpPrompt,
+        config,
+        aiCmd,
+        cwd: defaultCwd,
+        title: threadTitle,
+        threadId: sessionId,
+      });
+      decision = aiRes.decision;
+      sessionPatch = buildSessionPatch(aiRes.threadId, aiRes.threadLink);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      const errSessionPatch = buildSessionPatch(err?.threadId || '', err?.threadLink || '');
       await client.report({
         status: 'escalated',
         activeNodeId: null,
         summary: `监工推理失败：${msg.slice(0, 160)}`,
         escalationReason: msg,
+        ...(errSessionPatch || {}),
         event: {
           kind: 'escalate',
           action: 'escalate',
@@ -660,6 +1337,7 @@ export async function runWatchLoop(options) {
       status: 'acting',
       activeNodeId: decision.nodeId || null,
       summary: diagnosis,
+      ...(sessionPatch || {}),
       event: {
         kind: 'diagnosis',
         ...(decision.nodeId ? { nodeId: decision.nodeId } : {}),

@@ -196,6 +196,15 @@ export class SupervisorManager {
       },
       prevState
     );
+    // Preserve plugin-owned session context & externalUrl for this run even when resetting intervention budgets
+    if (options.resetBudget && run.supervisor) {
+      if (run.supervisor.context && Object.keys(run.supervisor.context).length > 0) {
+        state.context = { ...run.supervisor.context };
+      }
+      if (run.supervisor.externalUrl) {
+        state.externalUrl = run.supervisor.externalUrl;
+      }
+    }
     state.status = 'watching';
     state.endedAt = undefined;
     state.escalationReason = undefined;
@@ -454,6 +463,8 @@ export class SupervisorManager {
       activeNodeId?: string | null;
       summary?: string;
       escalationReason?: string | null;
+      context?: Record<string, string | null>;
+      externalUrl?: string | null;
       event?: Omit<SupervisorEvent, 'id' | 'timestamp' | 'round'> & {
         id?: string;
         timestamp?: string;
@@ -476,6 +487,27 @@ export class SupervisorManager {
       nextRetries[payload.incrementNodeRetry] =
         (nextRetries[payload.incrementNodeRetry] || 0) + 1;
     }
+
+    let nextContext = base.context ? { ...base.context } : undefined;
+    if (payload.context && typeof payload.context === 'object') {
+      const merged: Record<string, string> = { ...(nextContext || {}) };
+      for (const [k, v] of Object.entries(payload.context)) {
+        if (!k) continue;
+        if (v === null || v === undefined || String(v).trim() === '') {
+          delete merged[k];
+        } else {
+          merged[k] = String(v).trim();
+        }
+      }
+      nextContext = Object.keys(merged).length > 0 ? merged : undefined;
+    }
+
+    const nextExternalUrl =
+      payload.externalUrl === null || payload.externalUrl === ''
+        ? undefined
+        : typeof payload.externalUrl === 'string' && payload.externalUrl.trim()
+          ? payload.externalUrl.trim()
+          : base.externalUrl;
 
     const nextInterventions =
       typeof payload.interventions === 'number'
@@ -510,6 +542,8 @@ export class SupervisorManager {
           : payload.escalationReason !== undefined
             ? payload.escalationReason
             : base.escalationReason,
+      context: nextContext,
+      externalUrl: nextExternalUrl,
       updatedAt: now,
       ...(isTerminal ? { endedAt: base.endedAt || now } : { endedAt: undefined }),
     };

@@ -15,6 +15,7 @@ export interface SupervisorDrawerProps {
   onStop: () => Promise<void>;
   onSendGuidance: (message: string) => Promise<void>;
   onFocusNode?: (nodeId: string) => void;
+  onOpenExternal?: (url: string) => void;
   onClose: () => void;
 }
 
@@ -89,6 +90,7 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
   onStop,
   onSendGuidance,
   onFocusNode,
+  onOpenExternal,
   onClose,
 }) => {
   const listRef = useRef<HTMLDivElement>(null);
@@ -209,6 +211,16 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
           </h2>
         </div>
         <div className="drawer-actions">
+          {state?.externalUrl && onOpenExternal && (
+            <button
+              type="button"
+              className="node-action-btn"
+              title="外部打开"
+              onClick={() => onOpenExternal(state.externalUrl!)}
+            >
+              <Icon name="external" />
+            </button>
+          )}
           {isLive ? (
             <button
               type="button"

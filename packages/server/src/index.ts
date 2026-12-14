@@ -3281,6 +3281,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       activeNodeId?: string | null;
       summary?: string;
       escalationReason?: string | null;
+      context?: Record<string, string | null>;
+      externalUrl?: string | null;
       event?: Omit<SupervisorEvent, 'id' | 'timestamp' | 'round'> & {
         id?: string;
         timestamp?: string;

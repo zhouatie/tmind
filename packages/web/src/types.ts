@@ -337,6 +337,8 @@ export interface SupervisorRuntimeState {
   lastTrigger?: string;
   summary?: string;
   escalationReason?: string;
+  context?: Record<string, string>;
+  externalUrl?: string;
   startedAt?: string;
   updatedAt: string;
   endedAt?: string;

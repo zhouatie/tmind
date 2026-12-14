@@ -371,6 +371,10 @@ export interface SupervisorRuntimeState {
   lastTrigger?: string;
   summary?: string;
   escalationReason?: string;
+  /** Generic plugin-owned runtime key-value context persisted per run (e.g., session/thread IDs) */
+  context?: Record<string, string>;
+  /** Optional external URL reported by the supervisor plugin for opening its session */
+  externalUrl?: string;
   startedAt?: string;
   updatedAt: string;
   endedAt?: string;

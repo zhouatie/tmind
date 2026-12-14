@@ -57,6 +57,7 @@ run / start 常用选项:
   --model <slug|provider/slug>        显式指定模型（支持 provider/model 或 backend:model 简写）
   --option <k=v>                      模型参数（可重复，如 --option effort=low）
   --title <text>                      T3 会话标题
+  --thread <id>                       复用已有 T3 会话继续对话（仅 t3 后端生效）
   --worktree <base>                   T3 Worktree 基准分支 / tag / commit
   --branch <name>                     T3 新建 Worktree 分支名
   --add-dir <dir>                     额外授权目录（claude / codex 编辑模式使用，如 git common dir）
@@ -494,6 +495,19 @@ export function buildT3StartArgs(params) {
   return args;
 }
 
+export function buildT3SendArgs(params) {
+  const args = ['thread', 'send'];
+  if (params.wait !== false) {
+    args.push('--wait');
+  }
+  args.push('--json');
+  if (params.outputSchema) {
+    args.push('--output-schema', params.outputSchema);
+  }
+  args.push(params.threadId, '-');
+  return args;
+}
+
 export function buildClaudeArgs(params) {
   const args = ['-p'];
   if (params.mode === 'edit') {
@@ -584,31 +598,42 @@ export async function executeAgent(request, deps = {}) {
   const cwd = path.resolve(request.cwd || process.cwd());
 
   if (backend === 't3') {
-    if (request.model && !request.provider) {
-      stderrWrite(
-        `[agent-cli] 提示: T3 Code 指定 --model "${request.model}" 通常需要同时指定 --provider（如 provider/model 或在档位中配置 provider）\n`
-      );
+    const existingThreadId =
+      typeof request.threadId === 'string' ? request.threadId.trim() : '';
+
+    let t3Args;
+    if (existingThreadId) {
+      t3Args = buildT3SendArgs({
+        threadId: existingThreadId,
+        outputSchema: request.outputSchema,
+      });
+    } else {
+      if (request.model && !request.provider) {
+        stderrWrite(
+          `[agent-cli] 提示: T3 Code 指定 --model "${request.model}" 通常需要同时指定 --provider（如 provider/model 或在档位中配置 provider）\n`
+        );
+      }
+
+      await execCmd('t3', ['project', 'add', cwd], {
+        cwd,
+        env: baseEnv,
+        forwardStderr: false,
+        timeoutMs: 30_000,
+      }).catch(() => {});
+
+      t3Args = buildT3StartArgs({
+        cwd,
+        title: request.title,
+        worktree: request.worktree,
+        branch: request.branch,
+        outputSchema: request.outputSchema,
+        provider: request.provider,
+        model: request.model,
+        options: request.options,
+      });
     }
 
-    await execCmd('t3', ['project', 'add', cwd], {
-      cwd,
-      env: baseEnv,
-      forwardStderr: false,
-      timeoutMs: 30_000,
-    }).catch(() => {});
-
-    const startArgs = buildT3StartArgs({
-      cwd,
-      title: request.title,
-      worktree: request.worktree,
-      branch: request.branch,
-      outputSchema: request.outputSchema,
-      provider: request.provider,
-      model: request.model,
-      options: request.options,
-    });
-
-    const res = await execCmd('t3', startArgs, {
+    const res = await execCmd('t3', t3Args, {
       cwd,
       env: baseEnv,
       stdinText: request.prompt,
@@ -618,10 +643,13 @@ export async function executeAgent(request, deps = {}) {
     });
 
     const parsed = parseT3Json(res.stdout);
-    const metadata = extractThreadMetadata(parsed);
+    const metadata = {
+      ...(existingThreadId ? { t3ThreadId: existingThreadId } : {}),
+      ...extractThreadMetadata(parsed),
+    };
     let reply = extractReplyText(parsed);
 
-    if ((!reply || !metadata.t3ThreadLink) && metadata.t3ThreadId) {
+    if ((!reply || !metadata.t3ThreadLink) && metadata.t3ThreadId && (res.code === 0 || res.code === 2)) {
       const fallback = await fetchLatestT3ReplyFallback(metadata.t3ThreadId, execCmd, baseEnv);
       Object.assign(metadata, fallback.metadata);
       if (!reply && fallback.reply) {
@@ -852,6 +880,7 @@ async function handleRunOrStart(subcommand, parsedArgs, deps) {
         customCmd: execCfg.customCmd,
         registeredBackends: loaded.registeredBackends,
         title: flags.title ? String(flags.title).trim() : '',
+        threadId: flags.thread ? String(flags.thread).trim() : '',
         worktree: flags.worktree ? String(flags.worktree).trim() : '',
         branch: flags.branch ? String(flags.branch).trim() : '',
         addDir: flags['add-dir'] ? String(flags['add-dir']).trim() : '',
@@ -1228,7 +1257,17 @@ async function handleSend(parsedArgs, deps) {
     stderrWrite('缺少 --thread 参数\n');
     return 1;
   }
-  const rawMsg = flags.message ?? envInput ?? '';
+  let rawMsg = flags.message ?? flags.prompt ?? envInput ?? '';
+  if (!String(rawMsg).trim() && flags['prompt-file']) {
+    try {
+      rawMsg = fsImpl.readFileSync(flags['prompt-file'], 'utf-8');
+    } catch (err) {
+      stderrWrite(
+        `读取提示词文件失败 (${flags['prompt-file']}): ${err instanceof Error ? err.message : String(err)}\n`
+      );
+      return 1;
+    }
+  }
   if (!String(rawMsg).trim()) {
     stderrWrite('缺少 --message 参数\n');
     return 1;
@@ -1238,7 +1277,11 @@ async function handleSend(parsedArgs, deps) {
   delete baseEnv.CLAUDECODE;
 
   const timeoutMs = parseTimeoutMs(flags['timeout-ms'], 0);
-  const res = await execCmd('t3', ['thread', 'send', '--wait', '--json', threadId, '-'], {
+  const sendArgs = buildT3SendArgs({
+    threadId,
+    outputSchema: flags['output-schema'] ? String(flags['output-schema']).trim() : '',
+  });
+  const res = await execCmd('t3', sendArgs, {
     env: baseEnv,
     stdinText: message,
     forwardStderr: !flags.json,

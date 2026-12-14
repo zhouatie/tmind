@@ -4258,6 +4258,7 @@ const WorkspaceCanvas: React.FC = () => {
             setShowSupervisorDrawer(false);
             handleFocusNode(nodeId);
           }}
+          onOpenExternal={handleOpenExternal}
           onClose={() => setShowSupervisorDrawer(false)}
         />
       )}

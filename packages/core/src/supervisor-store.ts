@@ -66,12 +66,18 @@ export function createInitialSupervisorState(
 ): SupervisorRuntimeState {
   const now = new Date().toISOString();
   const maxInterventions = config.maxInterventions ?? DEFAULT_SUPERVISOR_MAX_INTERVENTIONS;
+  const prevContext =
+    previous?.context && Object.keys(previous.context).length > 0
+      ? { ...previous.context }
+      : undefined;
   return {
     status: 'watching',
     config,
     interventions: previous?.interventions ?? 0,
     maxInterventions,
     nodeRetries: previous?.nodeRetries ? { ...previous.nodeRetries } : {},
+    ...(prevContext ? { context: prevContext } : {}),
+    ...(previous?.externalUrl ? { externalUrl: previous.externalUrl } : {}),
     startedAt: previous?.startedAt || now,
     updatedAt: now,
   };

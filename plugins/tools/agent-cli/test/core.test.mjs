@@ -1139,3 +1139,99 @@ test('registered external backends, read-form --schema, write-form --stdin, and 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('runCli run with --thread reuses existing T3 thread via t3 thread send instead of starting a new thread', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-cli-reuse-'));
+  const promptFile = path.join(tmpDir, 'prompt.md');
+  fs.writeFileSync(promptFile, '第二轮巡检状态更新', 'utf-8');
+
+  const calls = [];
+  let stdout = '';
+  try {
+    const code = await runCli(
+      [
+        'run',
+        '--backend',
+        't3',
+        '--thread',
+        'thr_sup_1',
+        '--prompt-file',
+        promptFile,
+        '--json',
+      ],
+      {
+        checkBinary: async (bin) => bin === 't3',
+        execCmd: async (bin, args, opts) => {
+          calls.push({ bin, args, stdinText: opts?.stdinText });
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              threadId: 'thr_sup_1',
+              link: 'https://app.t3.codes/threads/e/thr_sup_1',
+              reply: '### 诊断\n正常推进中。\n\n### 决策\n- 动作：wait\n- 等待秒数：20',
+            }),
+            stderr: '',
+          };
+        },
+        stdoutWrite: (s) => {
+          stdout += s;
+        },
+        stderrWrite: () => {},
+      }
+    );
+
+    assert.equal(code, 0);
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].bin, 't3');
+    assert.deepEqual(calls[0].args, ['thread', 'send', '--wait', '--json', 'thr_sup_1', '-']);
+    assert.equal(calls[0].stdinText, '第二轮巡检状态更新');
+
+    const res = JSON.parse(stdout);
+    assert.equal(res.ok, true);
+    assert.equal(res.threadId, 'thr_sup_1');
+    assert.equal(res.threadLink, 'https://app.t3.codes/threads/e/thr_sup_1');
+    assert.match(res.reply, /### 诊断/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('runCli send supports --prompt-file when --message is omitted', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-cli-send-file-'));
+  const promptFile = path.join(tmpDir, 'msg.md');
+  fs.writeFileSync(promptFile, '来自文件的跟进消息', 'utf-8');
+
+  let receivedStdin = '';
+  let stdout = '';
+  try {
+    const code = await runCli(
+      ['send', '--thread', 'thr_file_1', '--prompt-file', promptFile, '--json'],
+      {
+        execCmd: async (bin, args, opts) => {
+          assert.equal(bin, 't3');
+          assert.deepEqual(args, ['thread', 'send', '--wait', '--json', 'thr_file_1', '-']);
+          receivedStdin = opts?.stdinText || '';
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              threadId: 'thr_file_1',
+              link: 'https://app.t3.codes/threads/e/thr_file_1',
+              reply: '收到',
+            }),
+            stderr: '',
+          };
+        },
+        stdoutWrite: (s) => {
+          stdout += s;
+        },
+        stderrWrite: () => {},
+      }
+    );
+
+    assert.equal(code, 0);
+    assert.equal(receivedStdin, '来自文件的跟进消息');
+    assert.equal(JSON.parse(stdout).reply, '收到');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

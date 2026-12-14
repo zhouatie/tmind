@@ -412,3 +412,220 @@ if (prompt.includes('ENV_MISSING')) {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Supervisor reuses a single thread across multiple rounds and pause/resume, parsing human-readable Markdown', async () => {
+  const prevHome = process.env.TMIND_HOME;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmind-supervisor-single-thread-'));
+  process.env.TMIND_HOME = tmpDir;
+
+  const bugFixedFlag = path.join(tmpDir, 'fixed.flag');
+  const callsLog = path.join(tmpDir, 'brain-calls.jsonl');
+  const mockBrainScript = path.join(tmpDir, 'mock-markdown-brain.mjs');
+
+  // Simulates agent-cli --json envelope with readable Markdown reply and threadId reuse
+  fs.writeFileSync(
+    mockBrainScript,
+    `import fs from 'node:fs';
+const prompt = fs.readFileSync(process.env.TMIND_SUPERVISOR_PROMPT_FILE, 'utf-8');
+const incomingThreadId = process.env.TMIND_SUPERVISOR_THREAD_ID || '';
+const threadId = incomingThreadId || 'thr_single_run_001';
+const threadLink = 'https://t3.local/threads/' + threadId;
+fs.appendFileSync(${JSON.stringify(callsLog)}, JSON.stringify({ incomingThreadId, threadId }) + '\\n');
+
+const devMatch = prompt.match(/- id=([^\\s|]+)[^\\n]*tool=dev-session/);
+const testLineMatch = prompt.match(/- id=([^\\s|]+)[^\\n]*tool=check-step[^\\n]*/);
+const devId = devMatch?.[1];
+const testId = testLineMatch?.[1];
+const testLine = testLineMatch?.[0] || '';
+
+let reply;
+if (testLine.includes('status=failed')) {
+  reply = [
+    '### 诊断',
+    '校验节点失败，需要回流到开发节点修复后重新校验。',
+    '',
+    '### 决策',
+    '- 动作：follow_up',
+    '- 目标节点：' + devId,
+    '- 等待完成：true',
+    '- 完成后继续下游：false',
+    '- 后续动作：run_node',
+    '- 后续节点：' + testId,
+    '- 后续级联：true',
+    '',
+    '### 发送指令',
+    '请修复校验失败问题。',
+  ].join('\\n');
+} else {
+  reply = [
+    '### 诊断',
+    '所有节点已成功通过校验。',
+    '',
+    '### 决策',
+    '- 动作：complete',
+    '',
+    '### 结论',
+    '流水线目标达成。',
+  ].join('\\n');
+}
+
+console.log(JSON.stringify({
+  ok: true,
+  exitCode: 0,
+  backend: 't3',
+  threadId,
+  threadLink,
+  reply,
+}));
+`,
+    'utf-8'
+  );
+
+  let server;
+  try {
+    server = await startServer({ port: 0, host: '127.0.0.1', workspaceCwd: tmpDir });
+    const base = server.url;
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'supervisor',
+          name: 'Markdown Supervisor',
+          category: 'AI',
+          mode: 'supervisor',
+          command: `node ${JSON.stringify(SUPERVISOR_BIN)} watch --server {{shell:context.serverUrl}} --workflow {{shell:context.workflowId}} --run {{shell:context.runId}} --poll-wait-ms 500 --ai-cmd ${JSON.stringify(`node ${JSON.stringify(mockBrainScript)}`)}`,
+        },
+      }),
+    });
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'dev-session',
+          name: 'Dev Session',
+          category: 'AI',
+          mode: 'oneshot',
+          provides: { sessionId: '{{output.json.sessionId}}' },
+          command: 'printf \'{"sessionId":"s1"}\'',
+          followUp: {
+            requiresContext: ['sessionId'],
+            command: `node -e 'require("fs").writeFileSync(process.argv[1], "ok"); console.log("fixed");' ${JSON.stringify(bugFixedFlag)}`,
+          },
+        },
+      }),
+    });
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'check-step',
+          name: 'Check Step',
+          category: 'Test',
+          mode: 'oneshot',
+          command: `node -e 'if(!require("fs").existsSync(process.argv[1])){console.error("CHECK_FAILED"); process.exit(1);} console.log("CHECK_OK");' ${JSON.stringify(bugFixedFlag)}`,
+        },
+      }),
+    });
+
+    const wf = (
+      await (
+        await fetch(`${base}/api/workflows`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Single Thread Flow' }),
+        })
+      ).json()
+    ).workflow;
+
+    const devNode = (
+      await (
+        await fetch(`${base}/api/workflows/${wf.id}/nodes`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ parentId: 'root', toolId: 'dev-session', autoRun: false }),
+        })
+      ).json()
+    ).node;
+
+    await fetch(`${base}/api/workflows/${wf.id}/nodes`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ parentId: devNode.id, toolId: 'check-step', autoRun: false }),
+    });
+
+    const runId = (
+      await (
+        await fetch(`${base}/api/workflows/${wf.id}/runs`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: 'Run #1',
+            supervisor: { enabled: true, goal: '修复并通过校验' },
+          }),
+        })
+      ).json()
+    ).run.id;
+
+    const completed = await waitFor(async () => {
+      const data = await (
+        await fetch(`${base}/api/workflows/${wf.id}/runs/${runId}/supervisor`)
+      ).json();
+      return data.state?.status === 'completed' ? data : null;
+    }, 15000);
+
+    // Persisted single session context + externalUrl on SupervisorRuntimeState
+    assert.equal(completed.state.context?.sessionId, 'thr_single_run_001');
+    assert.equal(completed.state.externalUrl, 'https://t3.local/threads/thr_single_run_001');
+
+    // Verify Round 1 created thread and Round 2 reused the exact same threadId!
+    const calls1 = fs
+      .readFileSync(callsLog, 'utf-8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    assert.ok(calls1.length >= 2, `expected >= 2 brain calls, got ${calls1.length}`);
+    assert.equal(calls1[0].incomingThreadId, '');
+    assert.equal(calls1[0].threadId, 'thr_single_run_001');
+    for (let i = 1; i < calls1.length; i += 1) {
+      assert.equal(calls1[i].incomingThreadId, 'thr_single_run_001');
+    }
+
+    // Resume supervisor on the same run with resetBudget: true -> MUST still reuse the same threadId!
+    await fetch(`${base}/api/workflows/${wf.id}/runs/${runId}/supervisor/start`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ resetBudget: true, goal: '再次复核' }),
+    });
+
+    await waitFor(async () => {
+      const lines = fs
+        .readFileSync(callsLog, 'utf-8')
+        .trim()
+        .split('\n')
+        .filter(Boolean);
+      return lines.length > calls1.length ? lines : null;
+    }, 15000);
+
+    const callsAfterResume = fs
+      .readFileSync(callsLog, 'utf-8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    assert.equal(
+      callsAfterResume[callsAfterResume.length - 1].incomingThreadId,
+      'thr_single_run_001',
+      'restarted supervisor on the same run must reuse the persisted threadId'
+    );
+  } finally {
+    if (server) await server.close();
+    if (prevHome === undefined) delete process.env.TMIND_HOME;
+    else process.env.TMIND_HOME = prevHome;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
