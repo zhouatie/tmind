@@ -1798,14 +1798,6 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
             <button
               type="button"
               className="icon-btn icon-btn-square"
-              title="刷新"
-              onClick={() => void loadTree()}
-            >
-              <Icon name="refresh" />
-            </button>
-            <button
-              type="button"
-              className="icon-btn icon-btn-square"
               title="关闭"
               onClick={onClose}
             >
@@ -1831,7 +1823,18 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
                 </div>
               )}
               {loading && !tree && <div className="tv-empty">正在加载…</div>}
-              {!loading && error && !tree && <div className="tv-empty">{error}</div>}
+              {!loading && error && !tree && (
+                <div className="tv-empty">
+                  <span>{error}</span>
+                  <button
+                    type="button"
+                    className="tv-pill-btn"
+                    onClick={() => void loadTree()}
+                  >
+                    重新加载
+                  </button>
+                </div>
+              )}
               {tree && graph && viewMode === 'mindmap' && (
                 <ReactFlow
                   nodes={graph.nodes}

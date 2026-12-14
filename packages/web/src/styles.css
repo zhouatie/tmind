@@ -3727,8 +3727,10 @@ button {
 .tv-empty {
   height: 100%;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
+  gap: 12px;
   color: #6a6a6a;
   font-size: 13px;
 }
