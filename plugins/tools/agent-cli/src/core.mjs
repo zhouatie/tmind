@@ -746,7 +746,9 @@ export async function executeAgent(request, deps = {}) {
   if (backend === 'custom' || Boolean(registeredBackends[backend])) {
     const registeredDef = registeredBackends[backend] || null;
     const cmdToRun = request.customCmd || registeredDef?.command || '';
-    const promptFile = path.join(os.tmpdir(), `agent-cli-prompt-${process.pid}-${Date.now()}.txt`);
+    const stamp = `${process.pid}-${Date.now()}`;
+    const promptFile = path.join(os.tmpdir(), `agent-cli-prompt-${stamp}.txt`);
+    const outputFile = path.join(os.tmpdir(), `agent-cli-output-${stamp}.txt`);
     fsImpl.writeFileSync(promptFile, request.prompt, 'utf-8');
     try {
       const res = await execShell(cmdToRun, {
@@ -756,6 +758,7 @@ export async function executeAgent(request, deps = {}) {
           AGENT_CWD: cwd,
           AGENT_PROMPT: request.prompt,
           AGENT_PROMPT_FILE: promptFile,
+          AGENT_OUTPUT_FILE: outputFile,
           AGENT_MODE: request.mode,
           AGENT_BACKEND: backend,
           AGENT_PROFILE: request.profile || '',
@@ -769,12 +772,30 @@ export async function executeAgent(request, deps = {}) {
         timeoutMs,
         stderrWrite,
       });
+      let rawReply = (res.stdout || '').trim();
+      if (fsImpl.existsSync(outputFile)) {
+        const fileReply = fsImpl.readFileSync(outputFile, 'utf-8').trim();
+        if (fileReply) rawReply = fileReply;
+      }
+
+      let reply = rawReply;
+      let errorText = res.code === 0 ? '' : (res.stderr || '').trim();
+      if (registeredDef?.outputFormat === 'json') {
+        const parsed = parseT3Json(rawReply);
+        if (parsed !== undefined) {
+          reply = extractReplyText(parsed);
+          if (res.code !== 0) {
+            errorText = extractErrorText(parsed, res.stderr) || reply;
+          }
+        }
+      }
+
       return {
         ok: res.code === 0,
         exitCode: res.code,
         waitingForInput: false,
-        reply: (res.stdout || '').trim(),
-        error: res.code === 0 ? '' : (res.stderr || '').trim(),
+        reply,
+        error: errorText,
         threadId: '',
         threadLink: '',
         worktreePath: '',
@@ -786,6 +807,7 @@ export async function executeAgent(request, deps = {}) {
     } finally {
       try {
         fsImpl.rmSync(promptFile, { force: true });
+        fsImpl.rmSync(outputFile, { force: true });
       } catch {
         // ignore
       }
@@ -2712,6 +2734,7 @@ async function handleBackends(parsedArgs, deps) {
         command: flags.command || '',
         checkCommand: flags['check-command'] || '',
         optionKey: flags['option-key'] || '',
+        outputFormat: flags['output-format'] || '',
         models,
       };
     }

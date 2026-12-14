@@ -9,6 +9,7 @@ import {
   buildCommitPrompt,
   detectLanguage,
   generateHeuristicCommitMessage,
+  isDiagnosticNoiseLine,
   parseAgentJsonOutput,
   parseArgs,
   resolveAiProviderCandidates,
@@ -577,6 +578,128 @@ test('CLI binary runs end-to-end and outputs valid JSON', async () => {
       diffExcerpt: '+# Hello',
     });
     assert.match(prompt, /Conventional Commits/);
+    assert.match(prompt, /<commit_message>/);
+  } finally {
+    removeTempDir(tmp);
+  }
+});
+
+test('sanitizeCommitMessage filters CLI monitor/diagnostic stdout noise and extracts framed commit messages', () => {
+  assert.equal(isDiagnosticNoiseLine('monitor: ingest batch ok (claude_code: 1)'), true);
+  assert.equal(isDiagnosticNoiseLine('[info] proxy connected'), true);
+  assert.equal(isDiagnosticNoiseLine('2026-12-14T13:21:30Z ready'), true);
+  assert.equal(isDiagnosticNoiseLine('feat(git-commit): 修复提交信息提取'), false);
+
+  // Leading monitor log line before bare conventional commit
+  assert.equal(
+    sanitizeCommitMessage(
+      'monitor: ingest batch ok (claude_code: 1)\nfeat(git-commit): 修复提交信息提取',
+      'conventional'
+    ),
+    'feat(git-commit): 修复提交信息提取'
+  );
+
+  // Leading/trailing noise around <commit_message> tags
+  assert.equal(
+    sanitizeCommitMessage(
+      'monitor: ingest batch ok (claude_code: 1)\n<commit_message>\n修复自动提交被日志污染的问题\n</commit_message>\nmonitor: flush ok',
+      'concise'
+    ),
+    '修复自动提交被日志污染的问题'
+  );
+
+  // Multiple <commit_message> tags: picks the last non-empty one
+  assert.equal(
+    sanitizeCommitMessage(
+      '<commit_message>example</commit_message>\nmonitor: ingest batch ok (claude_code: 1)\n<commit_message>\nfix(core): 修正提交信息提取\n</commit_message>',
+      'conventional'
+    ),
+    'fix(core): 修正提交信息提取'
+  );
+
+  // Unknown wrapper banner before conventional commit line
+  assert.equal(
+    sanitizeCommitMessage(
+      'Using workspace gateway v2\nfix(server): 处理空请求体',
+      'conventional'
+    ),
+    'fix(server): 处理空请求体'
+  );
+
+  // Detailed style with leading and trailing monitor noise
+  assert.equal(
+    sanitizeCommitMessage(
+      'monitor: ingest batch ok (claude_code: 1)\nfix(git-commit): 过滤诊断日志噪声\n\n- 提取 <commit_message> 标签内容\n- 忽略非提交日志行\nmonitor: flush done',
+      'detailed'
+    ),
+    'fix(git-commit): 过滤诊断日志噪声\n\n- 提取 <commit_message> 标签内容\n- 忽略非提交日志行'
+  );
+
+  // Concise style with leading monitor noise (no tags)
+  assert.equal(
+    sanitizeCommitMessage(
+      'monitor: ingest batch ok (claude_code: 1)\n修复自动提交消息',
+      'concise'
+    ),
+    '修复自动提交消息'
+  );
+
+  // Only diagnostic noise returns empty so git-commit never commits a monitor log line
+  assert.equal(
+    sanitizeCommitMessage('monitor: ingest batch ok (claude_code: 1)', 'conventional'),
+    ''
+  );
+  assert.equal(
+    sanitizeCommitMessage('monitor: ingest batch ok (claude_code: 1)', 'detailed'),
+    ''
+  );
+});
+
+test('runCommit ignores noisy recent commits and strips monitor stdout prefix from agent-cli reply', async () => {
+  const tmp = makeTempDir();
+  try {
+    const repoDir = initGitRepo(tmp);
+    fs.writeFileSync(path.join(repoDir, 'a.txt'), '1\n', 'utf-8');
+    gitSync(repoDir, ['add', '.']);
+    gitSync(repoDir, ['commit', '-m', 'feat(core): 初始化中文提交风格']);
+    fs.writeFileSync(path.join(repoDir, 'b.txt'), '2\n', 'utf-8');
+    gitSync(repoDir, ['add', '.']);
+    gitSync(repoDir, ['commit', '-m', 'monitor: ingest batch ok (claude_code: 1)']);
+    fs.writeFileSync(path.join(repoDir, 'c.txt'), '3\n', 'utf-8');
+    gitSync(repoDir, ['add', '.']);
+    gitSync(repoDir, ['commit', '-m', 'monitor: ingest batch ok (claude_code: 1)']);
+
+    fs.writeFileSync(path.join(repoDir, 'fix.js'), 'export const fixed = true;\n', 'utf-8');
+
+    let capturedPrompt = '';
+    const res = await runCommit(parseArgs(['--repo', repoDir, '--ai', 'agent', '--lang', 'auto']), {
+      execGit: execGitAsync,
+      execShell: execShellAsync,
+      checkBinary: async (bin) => bin === 'agent-cli',
+      execCmd: async (bin, args, options) => {
+        if (bin === 'agent-cli' && args[0] === 'run') {
+          capturedPrompt = options?.input || '';
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              exitCode: 0,
+              backend: 'custom-wrapper',
+              reply: 'monitor: ingest batch ok (claude_code: 1)\nfix(core): 新增 fix 模块导出',
+            }),
+            stderr: '',
+          };
+        }
+        return execCmdAsync(bin, args, options);
+      },
+    });
+
+    assert.equal(res.exitCode, 0);
+    assert.equal(res.result.committed, true);
+    assert.equal(res.result.subject, 'fix(core): 新增 fix 模块导出');
+    assert.equal(gitSync(repoDir, ['log', '-1', '--pretty=%B']), 'fix(core): 新增 fix 模块导出');
+    assert.doesNotMatch(capturedPrompt, /monitor: ingest batch ok/);
+    assert.match(capturedPrompt, /feat\(core\): 初始化中文提交风格/);
   } finally {
     removeTempDir(tmp);
   }

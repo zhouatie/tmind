@@ -70,12 +70,17 @@ export function normalizeRegisteredBackend(id, raw) {
     ? raw.models.map(normalizeBackendModelEntry).filter(Boolean)
     : [];
   const optionKey = typeof raw.optionKey === 'string' ? raw.optionKey.trim() : '';
+  const rawOutputFormat =
+    typeof raw.outputFormat === 'string' ? raw.outputFormat.trim().toLowerCase() : '';
+  const outputFormat =
+    rawOutputFormat === 'json' || rawOutputFormat === 'text' ? rawOutputFormat : '';
   return {
     id: key,
     label,
     ...(command ? { command } : {}),
     ...(checkCommand ? { checkCommand } : {}),
     ...(optionKey ? { optionKey } : {}),
+    ...(outputFormat ? { outputFormat } : {}),
     models,
   };
 }

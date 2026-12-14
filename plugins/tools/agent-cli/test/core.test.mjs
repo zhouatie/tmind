@@ -1235,3 +1235,92 @@ test('runCli send supports --prompt-file when --message is omitted', async () =>
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('registered backend with outputFormat json strips leading stdout noise and extracts result', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-cli-ext-json-'));
+  const configPath = path.join(tmpDir, 'config.json');
+  const backendsDir = path.join(tmpDir, 'backends');
+  fs.mkdirSync(backendsDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(backendsDir, 'wrapped-cli.json'),
+    JSON.stringify({
+      id: 'wrapped-cli',
+      label: 'Wrapped CLI',
+      command: 'echo wrapped',
+      outputFormat: 'json',
+    }),
+    'utf-8'
+  );
+
+  let stdout = '';
+  try {
+    const code = await runCli(
+      ['run', '--backend', 'wrapped-cli', '--cwd', tmpDir, '--prompt', 'hello', '--json'],
+      {
+        configPath,
+        execShell: async () => ({
+          code: 0,
+          stdout: 'monitor: ingest batch ok (wrapper: 1)\n{"type":"result","subtype":"success","result":"feat(core): clean reply"}\n',
+          stderr: '',
+        }),
+        stdoutWrite: (s) => {
+          stdout += s;
+        },
+        stderrWrite: () => {},
+      }
+    );
+
+    assert.equal(code, 0);
+    const parsed = JSON.parse(stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.reply, 'feat(core): clean reply');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('custom backend can write clean reply to AGENT_OUTPUT_FILE to bypass noisy stdout', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-cli-out-file-'));
+  const configPath = path.join(tmpDir, 'config.json');
+
+  let stdout = '';
+  try {
+    const code = await runCli(
+      [
+        'run',
+        '--backend',
+        'custom',
+        '--custom-cmd',
+        'mock-cmd',
+        '--cwd',
+        tmpDir,
+        '--prompt',
+        'hello',
+        '--json',
+      ],
+      {
+        configPath,
+        execShell: async (_cmd, opts) => {
+          assert.ok(opts?.env?.AGENT_OUTPUT_FILE);
+          fs.writeFileSync(opts.env.AGENT_OUTPUT_FILE, 'fix(cli): reply from file\n', 'utf-8');
+          return {
+            code: 0,
+            stdout: 'monitor: ingest batch ok (wrapper: 1)\n',
+            stderr: '',
+          };
+        },
+        stdoutWrite: (s) => {
+          stdout += s;
+        },
+        stderrWrite: () => {},
+      }
+    );
+
+    assert.equal(code, 0);
+    const parsed = JSON.parse(stdout);
+    assert.equal(parsed.ok, true);
+    assert.equal(parsed.reply, 'fix(cli): reply from file');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
