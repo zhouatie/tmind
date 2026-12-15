@@ -56,39 +56,48 @@ export class TmindControlClient {
   }
 
   runNode(nodeId, { cascade = false, paramOverrides, includedNodeIds } = {}) {
-    return this.request(`${this.runBase}/nodes/${encodeURIComponent(nodeId)}/run`, {
-      method: 'POST',
-      body: JSON.stringify({
-        cascade: Boolean(cascade),
-        ...(paramOverrides && Object.keys(paramOverrides).length > 0 ? { paramOverrides } : {}),
-        ...(Array.isArray(includedNodeIds) && includedNodeIds.length > 0
-          ? { includedNodeIds }
-          : {}),
-      }),
-    });
+    return this.request(
+      this.withSupervisorQuery(`${this.runBase}/nodes/${encodeURIComponent(nodeId)}/run`),
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          cascade: Boolean(cascade),
+          ...(paramOverrides && Object.keys(paramOverrides).length > 0 ? { paramOverrides } : {}),
+          ...(Array.isArray(includedNodeIds) && includedNodeIds.length > 0
+            ? { includedNodeIds }
+            : {}),
+        }),
+      }
+    );
   }
 
   followUpNode(nodeId, input, { continueOnSuccess = false, targetTreeNode, includedNodeIds } = {}) {
-    return this.request(`${this.runBase}/nodes/${encodeURIComponent(nodeId)}/follow-up`, {
-      method: 'POST',
-      body: JSON.stringify({
-        input,
-        continueOnSuccess: Boolean(continueOnSuccess),
-        ...(targetTreeNode ? { targetTreeNode } : {}),
-        ...(Array.isArray(includedNodeIds) && includedNodeIds.length > 0
-          ? { includedNodeIds }
-          : {}),
-      }),
-    });
+    return this.request(
+      this.withSupervisorQuery(`${this.runBase}/nodes/${encodeURIComponent(nodeId)}/follow-up`),
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          input,
+          continueOnSuccess: Boolean(continueOnSuccess),
+          ...(targetTreeNode ? { targetTreeNode } : {}),
+          ...(Array.isArray(includedNodeIds) && includedNodeIds.length > 0
+            ? { includedNodeIds }
+            : {}),
+        }),
+      }
+    );
   }
 
   continueNode(nodeId, { includedNodeIds } = {}) {
-    return this.request(`${this.runBase}/nodes/${encodeURIComponent(nodeId)}/continue`, {
-      method: 'POST',
-      body: JSON.stringify(
-        Array.isArray(includedNodeIds) && includedNodeIds.length > 0 ? { includedNodeIds } : {}
-      ),
-    });
+    return this.request(
+      this.withSupervisorQuery(`${this.runBase}/nodes/${encodeURIComponent(nodeId)}/continue`),
+      {
+        method: 'POST',
+        body: JSON.stringify(
+          Array.isArray(includedNodeIds) && includedNodeIds.length > 0 ? { includedNodeIds } : {}
+        ),
+      }
+    );
   }
 
   stopNode(nodeId) {

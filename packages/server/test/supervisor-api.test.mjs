@@ -1282,3 +1282,354 @@ console.log(JSON.stringify({
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Re-running a descendant node wakes nearest ancestor preset supervisor, detects treeView issues on exit 0, and respects pause', async () => {
+  const prevHome = process.env.TMIND_HOME;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmind-descendant-rerun-sup-'));
+  process.env.TMIND_HOME = tmpDir;
+
+  const fixedFlag = path.join(tmpDir, 'bug-fixed.flag');
+  const treeFile = path.join(tmpDir, 'cases.tree.json');
+  const mockBrainScript = path.join(tmpDir, 'mock-descendant-brain.mjs');
+  const e2eRunnerScript = path.join(tmpDir, 'mock-e2e.mjs');
+
+  fs.writeFileSync(
+    e2eRunnerScript,
+    `import fs from 'node:fs';
+const fixed = fs.existsSync(${JSON.stringify(fixedFlag)});
+const treePath = ${JSON.stringify(treeFile)};
+const tree = {
+  version: 1,
+  title: 'Test Suite',
+  root: {
+    id: 'root',
+    title: 'Test Suite',
+    children: [
+      { id: 'c1', title: 'Case 1', status: 'passed', enabled: true },
+      { id: 'c2', title: 'Case 2', status: fixed ? 'passed' : 'failed', error: fixed ? undefined : 'Panel did not close', enabled: true },
+    ],
+  },
+};
+fs.writeFileSync(treePath, JSON.stringify(tree, null, 2), 'utf-8');
+if (process.env.TMIND_CONTEXT_FILE) {
+  fs.writeFileSync(process.env.TMIND_CONTEXT_FILE, JSON.stringify({ treeViewFile: treePath }), 'utf-8');
+}
+console.log(JSON.stringify({ ok: true, passed: fixed ? 2 : 1, failed: fixed ? 0 : 1, treeViewFile: treePath }));
+`,
+    'utf-8'
+  );
+
+  fs.writeFileSync(
+    mockBrainScript,
+    `import fs from 'node:fs';
+const prompt = fs.readFileSync(process.env.TMIND_SUPERVISOR_PROMPT_FILE, 'utf-8');
+const supId = process.env.TMIND_SUPERVISOR_ID || 'unknown';
+const incomingThreadId = process.env.TMIND_SUPERVISOR_THREAD_ID || '';
+const threadId = incomingThreadId || ('thr_' + supId + '_' + Math.random().toString(36).slice(2, 6));
+
+const devMatch = prompt.match(/- id=([^\\s|]+)[^\\n]*tool=dev-session/);
+const e2eMatch = prompt.match(/- id=([^\\s|]+)[^\\n]*tool=e2e-runner[^\\n]*/);
+const hasTreeFail = /treeView\\([^)]*\\):[^\\n]*failed=[1-9]/.test(prompt);
+
+let reply;
+if (hasTreeFail && devMatch && e2eMatch) {
+  reply = [
+    '### 诊断',
+    '检测到 treeView 存在失败用例，派发给上游开发会话修复并重跑测试节点。',
+    '',
+    '### 决策',
+    '- 动作：follow_up',
+    '- 目标节点：' + devMatch[1],
+    '- 等待完成：true',
+    '- 完成后继续下游：false',
+    '- 后续动作：run_node',
+    '- 后续节点：' + e2eMatch[1],
+    '- 后续级联：false',
+    '',
+    '### 发送指令',
+    '修复 Case 2 失败问题。',
+  ].join('\\n');
+} else {
+  reply = [
+    '### 诊断',
+    '负责范围内全部用例通过。',
+    '',
+    '### 决策',
+    '- 动作：complete',
+    '',
+    '### 结论',
+    '验收通过。',
+  ].join('\\n');
+}
+
+console.log(JSON.stringify({
+  ok: true,
+  exitCode: 0,
+  backend: 't3',
+  threadId,
+  threadLink: 'https://t3.local/threads/' + threadId,
+  reply,
+}));
+`,
+    'utf-8'
+  );
+
+  let server;
+  try {
+    server = await startServer({ port: 0, host: '127.0.0.1', workspaceCwd: tmpDir });
+    const base = server.url;
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'supervisor',
+          name: 'Supervisor',
+          category: 'AI',
+          mode: 'supervisor',
+          command: `node ${JSON.stringify(SUPERVISOR_BIN)} watch --server {{shell:context.serverUrl}} --workflow {{shell:context.workflowId}} --run {{shell:context.runId}} --supervisor {{shell:context.supervisorId}} --poll-wait-ms 200 --ai-cmd ${JSON.stringify(`node ${JSON.stringify(mockBrainScript)}`)}`,
+        },
+      }),
+    });
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'workspace-node',
+          name: 'Workspace',
+          category: 'Dev',
+          mode: 'oneshot',
+          command: 'echo "WS_OK"',
+        },
+      }),
+    });
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'dev-session',
+          name: 'Dev Session',
+          category: 'AI',
+          mode: 'oneshot',
+          provides: { sessionId: '{{output.json.sessionId}}' },
+          command: 'printf \'{"sessionId":"dev_1"}\'',
+          followUp: {
+            requiresContext: ['sessionId'],
+            command: `node -e 'require("fs").writeFileSync(process.argv[1], "fixed"); console.log("fixed");' ${JSON.stringify(fixedFlag)}`,
+          },
+        },
+      }),
+    });
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'tc-node',
+          name: 'Testcase Sync',
+          category: 'Test',
+          mode: 'oneshot',
+          command: 'echo "TC_OK"',
+        },
+      }),
+    });
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'e2e-runner',
+          name: 'E2E Runner',
+          category: 'Test',
+          mode: 'oneshot',
+          command: `node ${JSON.stringify(e2eRunnerScript)}`,
+        },
+      }),
+    });
+
+    const wf = (
+      await (
+        await fetch(`${base}/api/workflows`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Descendant Rerun Flow' }),
+        })
+      ).json()
+    ).workflow;
+
+    const addNode = async (parentId, toolId, title) =>
+      (
+        await (
+          await fetch(`${base}/api/workflows/${wf.id}/nodes`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ parentId, toolId, title, autoRun: false }),
+          })
+        ).json()
+      ).node;
+
+    const wsNode = await addNode('root', 'workspace-node', '工作区');
+    const devNode = await addNode(wsNode.id, 'dev-session', '开发会话');
+    const tcNode = await addNode(devNode.id, 'tc-node', '测试用例');
+    const e2eNode = await addNode(tcNode.id, 'e2e-runner', '自动化测试');
+
+    // Mount preset supervisors on BOTH root and devNode (nearest-ancestor check)
+    await fetch(`${base}/api/workflows/${wf.id}/nodes/root`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ supervisor: { enabled: true, goal: '全局监督' } }),
+    });
+    await fetch(`${base}/api/workflows/${wf.id}/nodes/${devNode.id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ supervisor: { enabled: true, goal: '让测试用例全部通过' } }),
+    });
+
+    // Initial run: passes immediately (fixedFlag already present) -> supervisors complete
+    fs.writeFileSync(fixedFlag, 'initial-pass');
+    const runId = (
+      await (
+        await fetch(`${base}/api/workflows/${wf.id}/runs`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Run #1' }),
+        })
+      ).json()
+    ).run.id;
+
+    await waitFor(async () => {
+      const info = await (
+        await fetch(`${base}/api/workflows/${wf.id}/runs/${runId}/supervisor`)
+      ).json();
+      return info.sessions.length === 2 && info.sessions.every((s) => s.status === 'completed')
+        ? info
+        : null;
+    }, 15000);
+
+    // 1. Introduce a regression (remove fixedFlag) and re-run ONLY the descendant e2eNode (cascade: false)!
+    fs.unlinkSync(fixedFlag);
+    const singleRerunRes = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs/${runId}/nodes/${e2eNode.id}/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+    ).json();
+
+    assert.ok(singleRerunRes.supervisor?.id, 'Re-running descendant must auto-spawn ancestor preset supervisor');
+    assert.equal(
+      singleRerunRes.supervisor.anchorNodeId,
+      devNode.id,
+      'Must spawn nearest ancestor preset supervisor (devNode), not root'
+    );
+    assert.deepEqual(
+      singleRerunRes.supervisor.scopeNodeIds,
+      [devNode.id, tcNode.id, e2eNode.id],
+      'Ancestor supervisor scope must include ancestor devNode so it can follow_up to fix the bug'
+    );
+    assert.deepEqual(singleRerunRes.supervisor.contextNodeIds, [wsNode.id]);
+
+    await waitFor(async () => {
+      const s = await (
+        await fetch(
+          `${base}/api/workflows/${wf.id}/runs/${runId}/supervisor?supervisorId=${encodeURIComponent(singleRerunRes.supervisor.id)}`
+        )
+      ).json();
+      return s.state?.status === 'completed' ? s : null;
+    }, 15000);
+
+    assert.ok(
+      fs.existsSync(fixedFlag),
+      'Auto-spawned ancestor supervisor must detect treeView failure (exit 0) and fix it via devNode follow_up'
+    );
+    const afterSingleInfo = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs/${runId}/supervisor`)
+    ).json();
+    assert.equal(afterSingleInfo.sessions.length, 3, 'Only devNode supervisor should spawn, not root');
+
+    // 2. Scoped run with reuseCompletedNodeIds containing devNode while executing e2eNode
+    fs.unlinkSync(fixedFlag);
+    const scopedRerunRes = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs/${runId}/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          includedNodeIds: [wsNode.id, devNode.id, tcNode.id, e2eNode.id],
+          reuseCompletedNodeIds: [wsNode.id, devNode.id, tcNode.id],
+        }),
+      })
+    ).json();
+    assert.ok(scopedRerunRes.supervisor?.id, 'Scoped run reusing preset anchor must still spawn supervisor for executed descendant');
+    assert.equal(scopedRerunRes.supervisor.anchorNodeId, devNode.id);
+
+    await waitFor(async () => {
+      const s = await (
+        await fetch(
+          `${base}/api/workflows/${wf.id}/runs/${runId}/supervisor?supervisorId=${encodeURIComponent(scopedRerunRes.supervisor.id)}`
+        )
+      ).json();
+      return s.state?.status === 'completed' ? s : null;
+    }, 15000);
+    assert.ok(fs.existsSync(fixedFlag), 'Scoped rerun supervisor must detect and fix regression');
+
+    // 3. Continuing downstream from tcNode after previous supervisor completed
+    fs.unlinkSync(fixedFlag);
+    const continueRes = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs/${runId}/nodes/${tcNode.id}/continue`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+    ).json();
+    assert.ok(continueRes.supervisor?.id, 'Continuing downstream under preset anchor must wake supervisor');
+    assert.equal(continueRes.supervisor.anchorNodeId, devNode.id);
+
+    await waitFor(async () => {
+      const s = await (
+        await fetch(
+          `${base}/api/workflows/${wf.id}/runs/${runId}/supervisor?supervisorId=${encodeURIComponent(continueRes.supervisor.id)}`
+        )
+      ).json();
+      return s.state?.status === 'completed' ? s : null;
+    }, 15000);
+    assert.ok(fs.existsSync(fixedFlag), 'Continue-triggered supervisor must detect and fix regression');
+
+    // 4. Respect explicit user pause: start & pause devNode supervisor, then re-run e2eNode -> must NOT auto-spawn
+    const startedToPause = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs/${runId}/supervisor/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fresh: true, anchorNodeId: devNode.id, goal: '手动暂停测试' }),
+      })
+    ).json();
+    await fetch(`${base}/api/workflows/${wf.id}/runs/${runId}/supervisor/stop`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ supervisorId: startedToPause.state.id }),
+    });
+    const pausedRerunRes = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs/${runId}/nodes/${e2eNode.id}/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      })
+    ).json();
+    assert.equal(
+      pausedRerunRes.supervisor,
+      undefined,
+      'Must respect explicit paused supervisor on anchor and not override manual takeover'
+    );
+  } finally {
+    if (server) await server.close();
+    if (prevHome === undefined) delete process.env.TMIND_HOME;
+    else process.env.TMIND_HOME = prevHome;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

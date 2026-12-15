@@ -903,19 +903,53 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       skipAnchorIds?: ReadonlySet<string>;
     }
   ) => {
-    const execSet = new Set(options.execScope);
+    const byId = new Map(doc.nodes.map((n) => [n.id, n]));
     const reuseSet = new Set(options.reuseCompletedNodeIds || []);
+    const activeExecNodeIds = options.execScope.filter((id) => !reuseSet.has(id));
+    const anchorCandidates = new Map<string, WorkflowNode>();
+
+    for (const execNodeId of activeExecNodeIds) {
+      const seen = new Set<string>();
+      const pathFromExec: string[] = [];
+      let cursor = byId.get(execNodeId);
+      while (cursor && !seen.has(cursor.id)) {
+        seen.add(cursor.id);
+        if (cursor.kind === 'tool') {
+          pathFromExec.push(cursor.id);
+        }
+        if (options.skipAnchorIds?.has(cursor.id)) {
+          break;
+        }
+        if (supervisors.hasActiveAnchor(run.workflowId, run.id, cursor.id)) {
+          supervisors.ensureActiveAnchorScopeIncludes(
+            run.workflowId,
+            run.id,
+            cursor.id,
+            pathFromExec
+          );
+          break;
+        }
+        if (cursor.supervisor?.enabled) {
+          if (cursor.kind === 'root' && options.includeRoot === false) {
+            break;
+          }
+          const latest = supervisors.getLatestSessionByAnchor(run.workflowId, run.id, cursor.id);
+          if (latest?.status === 'paused') {
+            break;
+          }
+          if (!anchorCandidates.has(cursor.id)) {
+            anchorCandidates.set(cursor.id, cursor);
+          }
+          break;
+        }
+        cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined;
+      }
+    }
+
     const spawned = [];
     for (const node of doc.nodes) {
-      if (!node.supervisor?.enabled) continue;
-      if (options.skipAnchorIds?.has(node.id)) continue;
+      if (!anchorCandidates.has(node.id) || !node.supervisor?.enabled) continue;
       if (supervisors.hasActiveAnchor(run.workflowId, run.id, node.id)) continue;
-      if (node.kind === 'root') {
-        if (!options.includeRoot) continue;
-      } else {
-        if (!execSet.has(node.id)) continue;
-        if (reuseSet.has(node.id)) continue;
-      }
       const anchored = resolveNodeAnchoredSupervisorScope(doc, node.id, {
         ...(options.includedNodeIds ? { includedNodeIds: options.includedNodeIds } : {}),
       });
@@ -2484,7 +2518,6 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       const presetSpawned = await spawnPresetNodeSupervisors(runDoc, run, {
         execScope,
         includedNodeIds: run.includedNodeIds,
-        includeRoot: !run.includedNodeIds && (!body.fromNodeId || body.fromNodeId === 'root'),
         skipAnchorIds,
       });
       if (!startedSupervisor && presetSpawned.length > 0) {
@@ -3388,7 +3421,6 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         execScope,
         includedNodeIds: effectiveIncluded,
         reuseCompletedNodeIds,
-        includeRoot: !normalizedIncluded && (!body.fromNodeId || body.fromNodeId === 'root'),
         skipAnchorIds,
       });
       if (!startedSupervisor && presetSpawned.length > 0) {
@@ -3495,21 +3527,32 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         );
       }
     }
-    try {
-      const presetSpawned = await spawnPresetNodeSupervisors(doc, run, {
-        execScope: nodeExecScope,
-        includedNodeIds: body.cascade ? explicitIncluded : [nodeId],
-        includeRoot: false,
-        skipAnchorIds,
-      });
-      if (!startedSupervisor && presetSpawned.length > 0) {
-        startedSupervisor = presetSpawned[presetSpawned.length - 1];
+    const callerSupervisorId =
+      c.req.query('supervisorId')?.trim() ||
+      c.req.header('x-tmind-supervisor-id')?.trim() ||
+      undefined;
+    const isCallerActiveSupervisor = Boolean(
+      callerSupervisorId && supervisors.isRunning(workflowId, runId, callerSupervisorId)
+    );
+    const presetIncludedForNode = body.cascade
+      ? (explicitIncluded ?? normalizeIncludedNodeIds(doc, nodeExecScope))
+      : normalizeIncludedNodeIds(doc, nodeExecScope);
+    if (!isCallerActiveSupervisor) {
+      try {
+        const presetSpawned = await spawnPresetNodeSupervisors(doc, run, {
+          execScope: nodeExecScope,
+          includedNodeIds: presetIncludedForNode,
+          skipAnchorIds,
+        });
+        if (!startedSupervisor && presetSpawned.length > 0) {
+          startedSupervisor = presetSpawned[presetSpawned.length - 1];
+        }
+      } catch (err) {
+        return c.json(
+          { error: err instanceof Error ? err.message : String(err) },
+          400
+        );
       }
-    } catch (err) {
-      return c.json(
-        { error: err instanceof Error ? err.message : String(err) },
-        400
-      );
     }
     if (body.cascade) {
       const scopedIncluded =
@@ -3592,6 +3635,36 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       (run.includedNodeIds && run.includedNodeIds.includes(nodeId)
         ? run.includedNodeIds
         : undefined);
+    const callerSupervisorId =
+      c.req.query('supervisorId')?.trim() ||
+      c.req.header('x-tmind-supervisor-id')?.trim() ||
+      undefined;
+    const isCallerActiveSupervisor = Boolean(
+      callerSupervisorId && supervisors.isRunning(workflowId, runId, callerSupervisorId)
+    );
+    let startedSupervisor;
+    if (!isCallerActiveSupervisor) {
+      const continueDownstream = resolveNodeAnchoredSupervisorScope(doc, nodeId, {
+        ...(scopedIncluded ? { includedNodeIds: scopedIncluded } : {}),
+      }).scopeNodeIds.filter((id) => id !== nodeId);
+      if (continueDownstream.length > 0) {
+        try {
+          const presetSpawned = await spawnPresetNodeSupervisors(doc, run, {
+            execScope: continueDownstream,
+            includedNodeIds:
+              scopedIncluded ?? normalizeIncludedNodeIds(doc, [nodeId, ...continueDownstream]),
+          });
+          if (presetSpawned.length > 0) {
+            startedSupervisor = presetSpawned[presetSpawned.length - 1];
+          }
+        } catch (err) {
+          return c.json(
+            { error: err instanceof Error ? err.message : String(err) },
+            400
+          );
+        }
+      }
+    }
     void engine
       .continueFromNode(doc, nodeId, {
         runId: run.id,
@@ -3601,7 +3674,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         keepDaemons: true,
       })
       .catch(() => {});
-    return c.json({ ok: true });
+    return c.json({ ok: true, ...(startedSupervisor ? { supervisor: startedSupervisor } : {}) });
   });
 
   app.post('/api/workflows/:id/runs/:runId/nodes/:nodeId/stop', async (c) => {
@@ -3674,6 +3747,39 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       (run.includedNodeIds && run.includedNodeIds.includes(nodeId)
         ? run.includedNodeIds
         : undefined);
+    const continueOnSuccess =
+      typeof body.continueOnSuccess === 'boolean' ? body.continueOnSuccess : true;
+    const callerSupervisorId =
+      c.req.query('supervisorId')?.trim() ||
+      c.req.header('x-tmind-supervisor-id')?.trim() ||
+      undefined;
+    const isCallerActiveSupervisor = Boolean(
+      callerSupervisorId && supervisors.isRunning(workflowId, runId, callerSupervisorId)
+    );
+    const followUpExecScope = continueOnSuccess
+      ? resolveNodeAnchoredSupervisorScope(doc, nodeId, {
+          ...(scopedIncluded ? { includedNodeIds: scopedIncluded } : {}),
+        }).scopeNodeIds
+      : [nodeId];
+    const isActiveContextOnlyCall =
+      !continueOnSuccess && supervisors.isContextNodeOfActiveSupervisor(workflowId, runId, nodeId);
+    let startedSupervisor;
+    if (!isCallerActiveSupervisor && !isActiveContextOnlyCall) {
+      try {
+        const presetSpawned = await spawnPresetNodeSupervisors(doc, run, {
+          execScope: followUpExecScope,
+          includedNodeIds: scopedIncluded ?? normalizeIncludedNodeIds(doc, followUpExecScope),
+        });
+        if (presetSpawned.length > 0) {
+          startedSupervisor = presetSpawned[presetSpawned.length - 1];
+        }
+      } catch (err) {
+        return c.json(
+          { error: err instanceof Error ? err.message : String(err) },
+          400
+        );
+      }
+    }
     void engine
       .followUpNode(doc, nodeId, input, {
         runId: run.id,
@@ -3681,13 +3787,30 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         paramOverrides: run.paramOverridesByNode?.[nodeId],
         paramOverridesByNode: run.paramOverridesByNode,
         ...(scopedIncluded ? { includedNodeIds: scopedIncluded } : {}),
-        continueOnSuccess:
-          typeof body.continueOnSuccess === 'boolean' ? body.continueOnSuccess : true,
+        continueOnSuccess,
         keepDaemons: true,
         ...(targetTreeNode ? { targetTreeNode } : {}),
       })
+      .then((outcome) => {
+        if (
+          supervisors.isRunning(workflowId, run.id) &&
+          (continueOnSuccess || (!isCallerActiveSupervisor && !isActiveContextOnlyCall))
+        ) {
+          supervisors.enqueueTrigger(
+            workflowId,
+            run.id,
+            {
+              kind: 'run:settled',
+              nodeId,
+              summary: `追问执行阶段性结束 (status=${outcome.status})`,
+              detail: { status: outcome.status, executedNodeIds: followUpExecScope },
+            },
+            { matchNodeIds: followUpExecScope }
+          );
+        }
+      })
       .catch(() => {});
-    return c.json({ ok: true });
+    return c.json({ ok: true, ...(startedSupervisor ? { supervisor: startedSupervisor } : {}) });
   });
 
   // Control Plane & Supervisor APIs

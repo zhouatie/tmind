@@ -129,6 +129,79 @@ export class SupervisorManager {
     );
   }
 
+  getLatestSessionByAnchor(
+    workflowId: string,
+    runId: string,
+    anchorNodeId: string
+  ): SupervisorRuntimeState | undefined {
+    const matches = this.listSessions(workflowId, runId).filter(
+      (s) => s.anchorNodeId === anchorNodeId
+    );
+    if (matches.length === 0) return undefined;
+    return matches[matches.length - 1];
+  }
+
+  isContextNodeOfActiveSupervisor(workflowId: string, runId: string, nodeId: string): boolean {
+    return this.getActiveEntriesForRun(workflowId, runId).some((e) =>
+      Boolean(e.contextNodeIds?.has(nodeId))
+    );
+  }
+
+  /**
+   * Ensures any active supervisor anchored on `anchorNodeId` covers `nodeIds`
+   * in its monitored scope (e.g., when a user manually runs a manualOnly or newly
+   * added descendant node beneath an already-active supervisor anchor).
+   */
+  ensureActiveAnchorScopeIncludes(
+    workflowId: string,
+    runId: string,
+    anchorNodeId: string,
+    nodeIds: readonly string[]
+  ): void {
+    if (!nodeIds.length) return;
+    const entries = this.getActiveEntriesForRun(workflowId, runId).filter(
+      (e) => e.anchorNodeId === anchorNodeId
+    );
+    if (entries.length === 0) return;
+
+    const run = this.deps.getRun(workflowId, runId);
+    for (const entry of entries) {
+      if (!entry.scopeNodeIds || entry.scopeNodeIds.size === 0) continue;
+      let changed = false;
+      for (const nid of nodeIds) {
+        if (nid && !entry.scopeNodeIds.has(nid)) {
+          entry.scopeNodeIds.add(nid);
+          changed = true;
+        }
+      }
+      if (!changed || !run) continue;
+      const session = this.getSession(workflowId, runId, entry.supervisorId);
+      if (!session) continue;
+      const nextScope = Array.from(entry.scopeNodeIds);
+      const nextContext = session.contextNodeIds?.filter((id) => !entry.scopeNodeIds!.has(id));
+      if (entry.contextNodeIds) {
+        for (const nid of nodeIds) {
+          entry.contextNodeIds.delete(nid);
+        }
+      }
+      this.emitSupervisorState(run, {
+        ...session,
+        scopeNodeIds: nextScope,
+        ...(nextContext && nextContext.length > 0
+          ? { contextNodeIds: nextContext }
+          : { contextNodeIds: undefined }),
+        config: {
+          ...session.config,
+          scopeNodeIds: nextScope,
+          ...(nextContext && nextContext.length > 0
+            ? { contextNodeIds: nextContext }
+            : { contextNodeIds: undefined }),
+        },
+        updatedAt: new Date().toISOString(),
+      });
+    }
+  }
+
   /**
    * Nearest-ancestor ownership arbitration:
    * When multiple active supervisors cover `nodeId`, only the supervisor(s) whose
