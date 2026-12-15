@@ -65,20 +65,46 @@ function keyOf(workflowId: string, runId: string, supervisorId: string): string 
   return `${workflowId}:${runId}:${supervisorId}`;
 }
 
-function killProcessGroup(pid: number): Promise<void> {
+function killProcessGroup(child: ChildProcess): Promise<void> {
+  const pid = child.pid;
+  if (!pid || child.exitCode !== null || child.signalCode !== null) {
+    return Promise.resolve();
+  }
+
   return new Promise((resolve) => {
+    let settled = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
+    let forceResolveTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const cleanup = () => {
+      if (killTimer) clearTimeout(killTimer);
+      if (forceResolveTimer) clearTimeout(forceResolveTimer);
+      child.off('exit', done);
+      child.off('close', done);
+    };
+
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+
+    child.once('exit', done);
+    child.once('close', done);
+
     try {
       process.kill(-pid, 'SIGTERM');
     } catch {
       try {
         process.kill(pid, 'SIGTERM');
       } catch {
-        resolve();
+        done();
         return;
       }
     }
 
-    const timer = setTimeout(() => {
+    killTimer = setTimeout(() => {
       try {
         process.kill(-pid, 'SIGKILL');
       } catch {
@@ -88,14 +114,10 @@ function killProcessGroup(pid: number): Promise<void> {
           // already exited
         }
       }
-      resolve();
+      forceResolveTimer = setTimeout(done, 300);
+      forceResolveTimer.unref?.();
     }, 1500);
-
-    timer.unref?.();
-    setTimeout(() => {
-      clearTimeout(timer);
-      resolve();
-    }, 250);
+    killTimer.unref?.();
   });
 }
 
@@ -297,6 +319,183 @@ export class SupervisorManager {
     return getRunSupervisors(run);
   }
 
+  /**
+   * Reconciles persisted sessions whose status is still marked live (e.g. after a
+   * server restart or crash) even though no active supervisor child process exists
+   * in memory. Transitions those orphaned sessions to `paused` so the UI never
+   * displays ghost "watching/acting" supervisors.
+   */
+  reconcileStaleSessions(workflowId: string, runId: string): boolean {
+    const run = this.deps.getRun(workflowId, runId);
+    if (!run) return false;
+    const sessions = getRunSupervisors(run);
+    if (sessions.length === 0) return false;
+
+    const now = new Date().toISOString();
+    let changed = false;
+    const nextList = sessions.map((session) => {
+      const sid = session.id || DEFAULT_SUPERVISOR_ID;
+      if (!isSupervisorStatusLive(session.status)) return session;
+      if (this.active.has(keyOf(workflowId, runId, sid))) return session;
+      changed = true;
+      return {
+        ...session,
+        id: sid,
+        status: 'stopped' as SupervisorStatus,
+        pid: undefined,
+        activeNodeId: undefined,
+        endedAt: session.endedAt || now,
+        updatedAt: now,
+        summary: '监工进程已停止，可点击继续恢复',
+      };
+    });
+
+    if (!changed) return false;
+    run.supervisors = nextList;
+    run.supervisor = selectPrimarySupervisor(nextList);
+    this.deps.saveRun(run);
+    return true;
+  }
+
+  updateSessionConfig(
+    workflowId: string,
+    runId: string,
+    supervisorId: string,
+    patch: Partial<SupervisorConfig>,
+    options: {
+      scopeNodeIds?: string[];
+      contextNodeIds?: string[];
+      label?: string;
+    } = {}
+  ): SupervisorRuntimeState {
+    const run = this.deps.getRun(workflowId, runId);
+    if (!run) {
+      throw new Error(`Run not found: ${runId}`);
+    }
+    const existing = this.getSession(workflowId, runId, supervisorId);
+    if (!existing) {
+      throw new Error(`Supervisor session not found: ${supervisorId}`);
+    }
+
+    const sid = existing.id || supervisorId;
+    const prevGoal = (existing.config.goal || '').trim();
+    const mergedRaw: Partial<SupervisorConfig> = {
+      ...existing.config,
+      ...patch,
+      enabled: true,
+      ...(options.scopeNodeIds ? { scopeNodeIds: options.scopeNodeIds } : {}),
+      ...(options.contextNodeIds ? { contextNodeIds: options.contextNodeIds } : {}),
+      ...(options.label ? { label: options.label } : {}),
+    };
+    if (patch.goal !== undefined && !patch.goal.trim()) {
+      delete mergedRaw.goal;
+    }
+    const nextConfig = normalizeSupervisorConfig(mergedRaw);
+    const nextGoal = (nextConfig.goal || '').trim();
+    const nextScope =
+      normalizeSupervisorScopeNodeIds(options.scopeNodeIds) ?? existing.scopeNodeIds;
+    const nextContext =
+      normalizeSupervisorScopeNodeIds(options.contextNodeIds) ?? existing.contextNodeIds;
+    const nextLabel =
+      (typeof options.label === 'string' && options.label.trim()
+        ? options.label.trim()
+        : undefined) ??
+      nextConfig.label ??
+      existing.label;
+
+    const now = new Date().toISOString();
+    const updatedSession: SupervisorRuntimeState = {
+      ...existing,
+      id: sid,
+      ...(nextLabel ? { label: nextLabel } : {}),
+      ...(nextScope ? { scopeNodeIds: nextScope } : {}),
+      ...(nextContext ? { contextNodeIds: nextContext } : { contextNodeIds: undefined }),
+      config: nextConfig,
+      maxInterventions: nextConfig.maxInterventions ?? existing.maxInterventions,
+      updatedAt: now,
+    };
+
+    const entry = this.active.get(keyOf(workflowId, runId, sid));
+    if (entry && !entry.stopping) {
+      entry.idleTimeoutMs = nextConfig.idleTimeoutMs;
+      entry.maxDurationMs = nextConfig.maxDurationMs;
+      if (nextScope) {
+        entry.scopeNodeIds = new Set(nextScope);
+      }
+      if (nextContext) {
+        entry.contextNodeIds = new Set(nextContext);
+      } else if (options.contextNodeIds) {
+        entry.contextNodeIds = undefined;
+      }
+      this.syncRunTimeouts(workflowId, runId);
+    }
+
+    this.emitSupervisorState(run, updatedSession);
+
+    const changes: string[] = [];
+    if (nextGoal !== prevGoal) {
+      changes.push(nextGoal ? `目标：${nextGoal}` : '目标已重置为默认');
+    }
+    if (nextConfig.maxInterventions !== existing.config.maxInterventions) {
+      changes.push(`最大介入 ${nextConfig.maxInterventions}`);
+    }
+    if (nextConfig.maxNodeRetries !== existing.config.maxNodeRetries) {
+      changes.push(`单节点重试 ${nextConfig.maxNodeRetries}`);
+    }
+    if (nextConfig.idleTimeoutMs !== existing.config.idleTimeoutMs) {
+      changes.push(`卡住判定 ${Math.round((nextConfig.idleTimeoutMs ?? 0) / 1000)}s`);
+    }
+    if (nextConfig.allowShell !== existing.config.allowShell) {
+      changes.push(nextConfig.allowShell ? '允许 Shell' : '禁用 Shell');
+    }
+
+    if (changes.length > 0) {
+      this.appendEvent(
+        workflowId,
+        runId,
+        {
+          kind: 'system',
+          summary: `监工配置已更新（${changes.join(' · ')}）`,
+        },
+        sid
+      );
+    }
+
+    if (entry && !entry.stopping && nextGoal !== prevGoal) {
+      this.deliverTriggerToEntry(entry, {
+        kind: 'user_guidance',
+        summary: nextGoal
+          ? `监工目标已更新为：${nextGoal}`
+          : '监工目标已恢复为默认验收准则',
+        detail: { goalUpdated: true, goal: nextGoal },
+      });
+    }
+
+    return updatedSession;
+  }
+
+  updateActiveAnchorConfig(
+    workflowId: string,
+    runId: string,
+    anchorNodeId: string,
+    patch: Partial<SupervisorConfig>,
+    options: {
+      scopeNodeIds?: string[];
+      contextNodeIds?: string[];
+      label?: string;
+    } = {}
+  ): SupervisorRuntimeState | undefined {
+    const entries = this.getActiveEntriesForRun(workflowId, runId).filter(
+      (e) => e.anchorNodeId === anchorNodeId
+    );
+    if (entries.length === 0) return undefined;
+    // Update the newest active entry anchored on this node
+    const newest = entries.reduce((best, curr) =>
+      curr.startedSeq >= best.startedSeq ? curr : best
+    );
+    return this.updateSessionConfig(workflowId, runId, newest.supervisorId, patch, options);
+  }
+
   getSession(
     workflowId: string,
     runId: string,
@@ -341,15 +540,53 @@ export class SupervisorManager {
       this.deps.engine.clearRunTimeouts(workflowId, runId);
       return;
     }
-    const positiveIdle = entries
-      .map((e) => e.idleTimeoutMs)
-      .filter((v): v is number => typeof v === 'number' && v > 0);
-    const positiveMax = entries
-      .map((e) => e.maxDurationMs)
-      .filter((v): v is number => typeof v === 'number' && v > 0);
+
+    const globalEntries = entries.filter((e) => !e.scopeNodeIds || e.scopeNodeIds.size === 0);
+    const scopedEntries = entries.filter((e) => e.scopeNodeIds && e.scopeNodeIds.size > 0);
+
+    const pickTimeout = (
+      list: ActiveSupervisorEntry[]
+    ): { idleTimeoutMs?: number; maxDurationMs?: number } => {
+      const idles = list
+        .map((e) => e.idleTimeoutMs)
+        .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0);
+      const positiveIdles = idles.filter((v) => v > 0);
+      const positiveMax = list
+        .map((e) => e.maxDurationMs)
+        .filter((v): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0);
+      return {
+        ...(positiveIdles.length > 0
+          ? { idleTimeoutMs: Math.min(...positiveIdles) }
+          : idles.includes(0)
+            ? { idleTimeoutMs: 0 }
+            : {}),
+        ...(positiveMax.length > 0 ? { maxDurationMs: Math.min(...positiveMax) } : {}),
+      };
+    };
+
+    const globalPolicy = globalEntries.length > 0 ? pickTimeout(globalEntries) : {};
+
+    const byNode: Record<string, { idleTimeoutMs?: number; maxDurationMs?: number }> = {};
+    if (scopedEntries.length > 0) {
+      const coveredNodes = new Set<string>();
+      for (const entry of scopedEntries) {
+        for (const nid of entry.scopeNodeIds!) {
+          coveredNodes.add(nid);
+        }
+      }
+      for (const nid of coveredNodes) {
+        const owners = this.resolveOwnersForNode(workflowId, runId, nid);
+        if (owners.length === 0) continue;
+        const policy = pickTimeout(owners);
+        if (policy.idleTimeoutMs !== undefined || policy.maxDurationMs !== undefined) {
+          byNode[nid] = policy;
+        }
+      }
+    }
+
     this.deps.engine.setRunTimeouts(workflowId, runId, {
-      idleTimeoutMs: positiveIdle.length > 0 ? Math.min(...positiveIdle) : 0,
-      ...(positiveMax.length > 0 ? { maxDurationMs: Math.min(...positiveMax) } : {}),
+      ...globalPolicy,
+      ...(Object.keys(byNode).length > 0 ? { byNode } : {}),
     });
   }
 
@@ -1079,9 +1316,7 @@ export class SupervisorManager {
       entry.stopping = true;
       this.active.delete(k);
       this.flushWaiters(entry, []);
-      if (entry.child.pid) {
-        await killProcessGroup(entry.child.pid);
-      }
+      await killProcessGroup(entry.child);
     }
 
     const run = this.deps.getRun(workflowId, runId);

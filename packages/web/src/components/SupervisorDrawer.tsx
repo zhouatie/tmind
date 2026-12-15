@@ -24,7 +24,10 @@ export interface SupervisorDrawerProps {
       targetNodeIds?: string[];
     }
   ) => Promise<void>;
-  onStop: (supervisorId?: string) => Promise<void>;
+  onStop: (options?: { supervisorId?: string; all?: boolean }) => Promise<void>;
+  onUpdateConfig?: (
+    config: Partial<SupervisorConfig> & { supervisorId?: string }
+  ) => Promise<void>;
   onSendGuidance: (message: string, supervisorId?: string) => Promise<void>;
   onFocusNode?: (nodeId: string) => void;
   onOpenExternal?: (url: string) => void;
@@ -74,6 +77,17 @@ function formatEventTime(iso: string): string {
   }
 }
 
+function formatElapsedSec(sinceIso?: string, nowMs = Date.now()): string {
+  if (!sinceIso) return '';
+  const ts = Date.parse(sinceIso);
+  if (!Number.isFinite(ts)) return '';
+  const sec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}m${String(s).padStart(2, '0')}s`;
+}
+
 function formatEventTag(event: SupervisorEvent): string {
   if (event.kind === 'user') return '人工指令';
   if (event.kind === 'trigger') return '卡点';
@@ -113,6 +127,7 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
   selectedScopeLabel,
   onStart,
   onStop,
+  onUpdateConfig,
   onSendGuidance,
   onFocusNode,
   onOpenExternal,
@@ -120,6 +135,8 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
 }) => {
   const listRef = useRef<HTMLDivElement>(null);
   const guidanceInputRef = useRef<HTMLTextAreaElement>(null);
+  const isNearBottomRef = useRef(true);
+  const prevSessionIdRef = useRef<string | null>(null);
   const activeSet = useMemo(() => new Set(activeSupervisorIds), [activeSupervisorIds]);
 
   const orderedSessions = useMemo(() => [...sessions].reverse(), [sessions]);
@@ -133,16 +150,38 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
   }, [sessions, orderedSessions, selectedSessionId]);
 
   const [composingNew, setComposingNew] = useState(false);
+  const [editingConfig, setEditingConfig] = useState(false);
   const [goalDraft, setGoalDraft] = useState('');
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [maxInterventionsDraft, setMaxInterventionsDraft] = useState('10');
+  const [maxNodeRetriesDraft, setMaxNodeRetriesDraft] = useState('3');
+  const [idleSecondsDraft, setIdleSecondsDraft] = useState('120');
   const [allowShell, setAllowShell] = useState(true);
   const [useSelectedScope, setUseSelectedScope] = useState(true);
   const [guidanceDraft, setGuidanceDraft] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<Record<string, true>>({});
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [hasUnseenEvents, setHasUnseenEvents] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const hasCanvasSelection = Boolean(selectedScopeNodeIds && selectedScopeNodeIds.length > 0);
   const showAttachForm = composingNew || !state;
+
+  const currentId = state?.id || 'default';
+  const status = state?.status;
+  const isLive = Boolean(state && activeSet.has(currentId));
+  const isBusyThinking = isLive && (status === 'diagnosing' || status === 'acting');
+  const statusLabel = showAttachForm && composingNew
+    ? '新建线程'
+    : editingConfig
+      ? '调整配置'
+      : isLive
+        ? formatSupervisorStatusLabel(status)
+        : status === 'watching' || status === 'diagnosing' || status === 'acting'
+          ? '已停止'
+          : formatSupervisorStatusLabel(status);
 
   useEffect(() => {
     if (hasCanvasSelection) {
@@ -150,10 +189,35 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
     }
   }, [hasCanvasSelection]);
 
+  // Reset edit mode when switching sessions
+  useEffect(() => {
+    setEditingConfig(false);
+    setError(null);
+  }, [state?.id]);
+
+  // Live elapsed timer during diagnosing / acting
+  useEffect(() => {
+    if (!isBusyThinking) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isBusyThinking, state?.updatedAt]);
+
+  // Smart auto-scroll: follow bottom unless user scrolled up to read history
   useEffect(() => {
     const el = listRef.current;
-    if (el) {
+    if (!el) return;
+    const switchedSession = prevSessionIdRef.current !== (state?.id ?? null);
+    prevSessionIdRef.current = state?.id ?? null;
+
+    if (switchedSession || isNearBottomRef.current) {
       el.scrollTop = el.scrollHeight;
+      isNearBottomRef.current = true;
+      setHasUnseenEvents(false);
+    } else if (events.length > 0) {
+      setHasUnseenEvents(true);
     }
   }, [events.length, state?.id]);
 
@@ -164,16 +228,67 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
     el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
   }, [guidanceDraft, state?.id]);
 
-  const currentId = state?.id || 'default';
-  const status = state?.status;
-  const isLive = Boolean(
-    state &&
-      (activeSet.has(currentId) ||
-        status === 'watching' ||
-        status === 'diagnosing' ||
-        status === 'acting')
-  );
-  const statusLabel = showAttachForm && composingNew ? '新建线程' : formatSupervisorStatusLabel(status);
+  const handleTimelineScroll = () => {
+    const el = listRef.current;
+    if (!el) return;
+    const distanceToBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distanceToBottom <= 48;
+    isNearBottomRef.current = nearBottom;
+    if (nearBottom) {
+      setHasUnseenEvents(false);
+    }
+  };
+
+  const scrollToBottom = () => {
+    const el = listRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    isNearBottomRef.current = true;
+    setHasUnseenEvents(false);
+  };
+
+  const openComposeNew = () => {
+    setError(null);
+    setEditingConfig(false);
+    setGoalDraft('');
+    setMaxInterventionsDraft('10');
+    setMaxNodeRetriesDraft('3');
+    setIdleSecondsDraft('120');
+    setAllowShell(true);
+    setShowAdvanced(false);
+    setComposingNew(true);
+  };
+
+  const openEditConfig = () => {
+    if (!state) return;
+    setError(null);
+    setComposingNew(false);
+    setGoalDraft(state.config.goal || '');
+    setMaxInterventionsDraft(String(state.config.maxInterventions ?? state.maxInterventions ?? 10));
+    setMaxNodeRetriesDraft(String(state.config.maxNodeRetries ?? 3));
+    setIdleSecondsDraft(String(Math.round((state.config.idleTimeoutMs ?? 120_000) / 1000)));
+    setAllowShell(state.config.allowShell !== false);
+    setShowAdvanced(false);
+    setEditingConfig(true);
+  };
+
+  const parseAdvancedConfig = (): Partial<SupervisorConfig> => {
+    const parsedMaxInterventions = Number.parseInt(maxInterventionsDraft, 10);
+    const parsedMaxRetries = Number.parseInt(maxNodeRetriesDraft, 10);
+    const parsedIdleSec = Number.parseInt(idleSecondsDraft, 10);
+    return {
+      ...(Number.isFinite(parsedMaxInterventions) && parsedMaxInterventions > 0
+        ? { maxInterventions: parsedMaxInterventions }
+        : {}),
+      ...(Number.isFinite(parsedMaxRetries) && parsedMaxRetries > 0
+        ? { maxNodeRetries: parsedMaxRetries }
+        : {}),
+      ...(Number.isFinite(parsedIdleSec) && parsedIdleSec >= 0
+        ? { idleTimeoutMs: parsedIdleSec * 1000 }
+        : {}),
+      allowShell,
+    };
+  };
 
   const handleStartFresh = async () => {
     if (busy) return;
@@ -190,13 +305,14 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
         fresh: true,
         ...(singleAnchorId ? { anchorNodeId: singleAnchorId } : {}),
         ...(goalDraft.trim() ? { goal: goalDraft.trim() } : {}),
-        allowShell,
+        ...parseAdvancedConfig(),
         ...(scoped && !singleAnchorId && selectedScopeNodeIds
           ? { scopeNodeIds: selectedScopeNodeIds }
           : {}),
         ...(scoped && selectedScopeTargetIds ? { targetNodeIds: selectedScopeTargetIds } : {}),
       });
       setGoalDraft('');
+      setShowAdvanced(false);
       setComposingNew(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -205,7 +321,25 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
     }
   };
 
-  const handleResumeCurrent = async () => {
+  const handleSaveEditConfig = async () => {
+    if (busy || !state || !onUpdateConfig) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await onUpdateConfig({
+        supervisorId: currentId,
+        goal: goalDraft.trim(),
+        ...parseAdvancedConfig(),
+      });
+      setEditingConfig(false);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResumeCurrent = async (forceResetBudget = false) => {
     if (busy || !state) return;
     setBusy(true);
     setError(null);
@@ -213,7 +347,7 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
       await onStart({
         enabled: true,
         supervisorId: currentId,
-        resetBudget: status === 'escalated' || status === 'completed',
+        resetBudget: forceResetBudget || status === 'escalated' || status === 'completed',
       });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -222,12 +356,12 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
     }
   };
 
-  const handleStop = async () => {
+  const handleStop = async (stopAll = false) => {
     if (busy || !state) return;
     setBusy(true);
     setError(null);
     try {
-      await onStop(currentId);
+      await onStop(stopAll ? { all: true } : { supervisorId: currentId });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -262,6 +396,20 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
     });
   };
 
+  const handleCopyDetail = async (id: string, text: string) => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedId(id);
+      window.setTimeout(() => {
+        setCopiedId((prev) => (prev === id ? null : prev));
+      }, 1500);
+    } catch {
+      // ignore clipboard denial
+    }
+  };
+
+  const liveElapsedText = isBusyThinking ? formatElapsedSec(state?.updatedAt, nowMs) : '';
+
   return (
     <aside className="output-drawer supervisor-drawer" aria-label="流水线监工">
       <div className="drawer-header">
@@ -287,6 +435,24 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
               <Icon name="external" />
             </button>
           )}
+          {!showAttachForm && state && onUpdateConfig && (
+            <button
+              type="button"
+              className={`node-action-btn ${editingConfig ? 'accent' : ''}`}
+              title={editingConfig ? '关闭配置' : '监工配置'}
+              disabled={busy}
+              onClick={() => {
+                if (editingConfig) {
+                  setEditingConfig(false);
+                  setError(null);
+                } else {
+                  openEditConfig();
+                }
+              }}
+            >
+              <Icon name="settings" color={editingConfig ? '#0071E3' : undefined} />
+            </button>
+          )}
           {!showAttachForm && state && (
             isLive ? (
               <button
@@ -294,7 +460,7 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
                 className="node-action-btn"
                 title="暂停当前监工"
                 disabled={busy}
-                onClick={() => void handleStop()}
+                onClick={() => void handleStop(false)}
               >
                 <Icon name="pause" />
               </button>
@@ -304,7 +470,7 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
                 className="node-action-btn accent"
                 title="继续此监工线程"
                 disabled={busy}
-                onClick={() => void handleResumeCurrent()}
+                onClick={() => void handleResumeCurrent(false)}
               >
                 <Icon name="play" color="#0071E3" />
               </button>
@@ -316,8 +482,12 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
               className={`node-action-btn ${composingNew ? 'accent' : ''}`}
               title={composingNew ? '返回线程列表' : '新建监工线程'}
               onClick={() => {
-                setError(null);
-                setComposingNew((prev) => !prev);
+                if (composingNew) {
+                  setError(null);
+                  setComposingNew(false);
+                } else {
+                  openComposeNew();
+                }
               }}
             >
               <Icon name="add" color={composingNew ? '#0071E3' : undefined} />
@@ -330,43 +500,63 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
       </div>
 
       {orderedSessions.length > 1 && (
-        <div className="supervisor-session-tabs" role="tablist" aria-label="监工线程">
-          {orderedSessions.map((session, idx) => {
-            const sid = session.id || 'default';
-            const isSelected = !composingNew && sid === currentId;
-            const sessionLive =
-              activeSet.has(sid) ||
-              session.status === 'watching' ||
-              session.status === 'diagnosing' ||
-              session.status === 'acting';
-            const label =
-              session.label ||
-              (session.scopeNodeIds?.length ? `${session.scopeNodeIds.length} 节点` : `线程 #${orderedSessions.length - idx}`);
-            return (
-              <button
-                key={sid}
-                type="button"
-                role="tab"
-                aria-selected={isSelected}
-                className={`supervisor-session-tab ${isSelected ? 'is-selected' : ''}`}
-                title={`${label} · ${formatSupervisorStatusLabel(session.status)}`}
-                onClick={() => {
-                  setComposingNew(false);
-                  setError(null);
-                  onSelectSession(sid);
-                }}
-              >
-                <span className={`status-dot ${getStatusDotClass(session.status, sessionLive)}`} />
-                <span className="supervisor-session-tab-label">{label}</span>
-              </button>
-            );
-          })}
+        <div className="supervisor-session-bar">
+          <div className="supervisor-session-tabs" role="tablist" aria-label="监工线程">
+            {orderedSessions.map((session, idx) => {
+              const sid = session.id || 'default';
+              const isSelected = !composingNew && sid === currentId;
+              const sessionLive = activeSet.has(sid);
+              const label =
+                session.label ||
+                (session.scopeNodeIds?.length
+                  ? `${session.scopeNodeIds.length} 节点`
+                  : `线程 #${orderedSessions.length - idx}`);
+              return (
+                <button
+                  key={sid}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  className={`supervisor-session-tab ${isSelected ? 'is-selected' : ''}`}
+                  title={`${label} · ${
+                    sessionLive
+                      ? formatSupervisorStatusLabel(session.status)
+                      : session.status === 'watching' ||
+                          session.status === 'diagnosing' ||
+                          session.status === 'acting'
+                        ? '已停止'
+                        : formatSupervisorStatusLabel(session.status)
+                  }`}
+                  onClick={() => {
+                    setComposingNew(false);
+                    setEditingConfig(false);
+                    setError(null);
+                    onSelectSession(sid);
+                  }}
+                >
+                  <span className={`status-dot ${getStatusDotClass(session.status, sessionLive)}`} />
+                  <span className="supervisor-session-tab-label">{label}</span>
+                </button>
+              );
+            })}
+          </div>
+          {activeSupervisorIds.length > 1 && (
+            <button
+              type="button"
+              className="node-action-btn supervisor-stop-all-btn"
+              title="暂停全部监工"
+              disabled={busy}
+              onClick={() => void handleStop(true)}
+            >
+              <Icon name="stop" />
+            </button>
+          )}
         </div>
       )}
 
-      {showAttachForm ? (
+      {showAttachForm || editingConfig ? (
         <div className="supervisor-attach-form">
-          {hasCanvasSelection && (
+          {showAttachForm && hasCanvasSelection && (
             <div className="supervisor-scope-toggle" role="radiogroup" aria-label="监听范围">
               <button
                 type="button"
@@ -389,9 +579,18 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
             </div>
           )}
           <div className="field-group">
-            <label className="field-label" htmlFor="drawer-supervisor-goal">
-              目标
-            </label>
+            <div className="field-label-row">
+              <label className="field-label" htmlFor="drawer-supervisor-goal">
+                目标
+              </label>
+              <button
+                type="button"
+                className="link-inline-btn"
+                onClick={() => setShowAdvanced((v) => !v)}
+              >
+                {showAdvanced ? '收起选项' : '更多选项'}
+              </button>
+            </div>
             <textarea
               id="drawer-supervisor-goal"
               className="textarea-input supervisor-goal-input"
@@ -401,23 +600,108 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
               onChange={(e) => setGoalDraft(e.target.value)}
             />
           </div>
-          <label className="checkbox-row">
-            <input
-              type="checkbox"
-              checked={allowShell}
-              onChange={(e) => setAllowShell(e.target.checked)}
-            />
-            <span>允许 Shell 修环境</span>
-          </label>
-          <button
-            type="button"
-            className="primary-btn supervisor-attach-btn"
-            disabled={busy}
-            onClick={() => void handleStartFresh()}
-          >
-            <Icon name="sparkles" color="#FFFFFF" />
-            <span>{sessions.length > 0 ? '启动新监工' : '开始接管'}</span>
-          </button>
+
+          {showAdvanced && (
+            <div className="supervisor-advanced-grid">
+              <div className="field-group">
+                <label className="field-label" htmlFor="drawer-sup-max-interventions">
+                  最大介入次数
+                </label>
+                <input
+                  id="drawer-sup-max-interventions"
+                  type="number"
+                  min={1}
+                  max={50}
+                  className="text-input"
+                  value={maxInterventionsDraft}
+                  onChange={(e) => setMaxInterventionsDraft(e.target.value)}
+                />
+              </div>
+              <div className="field-group">
+                <label className="field-label" htmlFor="drawer-sup-max-retries">
+                  单节点最大重试
+                </label>
+                <input
+                  id="drawer-sup-max-retries"
+                  type="number"
+                  min={1}
+                  max={20}
+                  className="text-input"
+                  value={maxNodeRetriesDraft}
+                  onChange={(e) => setMaxNodeRetriesDraft(e.target.value)}
+                />
+              </div>
+              <div className="field-group">
+                <label className="field-label" htmlFor="drawer-sup-idle-sec">
+                  卡住判定（秒）
+                </label>
+                <input
+                  id="drawer-sup-idle-sec"
+                  type="number"
+                  min={0}
+                  max={3600}
+                  className="text-input"
+                  value={idleSecondsDraft}
+                  onChange={(e) => setIdleSecondsDraft(e.target.value)}
+                />
+              </div>
+              <div className="field-group supervisor-advanced-check">
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={allowShell}
+                    onChange={(e) => setAllowShell(e.target.checked)}
+                  />
+                  <span>允许 Shell 修环境</span>
+                </label>
+              </div>
+            </div>
+          )}
+
+          {!showAdvanced && (
+            <label className="checkbox-row">
+              <input
+                type="checkbox"
+                checked={allowShell}
+                onChange={(e) => setAllowShell(e.target.checked)}
+              />
+              <span>允许 Shell 修环境</span>
+            </label>
+          )}
+
+          <div className="supervisor-form-actions">
+            {(editingConfig || (composingNew && sessions.length > 0)) && (
+              <button
+                type="button"
+                className="icon-btn"
+                disabled={busy}
+                onClick={() => {
+                  setError(null);
+                  setEditingConfig(false);
+                  setComposingNew(false);
+                }}
+              >
+                取消
+              </button>
+            )}
+            <button
+              type="button"
+              className="primary-btn supervisor-attach-btn"
+              disabled={busy}
+              onClick={() =>
+                void (editingConfig ? handleSaveEditConfig() : handleStartFresh())
+              }
+            >
+              <Icon name={editingConfig ? 'check' : 'sparkles'} color="#FFFFFF" />
+              <span>
+                {editingConfig
+                  ? '保存配置'
+                  : sessions.length > 0
+                    ? '启动新监工'
+                    : '开始接管'}
+              </span>
+            </button>
+          </div>
         </div>
       ) : (
         state && (
@@ -455,8 +739,33 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
                 {state.config.goal}
               </div>
             )}
-            {state.escalationReason && status === 'escalated' && (
-              <div className="supervisor-escalation-note">{state.escalationReason}</div>
+            {status === 'escalated' && (
+              <div className="supervisor-escalation-block">
+                {state.escalationReason && (
+                  <div className="supervisor-escalation-note">{state.escalationReason}</div>
+                )}
+                <div className="supervisor-escalation-actions">
+                  <button
+                    type="button"
+                    className="supervisor-quick-btn is-primary"
+                    disabled={busy}
+                    onClick={() => void handleResumeCurrent(true)}
+                  >
+                    <Icon name="play" color="#0071E3" />
+                    <span>重置额度并继续</span>
+                  </button>
+                  {state.activeNodeId && onFocusNode && (
+                    <button
+                      type="button"
+                      className="supervisor-quick-btn"
+                      onClick={() => onFocusNode(state.activeNodeId!)}
+                    >
+                      <Icon name="focus-target" />
+                      <span>定位节点</span>
+                    </button>
+                  )}
+                </div>
+              </div>
             )}
           </div>
         )
@@ -465,47 +774,80 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
       {error && <p className="error-text supervisor-drawer-error">{error}</p>}
 
       {!showAttachForm && (
-        <div className="supervisor-timeline" ref={listRef}>
-          {events.length === 0 ? (
-            <div className="supervisor-empty">暂无监工记录</div>
-          ) : (
-            events.map((ev) => {
-              const expanded = Boolean(expandedIds[ev.id]);
-              const hasDetail = Boolean(ev.detail && ev.detail.trim());
-              return (
-                <div
-                  key={ev.id}
-                  className={`supervisor-event-item is-${ev.kind} ${ev.ok === false ? 'is-error' : ''}`}
-                >
-                  <div className="supervisor-event-head">
-                    <span className="supervisor-event-time">{formatEventTime(ev.timestamp)}</span>
-                    <span className="supervisor-event-tag">{formatEventTag(ev)}</span>
-                    {ev.nodeId && onFocusNode && (
-                      <button
-                        type="button"
-                        className="supervisor-node-link"
-                        onClick={() => onFocusNode(ev.nodeId!)}
-                      >
-                        {ev.nodeTitle || ev.nodeId}
-                      </button>
+        <div className="supervisor-timeline-wrap">
+          <div className="supervisor-timeline" ref={listRef} onScroll={handleTimelineScroll}>
+            {events.length === 0 ? (
+              <div className="supervisor-empty">暂无监工记录</div>
+            ) : (
+              events.map((ev) => {
+                const expanded = Boolean(expandedIds[ev.id]);
+                const hasDetail = Boolean(ev.detail && ev.detail.trim());
+                return (
+                  <div
+                    key={ev.id}
+                    className={`supervisor-event-item is-${ev.kind} ${ev.ok === false ? 'is-error' : ''}`}
+                  >
+                    <div className="supervisor-event-head">
+                      <span className="supervisor-event-time">{formatEventTime(ev.timestamp)}</span>
+                      <span className="supervisor-event-tag">{formatEventTag(ev)}</span>
+                      {ev.nodeId && onFocusNode && (
+                        <button
+                          type="button"
+                          className="supervisor-node-link"
+                          title={`定位节点 · ${ev.nodeTitle || ev.nodeId}`}
+                          onClick={() => onFocusNode(ev.nodeId!)}
+                        >
+                          {ev.nodeTitle || ev.nodeId}
+                        </button>
+                      )}
+                    </div>
+                    <div className="supervisor-event-summary">{ev.summary}</div>
+                    {hasDetail && (
+                      <div className="supervisor-detail-bar">
+                        <button
+                          type="button"
+                          className="supervisor-detail-toggle"
+                          onClick={() => toggleExpand(ev.id)}
+                        >
+                          {expanded ? '收起详情' : '查看详情'}
+                        </button>
+                        {expanded && (
+                          <button
+                            type="button"
+                            className="supervisor-detail-copy"
+                            onClick={() => void handleCopyDetail(ev.id, ev.detail!)}
+                          >
+                            {copiedId === ev.id ? '已复制' : '复制'}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                    {hasDetail && expanded && (
+                      <pre className="supervisor-event-detail">{ev.detail}</pre>
                     )}
                   </div>
-                  <div className="supervisor-event-summary">{ev.summary}</div>
-                  {hasDetail && (
-                    <button
-                      type="button"
-                      className="supervisor-detail-toggle"
-                      onClick={() => toggleExpand(ev.id)}
-                    >
-                      {expanded ? '收起详情' : '查看详情'}
-                    </button>
-                  )}
-                  {hasDetail && expanded && (
-                    <pre className="supervisor-event-detail">{ev.detail}</pre>
-                  )}
-                </div>
-              );
-            })
+                );
+              })
+            )}
+            {isBusyThinking && (
+              <div className="supervisor-live-indicator">
+                <span className="status-dot running" />
+                <span>
+                  {status === 'diagnosing' ? '正在分析状态与日志' : '正在执行恢复动作'}
+                  {liveElapsedText ? ` · ${liveElapsedText}` : ''}
+                </span>
+              </div>
+            )}
+          </div>
+          {hasUnseenEvents && (
+            <button
+              type="button"
+              className="supervisor-scroll-bottom-btn"
+              onClick={scrollToBottom}
+            >
+              <Icon name="chevron-down" color="#0071E3" />
+              <span>回到底部</span>
+            </button>
           )}
         </div>
       )}

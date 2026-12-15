@@ -997,20 +997,66 @@ function shellQuote(str) {
   return `'${String(str ?? '').replace(/'/g, `'\\''`)}'`;
 }
 
-async function waitForNodeSettled(client, nodeId, { timeoutMs = 900_000, pollMs = 1000 } = {}) {
+export function resolveNodeIdFromSnapshot(snapshot, rawRef) {
+  const ref = String(rawRef || '').trim();
+  if (!ref) return '';
+  const nodes = snapshot?.nodes || [];
+  const exact = nodes.find((n) => n.id === ref);
+  if (exact) return exact.id;
+  // Fallback: match unique tool node by exact title or resolvedTitle
+  const normalized = ref.replace(/^[「『"']|[」』"']$/g, '').trim().toLowerCase();
+  if (!normalized) return ref;
+  const matches = nodes.filter((n) => {
+    if (n.kind !== 'tool') return false;
+    const t1 = String(n.title || '').trim().toLowerCase();
+    const t2 = String(n.resolvedTitle || '').trim().toLowerCase();
+    return (t1 && t1 === normalized) || (t2 && t2 === normalized);
+  });
+  return matches.length === 1 ? matches[0].id : ref;
+}
+
+export function resolveDecisionNodeIds(decision, snapshot) {
+  if (!decision || typeof decision !== 'object') return decision;
+  const resolved = { ...decision };
+  if (resolved.nodeId) {
+    resolved.nodeId = resolveNodeIdFromSnapshot(snapshot, resolved.nodeId);
+  }
+  if (resolved.nextStep && typeof resolved.nextStep === 'object' && resolved.nextStep.nodeId) {
+    resolved.nextStep = {
+      ...resolved.nextStep,
+      nodeId: resolveNodeIdFromSnapshot(snapshot, resolved.nextStep.nodeId),
+    };
+  }
+  return resolved;
+}
+
+async function waitForNodeSettled(client, nodeId, { timeoutMs = 900_000, pollMs = 1200 } = {}) {
   const start = Date.now();
   // Brief grace period so server transitions node to 'running'
   await sleep(300);
   while (Date.now() - start < timeoutMs) {
     const snap = await client.inspect();
     const node = (snap.nodes || []).find((n) => n.id === nodeId);
-    if (!node) return null;
+    if (!node) return { node: null, stopped: false, interruptedTriggers: [] };
     if (node.status !== 'running') {
-      return node;
+      return { node, stopped: false, interruptedTriggers: [] };
     }
-    await sleep(pollMs);
+    const remaining = Math.max(200, Math.min(pollMs, timeoutMs - (Date.now() - start)));
+    let pollRes;
+    try {
+      pollRes = await client.nextTrigger(remaining);
+    } catch {
+      return { node: null, stopped: true, interruptedTriggers: [] };
+    }
+    if (!pollRes.active) {
+      return { node: null, stopped: true, interruptedTriggers: [] };
+    }
+    const incoming = pollRes.triggers || [];
+    if (incoming.some((t) => t.kind === 'user_guidance')) {
+      return { node, stopped: false, interruptedTriggers: incoming };
+    }
   }
-  return null;
+  return { node: null, stopped: false, interruptedTriggers: [] };
 }
 
 function findNodeTitle(snapshot, nodeId) {
@@ -1183,12 +1229,19 @@ export async function runWatchLoop(options) {
         : undefined;
     const scopedNodes = getScopedToolNodes(snapshot);
 
-    // Hydrate persisted supervisor session for this supervisor thread (ensures 1 session = 1 thread even across pause/resume)
+    // Hydrate persisted supervisor session & circuit-breaker state (ensures continuity across pause/resume)
     if (!sessionId && supState?.context?.sessionId) {
       sessionId = String(supState.context.sessionId).trim();
     }
     if (!sessionLink && (supState?.externalUrl || supState?.context?.sessionLink)) {
       sessionLink = String(supState.externalUrl || supState.context?.sessionLink || '').trim();
+    }
+    if (lastFailureFingerprint === null && supState?.context?.lastFailureFingerprint) {
+      lastFailureFingerprint = String(supState.context.lastFailureFingerprint).trim() || null;
+      const savedStreak = Number.parseInt(String(supState.context.sameFingerprintStreak || '0'), 10);
+      if (Number.isFinite(savedStreak) && savedStreak > 0) {
+        sameFingerprintStreak = savedStreak;
+      }
     }
 
     // Fast-path: if scoped execution settled cleanly with all scoped nodes healthy & no custom goal requiring extra check
@@ -1275,15 +1328,29 @@ export async function runWatchLoop(options) {
       return 0;
     }
 
-    // Guardrail 2: Same-error fingerprint circuit breaker
+    // Guardrail 2: Same-error fingerprint circuit breaker (persisted in session context)
     const fingerprint = computeFailureFingerprint(snapshot);
-    if (!hasUserGuidance && fingerprint) {
+    let fingerprintContextPatch = null;
+    if (hasUserGuidance) {
+      if (lastFailureFingerprint !== null || sameFingerprintStreak > 0) {
+        lastFailureFingerprint = null;
+        sameFingerprintStreak = 0;
+        fingerprintContextPatch = {
+          lastFailureFingerprint: null,
+          sameFingerprintStreak: null,
+        };
+      }
+    } else if (fingerprint) {
       if (fingerprint === lastFailureFingerprint) {
         sameFingerprintStreak += 1;
       } else {
         lastFailureFingerprint = fingerprint;
         sameFingerprintStreak = 1;
       }
+      fingerprintContextPatch = {
+        lastFailureFingerprint,
+        sameFingerprintStreak: String(sameFingerprintStreak),
+      };
       if (sameFingerprintStreak >= 3) {
         const reason = '同一卡点连续多轮复现且无实质进展，已触发熔断并升级给人工处理';
         await client.report({
@@ -1291,6 +1358,7 @@ export async function runWatchLoop(options) {
           activeNodeId: null,
           summary: reason,
           escalationReason: reason,
+          context: fingerprintContextPatch,
           event: {
             kind: 'escalate',
             action: 'escalate',
@@ -1300,9 +1368,13 @@ export async function runWatchLoop(options) {
         });
         return 0;
       }
-    } else if (!fingerprint) {
+    } else if (!fingerprint && (lastFailureFingerprint !== null || sameFingerprintStreak > 0)) {
       lastFailureFingerprint = null;
       sameFingerprintStreak = 0;
+      fingerprintContextPatch = {
+        lastFailureFingerprint: null,
+        sameFingerprintStreak: null,
+      };
     }
 
     // Collect relevant logs for failed / stalled / waiting / tree-issue / daemon nodes within scope
@@ -1396,7 +1468,7 @@ export async function runWatchLoop(options) {
         title: threadTitle,
         threadId: sessionId,
       });
-      decision = aiRes.decision;
+      decision = resolveDecisionNodeIds(aiRes.decision, snapshot);
       sessionPatch = buildSessionPatch(aiRes.threadId, aiRes.threadLink);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1419,11 +1491,19 @@ export async function runWatchLoop(options) {
     }
 
     const diagnosis = String(decision.diagnosis || '').trim() || '完成状态分析';
+    const mergedContextPatch =
+      sessionPatch?.context || fingerprintContextPatch
+        ? {
+            ...(sessionPatch?.context || {}),
+            ...(fingerprintContextPatch || {}),
+          }
+        : undefined;
     await client.report({
       status: 'acting',
       activeNodeId: decision.nodeId || null,
       summary: diagnosis,
-      ...(sessionPatch || {}),
+      ...(sessionPatch?.externalUrl ? { externalUrl: sessionPatch.externalUrl } : {}),
+      ...(mergedContextPatch ? { context: mergedContextPatch } : {}),
       event: {
         kind: 'diagnosis',
         ...(decision.nodeId ? { nodeId: decision.nodeId } : {}),
@@ -1481,10 +1561,34 @@ export async function runWatchLoop(options) {
             kind: 'action',
             action: 'wait',
             ...(decision.nodeId ? { nodeId: decision.nodeId } : {}),
+            ...(decision.nodeId ? { nodeTitle: findNodeTitle(snapshot, decision.nodeId) } : {}),
             summary: `暂缓处理，等待 ${waitSec}s 观察进展`,
           },
         });
-        await sleep(waitSec * 1000);
+        let waitPollRes;
+        try {
+          waitPollRes = await client.nextTrigger(waitSec * 1000);
+        } catch {
+          return 0;
+        }
+        if (!waitPollRes.active) {
+          return 0;
+        }
+        if (waitPollRes.triggers?.length > 0) {
+          pendingSyntheticTriggers.push(...waitPollRes.triggers);
+        } else {
+          // Wait window elapsed without new events — proactively re-check so stalled nodes never deadlock silently
+          pendingSyntheticTriggers.push({
+            id: `synth-wait-${Date.now()}`,
+            kind: 'manual_attach',
+            timestamp: new Date().toISOString(),
+            ...(decision.nodeId ? { nodeId: decision.nodeId } : {}),
+            ...(decision.nodeId ? { nodeTitle: findNodeTitle(snapshot, decision.nodeId) } : {}),
+            summary: decision.nodeId
+              ? `等待 ${waitSec}s 已到期，复查节点「${findNodeTitle(snapshot, decision.nodeId)}」进展`
+              : `等待 ${waitSec}s 已到期，复查流水线进展`,
+          });
+        }
         continue;
       }
 
@@ -1547,7 +1651,20 @@ export async function runWatchLoop(options) {
         });
 
         if (shouldWait) {
-          const settled = await waitForNodeSettled(client, nodeId);
+          const waitOutcome = await waitForNodeSettled(client, nodeId);
+          if (waitOutcome.stopped) {
+            return 0;
+          }
+          if (waitOutcome.interruptedTriggers.length > 0) {
+            pendingSyntheticTriggers.push(...waitOutcome.interruptedTriggers);
+            await client.report({
+              status: 'watching',
+              activeNodeId: nodeId,
+              summary: '收到新的人工指导，优先响应该指令',
+            });
+            continue;
+          }
+          const settled = waitOutcome.node;
           const ok = settled && (settled.status === 'success' || settled.status === 'waiting' || settled.status === 'ready');
           await client.report({
             status: ok ? 'acting' : 'watching',
@@ -1598,8 +1715,15 @@ export async function runWatchLoop(options) {
             summary: `重新执行节点「${targetTitle}」${cascade ? '（并继续下游）' : ''}`,
           },
         });
+        const paramOverrides =
+          decision.paramOverrides &&
+          typeof decision.paramOverrides === 'object' &&
+          !Array.isArray(decision.paramOverrides)
+            ? decision.paramOverrides
+            : undefined;
         await client.runNode(nodeId, {
           cascade,
+          ...(paramOverrides ? { paramOverrides } : {}),
           ...(actionIncludedNodeIds ? { includedNodeIds: actionIncludedNodeIds } : {}),
         });
         await client.report({

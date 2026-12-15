@@ -498,10 +498,29 @@ export const api = {
     events: SupervisorEvent[];
     sessions?: SupervisorRuntimeState[];
     activeSupervisorIds?: string[];
+    effectiveScopesById?: Record<string, string[]>;
   }> {
     const qs = supervisorId ? `?supervisorId=${encodeURIComponent(supervisorId)}` : '';
     return request(
       `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/supervisor${qs}`
+    );
+  },
+  updateRunSupervisorConfig(
+    workflowId: string,
+    runId: string,
+    payload: Partial<SupervisorConfig> & { supervisorId?: string }
+  ): Promise<{
+    ok: boolean;
+    state: SupervisorRuntimeState;
+    sessions?: SupervisorRuntimeState[];
+    activeSupervisorIds?: string[];
+  }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/supervisor/config`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
     );
   },
   startRunSupervisor(

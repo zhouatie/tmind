@@ -1633,3 +1633,165 @@ console.log(JSON.stringify({
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Supervisor hot-updates active anchor config without spawning duplicates and reconciles stale live sessions', async () => {
+  const prevHome = process.env.TMIND_HOME;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmind-supervisor-hotupdate-'));
+  process.env.TMIND_HOME = tmpDir;
+
+  const mockBrainScript = path.join(tmpDir, 'mock-brain-wait.mjs');
+  fs.writeFileSync(
+    mockBrainScript,
+    `console.log(JSON.stringify({ diagnosis: '观察中', action: 'wait', waitSeconds: 20 }));`,
+    'utf-8'
+  );
+
+  let server;
+  try {
+    server = await startServer({ port: 0, host: '127.0.0.1', workspaceCwd: tmpDir });
+    const base = server.url;
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'supervisor',
+          name: 'Test Supervisor',
+          category: 'AI',
+          mode: 'supervisor',
+          command: `node ${JSON.stringify(SUPERVISOR_BIN)} watch --server {{shell:context.serverUrl}} --workflow {{shell:context.workflowId}} --run {{shell:context.runId}} --supervisor {{shell:context.supervisorId}} --poll-wait-ms 500 --ai-cmd ${JSON.stringify(`node ${JSON.stringify(mockBrainScript)}`)}`,
+        },
+      }),
+    });
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'slow-step',
+          name: 'Slow Step',
+          category: 'Build',
+          mode: 'oneshot',
+          command: 'sleep 0.2 && echo done',
+        },
+      }),
+    });
+
+    const wf = (
+      await (
+        await fetch(`${base}/api/workflows`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Hot Update Test' }),
+        })
+      ).json()
+    ).workflow;
+
+    const stepNode = (
+      await (
+        await fetch(`${base}/api/workflows/${wf.id}/nodes`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ parentId: 'root', toolId: 'slow-step', title: '步骤A' }),
+        })
+      ).json()
+    ).node;
+
+    const runId = (
+      await (
+        await fetch(`${base}/api/workflows/${wf.id}/runs`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ start: false }),
+        })
+      ).json()
+    ).run.id;
+
+    // 1. Attach supervisor to stepNode mid-run
+    const firstAttach = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs/${runId}/nodes/${stepNode.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          supervisor: { enabled: true, goal: '初始目标', maxInterventions: 8, allowShell: true },
+        }),
+      })
+    ).json();
+    assert.ok(firstAttach.supervisor?.id);
+    assert.equal(firstAttach.activeSupervisorIds.length, 1);
+
+    // 2. Edit supervisor settings on the SAME node -> must hot-update existing active session, not spawn a duplicate
+    const secondAttach = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs/${runId}/nodes/${stepNode.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          supervisor: { enabled: true, goal: '调整后的目标', maxInterventions: 15, allowShell: false },
+        }),
+      })
+    ).json();
+    assert.equal(
+      secondAttach.supervisor?.id,
+      firstAttach.supervisor.id,
+      'Updating active anchor supervisor must hot-update in place instead of spawning duplicate'
+    );
+    assert.equal(secondAttach.activeSupervisorIds.length, 1);
+    assert.equal(secondAttach.supervisor.config.goal, '调整后的目标');
+    assert.equal(secondAttach.supervisor.maxInterventions, 15);
+    assert.equal(secondAttach.supervisor.config.allowShell, false);
+
+    // 3. Direct PATCH /supervisor/config works and returns effectiveScopesById from GET /supervisor
+    const patchCfg = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs/${runId}/supervisor/config`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          supervisorId: firstAttach.supervisor.id,
+          goal: '抽屉内更新的目标',
+          maxInterventions: 20,
+        }),
+      })
+    ).json();
+    assert.equal(patchCfg.ok, true);
+    assert.equal(patchCfg.state.config.goal, '抽屉内更新的目标');
+    assert.equal(patchCfg.state.maxInterventions, 20);
+
+    const supInfo = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs/${runId}/supervisor`)
+    ).json();
+    assert.deepEqual(supInfo.effectiveScopesById?.[firstAttach.supervisor.id], [stepNode.id]);
+
+    // 4. Simulate server restart with a stale live session on disk -> reconcileStaleSessions marks it paused
+    await server.close();
+    server = undefined;
+
+    const runFile = path.join(tmpDir, 'runs', wf.id, runId, 'run.json');
+    const savedRun = JSON.parse(fs.readFileSync(runFile, 'utf-8'));
+    savedRun.supervisors = savedRun.supervisors.map((s) => ({
+      ...s,
+      status: 'watching',
+      pid: 999999,
+    }));
+    savedRun.supervisor = savedRun.supervisors[0];
+    fs.writeFileSync(runFile, JSON.stringify(savedRun, null, 2), 'utf-8');
+
+    server = await startServer({ port: 0, host: '127.0.0.1', workspaceCwd: tmpDir });
+    const afterRestart = await (
+      await fetch(`${server.url}/api/workflows/${wf.id}/runs/${runId}/supervisor`)
+    ).json();
+    assert.equal(afterRestart.active, false);
+    assert.deepEqual(afterRestart.activeSupervisorIds, []);
+    assert.equal(
+      afterRestart.state?.status,
+      'stopped',
+      'Stale live supervisor after restart must reconcile to stopped instead of ghost watching'
+    );
+  } finally {
+    if (server) await server.close();
+    if (prevHome === undefined) delete process.env.TMIND_HOME;
+    else process.env.TMIND_HOME = prevHome;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

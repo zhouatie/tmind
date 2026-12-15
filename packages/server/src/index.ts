@@ -971,6 +971,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   };
 
   const lastSupervisorObservedNodeStatus = new Map<string, string>();
+  const clearSupervisorObservedStatuses = (workflowId: string, runId: string) => {
+    const prefix = `${workflowId}:${runId}:`;
+    for (const k of lastSupervisorObservedNodeStatus.keys()) {
+      if (k.startsWith(prefix)) {
+        lastSupervisorObservedNodeStatus.delete(k);
+      }
+    }
+  };
 
   engine.on('node:state', (state: NodeRuntimeState) => {
     broadcast({ type: 'node:state', payload: state });
@@ -2553,6 +2561,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     if (!run) {
       return c.json({ error: `Run not found: ${runId}` }, 404);
     }
+    supervisors.reconcileStaleSessions(workflowId, runId);
     return c.json({ run });
   });
 
@@ -2820,23 +2829,37 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
             ? deriveSupervisorScopeLabel(updatedDoc, anchored.scopeNodeIds, undefined, nextSupervisor.label)
             : deriveSupervisorScopeLabel(updatedDoc, anchored.scopeNodeIds, [nodeId], nextSupervisor.label);
         try {
-          startedSupervisor = await supervisors.start(workflowId, runId, nextSupervisor, {
-            fresh: true,
-            anchorNodeId: anchored.anchorNodeId,
-            scopeNodeIds: anchored.scopeNodeIds,
-            contextNodeIds: anchored.contextNodeIds,
-            label,
-            initialTrigger: {
-              id: createId('trg'),
-              kind: 'manual_attach',
-              timestamp: new Date().toISOString(),
-              nodeId: target.kind === 'tool' ? nodeId : undefined,
-              nodeTitle: target.kind === 'tool' ? nextTitle : undefined,
-              summary: nextSupervisor.goal
-                ? `节点「${nextTitle}」挂载监工 · 目标：${nextSupervisor.goal}`
-                : `节点「${nextTitle}」挂载监工，接管后续子节点`,
-            },
-          });
+          if (supervisors.hasActiveAnchor(workflowId, runId, nodeId)) {
+            startedSupervisor = supervisors.updateActiveAnchorConfig(
+              workflowId,
+              runId,
+              nodeId,
+              nextSupervisor,
+              {
+                scopeNodeIds: anchored.scopeNodeIds,
+                contextNodeIds: anchored.contextNodeIds,
+                label,
+              }
+            );
+          } else {
+            startedSupervisor = await supervisors.start(workflowId, runId, nextSupervisor, {
+              fresh: true,
+              anchorNodeId: anchored.anchorNodeId,
+              scopeNodeIds: anchored.scopeNodeIds,
+              contextNodeIds: anchored.contextNodeIds,
+              label,
+              initialTrigger: {
+                id: createId('trg'),
+                kind: 'manual_attach',
+                timestamp: new Date().toISOString(),
+                nodeId: target.kind === 'tool' ? nodeId : undefined,
+                nodeTitle: target.kind === 'tool' ? nextTitle : undefined,
+                summary: nextSupervisor.goal
+                  ? `节点「${nextTitle}」挂载监工 · 目标：${nextSupervisor.goal}`
+                  : `节点「${nextTitle}」挂载监工，接管后续子节点`,
+              },
+            });
+          }
         } catch (err) {
           return c.json(
             { error: err instanceof Error ? err.message : String(err), run },
@@ -3203,6 +3226,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     }
 
     await supervisors.stop(workflowId, runId, { all: true, nextStatus: 'stopped', silent: true });
+    clearSupervisorObservedStatuses(workflowId, runId);
     await engine.stopRun(workflowId, runId);
     engine.clearRunStates(workflowId, runId);
     activeRuns.delete(runCacheKey(workflowId, runId));
@@ -3260,6 +3284,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       return c.json({ error: `Run not found: ${runId}` }, 404);
     }
     await supervisors.stop(workflowId, runId, { all: true, nextStatus: 'stopped' });
+    clearSupervisorObservedStatuses(workflowId, runId);
     await engine.stopRun(workflowId, runId);
     const liveStates = engine.getWorkflowStates(workflowId, runId);
     run.states = { ...run.states, ...liveStates };
@@ -4014,12 +4039,21 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     if (!run) {
       return c.json({ error: `Run not found: ${runId}` }, 404);
     }
+    supervisors.reconcileStaleSessions(workflowId, runId);
     const limitParam = Number.parseInt(c.req.query('limit') || '500', 10);
     const limit = Number.isFinite(limitParam) && limitParam > 0 ? Math.min(2000, limitParam) : 500;
     const state = supervisors.getSession(workflowId, runId, supervisorId) || null;
     const resolvedId = state?.id || supervisorId;
     const sessions = supervisors.listSessions(workflowId, runId);
     const activeSupervisorIds = supervisors.getActiveSupervisorIds(workflowId, runId);
+    const effectiveScopesById: Record<string, string[]> = {};
+    for (const s of sessions) {
+      const sid = s.id || 'default';
+      const eff = supervisors.getEffectiveScopeNodeIds(workflowId, runId, sid);
+      if (eff && eff.length > 0) {
+        effectiveScopesById[sid] = eff;
+      }
+    }
     return c.json({
       state,
       active: resolvedId
@@ -4028,7 +4062,60 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       events: supervisors.listEvents(workflowId, runId, limit, resolvedId),
       sessions,
       activeSupervisorIds,
+      effectiveScopesById,
     });
+  });
+
+  app.patch('/api/workflows/:id/runs/:runId/supervisor/config', async (c) => {
+    const workflowId = c.req.param('id');
+    const runId = c.req.param('runId');
+    const run = getOrLoadRun(workflowId, runId);
+    if (!run) {
+      return c.json({ error: `Run not found: ${runId}` }, 404);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as Partial<SupervisorConfig> & {
+      supervisorId?: string;
+    };
+    const supervisorId =
+      body.supervisorId ||
+      c.req.query('supervisorId')?.trim() ||
+      supervisors.getSession(workflowId, runId)?.id;
+    if (!supervisorId) {
+      return c.json({ error: 'Supervisor session not found' }, 404);
+    }
+    try {
+      const state = supervisors.updateSessionConfig(workflowId, runId, supervisorId, body);
+      // Keep anchored node snapshot supervisor preset in sync if present
+      if (state.anchorNodeId && run.snapshot) {
+        let snapshotChanged = false;
+        run.snapshot.nodes = run.snapshot.nodes.map((n) => {
+          if (n.id === state.anchorNodeId && n.supervisor?.enabled) {
+            snapshotChanged = true;
+            return { ...n, supervisor: state.config };
+          }
+          return n;
+        });
+        if (snapshotChanged) {
+          const saved = runs.save(run);
+          run.updatedAt = saved.updatedAt;
+          broadcast({
+            type: 'run:updated',
+            payload: { workflowId, run: toRunSummary(run), snapshotUpdated: true },
+          });
+        }
+      }
+      return c.json({
+        ok: true,
+        state,
+        sessions: supervisors.listSessions(workflowId, runId),
+        activeSupervisorIds: supervisors.getActiveSupervisorIds(workflowId, runId),
+      });
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : String(err) },
+        400
+      );
+    }
   });
 
   app.post('/api/workflows/:id/runs/:runId/supervisor/start', async (c) => {

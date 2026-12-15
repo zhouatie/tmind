@@ -13,6 +13,7 @@ import {
   parseCliArgs,
   parseDecision,
   parseMarkdownDecision,
+  resolveDecisionNodeIds,
 } from '../src/core.mjs';
 
 test('isDangerousShellCommand blocks destructive commands and allows lightweight repairs', () => {
@@ -394,4 +395,33 @@ test('node-anchored supervisor separates monitored scope from upstream context n
   assert.match(prompt, /上游祖先上下文/);
   assert.match(prompt, /n_dev/);
   assert.match(prompt, /n_b2/);
+});
+
+test('resolveDecisionNodeIds falls back to unique node title match without misrouting ambiguous titles', () => {
+  const snapshot = {
+    nodes: [
+      { id: 'root', kind: 'root', title: 'Workflow' },
+      { id: 'n_dev', kind: 'tool', title: '开发会话' },
+      { id: 'n_e2e', kind: 'tool', title: '冒烟测试', resolvedTitle: '冒烟测试 · Android' },
+      { id: 'n_dup1', kind: 'tool', title: '构建' },
+      { id: 'n_dup2', kind: 'tool', title: '构建' },
+    ],
+  };
+
+  const resolved = resolveDecisionNodeIds(
+    {
+      action: 'follow_up',
+      nodeId: '「开发会话」',
+      nextStep: { action: 'run_node', nodeId: '冒烟测试 · Android', cascade: true },
+    },
+    snapshot
+  );
+  assert.equal(resolved.nodeId, 'n_dev');
+  assert.equal(resolved.nextStep.nodeId, 'n_e2e');
+
+  const ambiguous = resolveDecisionNodeIds(
+    { action: 'run_node', nodeId: '构建' },
+    snapshot
+  );
+  assert.equal(ambiguous.nodeId, '构建');
 });

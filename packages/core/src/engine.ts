@@ -237,7 +237,14 @@ export class ExecutionEngine extends EventEmitter {
   private readonly states = new Map<string, NodeRuntimeState>();
   private readonly children = new Map<string, ChildProcess>();
   private readonly activeMeta = new Map<string, ActiveNodeMeta>();
-  private readonly runTimeouts = new Map<string, { idleTimeoutMs?: number; maxDurationMs?: number }>();
+  private readonly runTimeouts = new Map<
+    string,
+    {
+      idleTimeoutMs?: number;
+      maxDurationMs?: number;
+      byNode?: Record<string, { idleTimeoutMs?: number; maxDurationMs?: number }>;
+    }
+  >();
 
   constructor(registry: ToolRegistry) {
     super();
@@ -247,16 +254,37 @@ export class ExecutionEngine extends EventEmitter {
   setRunTimeouts(
     workflowId: string,
     runId: string,
-    timeouts: { idleTimeoutMs?: number; maxDurationMs?: number }
+    timeouts: {
+      idleTimeoutMs?: number;
+      maxDurationMs?: number;
+      byNode?: Record<string, { idleTimeoutMs?: number; maxDurationMs?: number }>;
+    }
   ): void {
     const key = `${workflowId}:${normalizeRunId(runId)}`;
+    const normalizedByNode: Record<string, { idleTimeoutMs?: number; maxDurationMs?: number }> = {};
+    if (timeouts.byNode) {
+      for (const [nid, cfg] of Object.entries(timeouts.byNode)) {
+        if (!nid || !cfg) continue;
+        const entry: { idleTimeoutMs?: number; maxDurationMs?: number } = {};
+        if (typeof cfg.idleTimeoutMs === 'number' && Number.isFinite(cfg.idleTimeoutMs) && cfg.idleTimeoutMs >= 0) {
+          entry.idleTimeoutMs = Math.floor(cfg.idleTimeoutMs);
+        }
+        if (typeof cfg.maxDurationMs === 'number' && Number.isFinite(cfg.maxDurationMs) && cfg.maxDurationMs > 0) {
+          entry.maxDurationMs = Math.floor(cfg.maxDurationMs);
+        }
+        if (entry.idleTimeoutMs !== undefined || entry.maxDurationMs !== undefined) {
+          normalizedByNode[nid] = entry;
+        }
+      }
+    }
     this.runTimeouts.set(key, {
-      ...(typeof timeouts.idleTimeoutMs === 'number' && timeouts.idleTimeoutMs > 0
+      ...(typeof timeouts.idleTimeoutMs === 'number' && Number.isFinite(timeouts.idleTimeoutMs) && timeouts.idleTimeoutMs >= 0
         ? { idleTimeoutMs: Math.floor(timeouts.idleTimeoutMs) }
         : {}),
-      ...(typeof timeouts.maxDurationMs === 'number' && timeouts.maxDurationMs > 0
+      ...(typeof timeouts.maxDurationMs === 'number' && Number.isFinite(timeouts.maxDurationMs) && timeouts.maxDurationMs > 0
         ? { maxDurationMs: Math.floor(timeouts.maxDurationMs) }
         : {}),
+      ...(Object.keys(normalizedByNode).length > 0 ? { byNode: normalizedByNode } : {}),
     });
   }
 
@@ -267,14 +295,26 @@ export class ExecutionEngine extends EventEmitter {
   private getEffectiveTimeouts(
     workflowId: string,
     runId: string,
-    manifest: ToolManifest
+    manifest: ToolManifest,
+    nodeId?: string
   ): { idleTimeoutMs?: number; maxDurationMs?: number } {
     const runOverride = this.runTimeouts.get(`${workflowId}:${normalizeRunId(runId)}`);
-    const idleTimeoutMs = runOverride?.idleTimeoutMs ?? manifest.timeouts?.idleMs;
-    const maxDurationMs = runOverride?.maxDurationMs ?? manifest.timeouts?.maxDurationMs;
+    const nodeOverride = nodeId ? runOverride?.byNode?.[nodeId] : undefined;
+    const rawIdle =
+      nodeOverride?.idleTimeoutMs !== undefined
+        ? nodeOverride.idleTimeoutMs
+        : runOverride?.idleTimeoutMs !== undefined
+          ? runOverride.idleTimeoutMs
+          : manifest.timeouts?.idleMs;
+    const rawMax =
+      nodeOverride?.maxDurationMs !== undefined
+        ? nodeOverride.maxDurationMs
+        : runOverride?.maxDurationMs !== undefined
+          ? runOverride.maxDurationMs
+          : manifest.timeouts?.maxDurationMs;
     return {
-      ...(idleTimeoutMs && idleTimeoutMs > 0 ? { idleTimeoutMs } : {}),
-      ...(maxDurationMs && maxDurationMs > 0 ? { maxDurationMs } : {}),
+      ...(rawIdle && rawIdle > 0 ? { idleTimeoutMs: rawIdle } : {}),
+      ...(rawMax && rawMax > 0 ? { maxDurationMs: rawMax } : {}),
     };
   }
 
@@ -1300,7 +1340,8 @@ export class ExecutionEngine extends EventEmitter {
         const { idleTimeoutMs, maxDurationMs } = this.getEffectiveTimeouts(
           doc.id,
           runId,
-          manifest
+          manifest,
+          node.id
         );
         if (!idleTimeoutMs && !maxDurationMs) {
           return;

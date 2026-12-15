@@ -5259,6 +5259,23 @@ button {
   min-width: 0;
 }
 
+.supervisor-session-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 0 12px;
+}
+
+.supervisor-session-bar .supervisor-session-tabs {
+  flex: 1;
+  min-width: 0;
+  padding: 0;
+}
+
+.supervisor-stop-all-btn {
+  flex-shrink: 0;
+}
+
 .supervisor-session-tabs {
   display: flex;
   align-items: center;
@@ -5370,13 +5387,60 @@ button {
   word-break: break-word;
 }
 
-.supervisor-escalation-note {
+.supervisor-escalation-block {
   flex-basis: 100%;
   margin-top: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.supervisor-escalation-note {
   font-size: 12px;
   line-height: 1.45;
   color: #c93b2b;
   word-break: break-word;
+}
+
+.supervisor-escalation-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.supervisor-quick-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid rgba(24, 24, 24, 0.1);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-primary, #181818);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.supervisor-quick-btn:hover:not(:disabled) {
+  background: rgba(24, 24, 24, 0.04);
+}
+
+.supervisor-quick-btn.is-primary {
+  border-color: rgba(0, 113, 227, 0.32);
+  background: rgba(0, 113, 227, 0.06);
+  color: var(--accent, #0071e3);
+}
+
+.supervisor-quick-btn.is-primary:hover:not(:disabled) {
+  background: rgba(0, 113, 227, 0.12);
+}
+
+.supervisor-quick-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .supervisor-attach-form {
@@ -5386,12 +5450,27 @@ button {
   gap: 12px;
 }
 
+.supervisor-form-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 .supervisor-attach-btn {
   align-self: flex-start;
 }
 
 .supervisor-drawer-error {
   margin: 0 0 8px;
+}
+
+.supervisor-timeline-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 .supervisor-timeline {
@@ -5476,7 +5555,14 @@ button {
   word-break: break-word;
 }
 
-.supervisor-detail-toggle {
+.supervisor-detail-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.supervisor-detail-toggle,
+.supervisor-detail-copy {
   align-self: flex-start;
   border: none;
   background: transparent;
@@ -5486,8 +5572,41 @@ button {
   cursor: pointer;
 }
 
-.supervisor-detail-toggle:hover {
+.supervisor-detail-toggle:hover,
+.supervisor-detail-copy:hover {
   color: var(--text-primary, #181818);
+}
+
+.supervisor-live-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 0;
+  font-size: 12px;
+  color: var(--text-secondary, #6a6a6a);
+  font-variant-numeric: tabular-nums;
+}
+
+.supervisor-scroll-bottom-btn {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid rgba(0, 113, 227, 0.25);
+  border-radius: 8px;
+  background: #ffffff;
+  color: var(--accent, #0071e3);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.supervisor-scroll-bottom-btn:hover {
+  background: #f5f9ff;
 }
 
 .supervisor-event-detail {
