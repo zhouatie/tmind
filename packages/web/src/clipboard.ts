@@ -12,6 +12,7 @@ export interface ClipboardNodePayload {
   params: Record<string, unknown>;
   pauseAfter?: boolean;
   manualOnly?: boolean;
+  runOnce?: boolean;
 }
 
 export interface NodeClipboardEnvelope {
@@ -115,6 +116,7 @@ export function buildClipboardEnvelope(
       params: cloneParams(node.params),
       ...(node.pauseAfter ? { pauseAfter: true } : {}),
       ...(node.manualOnly ? { manualOnly: true } : {}),
+      ...(node.runOnce && !node.manualOnly ? { runOnce: true } : {}),
     });
 
     const children = childrenByParent.get(node.id) || [];
@@ -191,6 +193,7 @@ export function parseClipboardEnvelope(
         params,
         ...(obj.pauseAfter ? { pauseAfter: true } : {}),
         ...(obj.manualOnly ? { manualOnly: true } : {}),
+        ...(obj.runOnce && !obj.manualOnly ? { runOnce: true } : {}),
       });
     }
 

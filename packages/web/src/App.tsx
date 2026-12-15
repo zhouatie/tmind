@@ -68,6 +68,10 @@ import type {
 import { MindNode } from './components/MindNode';
 import { ContextMenu } from './components/ContextMenu';
 import { NodePicker, type PickerAnchorRect } from './components/NodePicker';
+import {
+  QuickActionsPopover,
+  type QuickActionsAnchorRect,
+} from './components/QuickActionsPopover';
 import { ParamModal } from './components/ParamModal';
 import { OutputDrawer } from './components/OutputDrawer';
 import { WorkflowInputsDrawer } from './components/WorkflowInputsDrawer';
@@ -167,6 +171,15 @@ import {
   getEffectiveRunNodeParams,
   resolveDisplayedWorkflow,
 } from './run-snapshot';
+import {
+  collectQuickActionsForParent,
+  countManualSubtreeRoots,
+  findManualAnchorParentId,
+  hasManualNodes,
+  readShowManualBranchesPreference,
+  writeShowManualBranchesPreference,
+  type QuickActionEntry,
+} from './quick-actions';
 import { createViewSwitchGuard, shouldSkipRunSwitch } from './view-switch';
 
 const nodeTypes = {
@@ -192,12 +205,20 @@ interface NodePickerState {
   y: number;
   anchorRect?: PickerAnchorRect;
   node: WorkflowNode;
+  mode?: 'add' | 'quick-run';
+  openedAt: number;
+}
+
+interface QuickActionsPopoverState {
+  parentNode: WorkflowNode;
+  anchorRect: QuickActionsAnchorRect;
   openedAt: number;
 }
 
 interface PendingToolState {
   parentNode: WorkflowNode;
   tool: InstalledTool;
+  mode?: 'create' | 'quick-run';
 }
 
 interface EditingNodeState {
@@ -230,6 +251,15 @@ const WorkspaceCanvas: React.FC = () => {
 
   const [selectedNodeIds, setSelectedNodeIds] = useState<Set<string>>(() => new Set());
   const [collapsedNodeIds, setCollapsedNodeIds] = useState<Set<string>>(() => new Set());
+  const [showManualBranches, setShowManualBranches] = useState<boolean>(() =>
+    readShowManualBranchesPreference()
+  );
+  const [expandedManualParentIds, setExpandedManualParentIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [quickActionsPopover, setQuickActionsPopover] =
+    useState<QuickActionsPopoverState | null>(null);
+  const [promotedToolRunIds, setPromotedToolRunIds] = useState<Set<string>>(() => new Set());
   const [hoveredParamId, setHoveredParamId] = useState<string | null>(null);
   const [pinnedParamId, setPinnedParamId] = useState<string | null>(null);
   const [hoveredToolNodeId, setHoveredToolNodeId] = useState<string | null>(null);
@@ -1295,21 +1325,36 @@ const WorkspaceCanvas: React.FC = () => {
   const expandAncestorsForNode = useCallback(
     (nodeId: string): boolean => {
       if (!displayWorkflow) return false;
+      let expanded = false;
       const { next, changed } = expandAncestorsOfNode(
         displayWorkflow,
         collapsedNodeIdsRef.current,
         nodeId
       );
-      if (!changed) return false;
-      collapsedNodeIdsRef.current = next;
-      setCollapsedNodeIds(next);
-      writeCollapsedNodesPreference(
-        getCollapsedScopeKey(displayWorkflow.id, activeRunIdRef.current),
-        next
-      );
-      return true;
+      if (changed) {
+        collapsedNodeIdsRef.current = next;
+        setCollapsedNodeIds(next);
+        writeCollapsedNodesPreference(
+          getCollapsedScopeKey(displayWorkflow.id, activeRunIdRef.current),
+          next
+        );
+        expanded = true;
+      }
+      if (!showManualBranches) {
+        const manualAnchorParentId = findManualAnchorParentId(displayWorkflow, nodeId);
+        if (manualAnchorParentId && !expandedManualParentIds.has(manualAnchorParentId)) {
+          setExpandedManualParentIds((prev) => {
+            if (prev.has(manualAnchorParentId)) return prev;
+            const copy = new Set(prev);
+            copy.add(manualAnchorParentId);
+            return copy;
+          });
+          expanded = true;
+        }
+      }
+      return expanded;
     },
-    [displayWorkflow]
+    [displayWorkflow, showManualBranches, expandedManualParentIds]
   );
 
   const handleOpenMenu = useCallback(
@@ -1322,6 +1367,7 @@ const WorkspaceCanvas: React.FC = () => {
         clearSelection();
       }
       setNodePicker(null);
+      setQuickActionsPopover(null);
       setContextMenu({
         node,
         x,
@@ -1334,11 +1380,16 @@ const WorkspaceCanvas: React.FC = () => {
   );
 
   const handleOpenPicker = useCallback(
-    (node: WorkflowNode, explicitAnchorRect?: PickerAnchorRect) => {
+    (
+      node: WorkflowNode,
+      explicitAnchorRect?: PickerAnchorRect,
+      mode: 'add' | 'quick-run' = 'add'
+    ) => {
       if (shouldClearSelectionOnOpenPicker(selectedNodeIdsRef.current)) {
         clearSelection();
       }
       setContextMenu(null);
+      setQuickActionsPopover(null);
 
       let anchorRect = explicitAnchorRect;
       if (!anchorRect) {
@@ -1363,10 +1414,74 @@ const WorkspaceCanvas: React.FC = () => {
         x,
         y,
         anchorRect,
+        mode,
         openedAt: Date.now(),
       });
     },
     [clearSelection]
+  );
+
+  const handleOpenQuickActions = useCallback(
+    (parentNode: WorkflowNode, anchorRect: QuickActionsAnchorRect) => {
+      setContextMenu(null);
+      setNodePicker(null);
+      setQuickActionsPopover((prev) =>
+        prev && prev.parentNode.id === parentNode.id
+          ? null
+          : {
+              parentNode,
+              anchorRect,
+              openedAt: Date.now(),
+            }
+      );
+    },
+    []
+  );
+
+  const handleToggleShowManualBranches = useCallback(() => {
+    setQuickActionsPopover(null);
+    setShowManualBranches((prev) => {
+      const next = !prev;
+      writeShowManualBranchesPreference(next);
+      return next;
+    });
+    setExpandedManualParentIds(new Set());
+    scheduleSmartViewport('smart', { duration: 220, delayMs: 40 });
+  }, [scheduleSmartViewport]);
+
+  const handleToggleParentManualExpanded = useCallback(
+    (parentId: string) => {
+      setQuickActionsPopover(null);
+      const prevFlowNode = graphNodesRef.current.find((n) => n.id === parentId);
+      const oldPos = prevFlowNode ? { x: prevFlowNode.position.x, y: prevFlowNode.position.y } : null;
+      const prevViewport = getViewport();
+
+      if (showManualBranches) {
+        setShowManualBranches(false);
+        writeShowManualBranchesPreference(false);
+        setExpandedManualParentIds(new Set());
+      } else {
+        setExpandedManualParentIds((prev) => {
+          const next = new Set(prev);
+          if (next.has(parentId)) {
+            next.delete(parentId);
+          } else {
+            next.add(parentId);
+          }
+          return next;
+        });
+      }
+
+      if (oldPos) {
+        window.requestAnimationFrame(() => {
+          const nextFlowNode = graphNodesRef.current.find((n) => n.id === parentId);
+          if (!nextFlowNode) return;
+          const anchored = computeAnchoredViewportForNode(prevViewport, oldPos, nextFlowNode.position);
+          void setViewport(anchored, { duration: 180 });
+        });
+      }
+    },
+    [showManualBranches, getViewport, setViewport]
   );
 
   const handleOpenExternal = useCallback((url: string) => {
@@ -2299,6 +2414,56 @@ const WorkspaceCanvas: React.FC = () => {
     [displayWorkflow, applyUpdatedRun]
   );
 
+  const handleToggleRunOnce = useCallback(
+    async (node?: WorkflowNode) => {
+      const wfId = activeWorkflowIdRef.current;
+      if (!wfId || !displayWorkflow) return;
+      const runId = activeRunIdRef.current;
+      if (node) {
+        if (node.kind !== 'tool') return;
+        const nextRunOnce = !(node.runOnce && !node.manualOnly);
+        if (runId) {
+          const res = await api.updateRunNode(wfId, runId, node.id, {
+            runOnce: nextRunOnce,
+            ...(nextRunOnce ? { manualOnly: false } : {}),
+          });
+          applyUpdatedRun(res.run);
+        } else {
+          const res = await api.updateNode(wfId, node.id, {
+            runOnce: nextRunOnce,
+            ...(nextRunOnce ? { manualOnly: false } : {}),
+          });
+          setActiveWorkflow(res.workflow);
+        }
+        return;
+      }
+
+      const targetNodes = displayWorkflow.nodes.filter(
+        (n) => n.kind === 'tool' && selectedNodeIdsRef.current.has(n.id)
+      );
+      if (targetNodes.length === 0) return;
+      const allRunOnce = targetNodes.every((n) => Boolean(n.runOnce && !n.manualOnly));
+      const nextRunOnce = !allRunOnce;
+      const targetIds = targetNodes.map((n) => n.id);
+      if (runId) {
+        const res = await api.batchUpdateRunNodes(wfId, runId, {
+          nodeIds: targetIds,
+          runOnce: nextRunOnce,
+          ...(nextRunOnce ? { manualOnly: false } : {}),
+        });
+        applyUpdatedRun(res.run);
+      } else {
+        const res = await api.batchUpdateNodes(wfId, {
+          nodeIds: targetIds,
+          runOnce: nextRunOnce,
+          ...(nextRunOnce ? { manualOnly: false } : {}),
+        });
+        setActiveWorkflow(res.workflow);
+      }
+    },
+    [displayWorkflow, applyUpdatedRun]
+  );
+
   const handleStartEditNode = useCallback(
     (node: WorkflowNode) => {
       if (node.kind !== 'tool' || !node.toolId) return;
@@ -2996,6 +3161,86 @@ const WorkspaceCanvas: React.FC = () => {
     [displayWorkflow, handleFocusNode, selectSingleNode]
   );
 
+  const handleRunQuickActionEntry = useCallback(
+    async (entry: QuickActionEntry) => {
+      const wfId = activeWorkflowIdRef.current;
+      if (!wfId || !displayWorkflow) return;
+      setActiveToolRun(null);
+      activeToolRunIdRef.current = null;
+      setShowMemoDrawer(false);
+      setShowSupervisorDrawer(false);
+      selectSingleNode(entry.focusNodeId);
+
+      const runId = activeRunIdRef.current;
+      if (entry.chainNodeIds.length <= 1) {
+        await handleRunNode(entry.node.id);
+        return;
+      }
+
+      const scope = resolveSelectionExecutionScope(displayWorkflow, [entry.node.id], {
+        includeSubtreeOnSingle: false,
+      });
+      if (scope.includedNodeIds.length === 0) {
+        await handleRunNode(entry.node.id);
+        return;
+      }
+
+      if (runId) {
+        await api.runRun(wfId, runId, {
+          includedNodeIds: scope.includedNodeIds,
+          reuseCompletedNodeIds: scope.autoAncestorIds,
+        });
+      } else {
+        await api.runWorkflow(wfId, 'root', {
+          includedNodeIds: scope.includedNodeIds,
+          reuseCompletedNodeIds: scope.autoAncestorIds,
+        });
+      }
+    },
+    [displayWorkflow, handleRunNode, selectSingleNode]
+  );
+
+  const handleStopQuickActionEntry = useCallback(
+    async (entry: QuickActionEntry) => {
+      const activeIds = entry.chainNodeIds.filter((id) => {
+        const st = states[id]?.status;
+        return st === 'running' || st === 'ready' || st === 'waiting';
+      });
+      const targets = activeIds.length > 0 ? activeIds : [entry.focusNodeId];
+      await Promise.all(targets.map((id) => handleStopNode(id)));
+    },
+    [states, handleStopNode]
+  );
+
+  const handleInspectQuickActionEntry = useCallback(
+    (entry: QuickActionEntry) => {
+      setActiveToolRun(null);
+      activeToolRunIdRef.current = null;
+      setShowMemoDrawer(false);
+      setShowSupervisorDrawer(false);
+      selectSingleNode(entry.focusNodeId);
+    },
+    [selectSingleNode]
+  );
+
+  const handleTriggerQuickActionEntry = useCallback(
+    (entry: QuickActionEntry) => {
+      setContextMenu(null);
+      setNodePicker(null);
+      setQuickActionsPopover(null);
+      const isActive =
+        entry.status === 'running' ||
+        entry.status === 'ready' ||
+        entry.status === 'waiting';
+      if (isActive) {
+        handleInspectQuickActionEntry(entry);
+      } else {
+        void handleRunQuickActionEntry(entry);
+      }
+    },
+    [handleInspectQuickActionEntry, handleRunQuickActionEntry]
+  );
+
   const graph = useMemo(() => {
     if (!displayWorkflow) return { nodes: [], edges: [] };
     void fontsReady;
@@ -3022,6 +3267,8 @@ const WorkspaceCanvas: React.FC = () => {
         onEditInputs: () => setInputsModalScope('current'),
         onStartRun: handleTriggerNewRun,
         onToggleCollapse: handleToggleCollapseNode,
+        onOpenQuickActions: handleOpenQuickActions,
+        onTriggerQuickAction: handleTriggerQuickActionEntry,
         onSelectRoot: handleSelectRoot,
         onHoverRootParam: handleHoverRootParam,
         onClickRootParam: handleClickRootParam,
@@ -3031,6 +3278,8 @@ const WorkspaceCanvas: React.FC = () => {
         isRunMode: Boolean(activeRunId),
         direction: layoutDirection,
         collapsedNodeIds,
+        showManualBranches,
+        expandedManualParentIds,
       }
     );
   }, [
@@ -3042,6 +3291,8 @@ const WorkspaceCanvas: React.FC = () => {
     activeRunId,
     layoutDirection,
     collapsedNodeIds,
+    showManualBranches,
+    expandedManualParentIds,
     handleOpenMenu,
     handleOpenPicker,
     handleRunNode,
@@ -3058,6 +3309,8 @@ const WorkspaceCanvas: React.FC = () => {
     handleOpenMemoDrawer,
     handleTriggerNewRun,
     handleToggleCollapseNode,
+    handleOpenQuickActions,
+    handleTriggerQuickActionEntry,
     handleSelectRoot,
     handleHoverRootParam,
     handleClickRootParam,
@@ -3455,6 +3708,7 @@ const WorkspaceCanvas: React.FC = () => {
   const handleNodeClick: NodeMouseHandler = (e, node) => {
     setContextMenu(null);
     setNodePicker(null);
+    setQuickActionsPopover(null);
     setPinnedParamId(null);
     const isAdditive = e.metaKey || e.ctrlKey || e.shiftKey;
     if (!isAdditive) {
@@ -3484,6 +3738,7 @@ const WorkspaceCanvas: React.FC = () => {
   const handlePaneClick = () => {
     setContextMenu(null);
     setNodePicker(null);
+    setQuickActionsPopover(null);
     setPinnedParamId(null);
     setShowMemoDrawer(false);
     clearSelection();
@@ -3492,6 +3747,7 @@ const WorkspaceCanvas: React.FC = () => {
   const handleSelectionStart = useCallback(() => {
     setContextMenu(null);
     setNodePicker(null);
+    setQuickActionsPopover(null);
   }, []);
 
   const handleSelectionEnd = useCallback(() => {
@@ -3500,13 +3756,111 @@ const WorkspaceCanvas: React.FC = () => {
     });
   }, [store]);
 
+  const handleStartContextualQuickRun = useCallback(
+    async (parentNode: WorkflowNode, tool: InstalledTool, params: Record<string, unknown>) => {
+      if (!displayWorkflow) return;
+      const runId = activeRunIdRef.current;
+      const res = runId
+        ? await api.quickRunRunNode(displayWorkflow.id, runId, parentNode.id, {
+            toolId: tool.manifest.id,
+            params,
+          })
+        : await api.quickRunNode(displayWorkflow.id, parentNode.id, {
+            toolId: tool.manifest.id,
+            params,
+          });
+      setPendingTool(null);
+      setGlobalRuns((prev) =>
+        upsertStandaloneToolRun(prev, {
+          id: res.toolRun.id,
+          toolId: res.toolRun.toolId,
+          toolName: res.toolRun.toolName,
+          toolIcon: res.toolRun.toolIcon,
+          name: res.toolRun.name,
+          cwd: res.toolRun.cwd,
+          origin: res.toolRun.origin,
+          status: res.toolRun.status,
+          createdAt: res.toolRun.createdAt,
+          updatedAt: res.toolRun.updatedAt,
+          startedAt: res.toolRun.startedAt,
+          endedAt: res.toolRun.endedAt,
+        })
+      );
+      handleOpenStandaloneToolRun(res.toolRun);
+    },
+    [displayWorkflow, handleOpenStandaloneToolRun]
+  );
+
+  const handleQuickRunToolFromPicker = async (tool: InstalledTool) => {
+    if (!nodePicker || !displayWorkflow) return;
+    const parentNode = nodePicker.node;
+    const hasParams = (tool.manifest.params?.length || 0) > 0;
+    if (hasParams) {
+      setPendingTool({ parentNode, tool, mode: 'quick-run' });
+      return;
+    }
+    try {
+      await handleStartContextualQuickRun(parentNode, tool, {});
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handlePromoteToolRunToQuickNode = useCallback(
+    async (toolRun: ToolRun) => {
+      if (!displayWorkflow || !toolRun.origin) return;
+      const parent = displayWorkflow.nodes.find((n) => n.id === toolRun.origin!.parentNodeId);
+      if (!parent) {
+        showToast('原父节点已不存在');
+        return;
+      }
+      const runId = activeRunIdRef.current;
+      try {
+        if (runId) {
+          const res = await api.createRunNode(displayWorkflow.id, runId, {
+            parentId: parent.id,
+            toolId: toolRun.toolId,
+            params: toolRun.params || {},
+            manualOnly: true,
+            autoRun: false,
+          });
+          applyUpdatedRun(res.run);
+        } else {
+          const res = await api.createNode(displayWorkflow.id, {
+            parentId: parent.id,
+            toolId: toolRun.toolId,
+            params: toolRun.params || {},
+            manualOnly: true,
+            autoRun: false,
+          });
+          setActiveWorkflow(res.workflow);
+        }
+        setPromotedToolRunIds((prev) => {
+          const next = new Set(prev);
+          next.add(toolRun.id);
+          return next;
+        });
+        const parentLabel =
+          states[parent.id]?.resolvedTitle || parent.resolvedTitle || parent.title;
+        showToast(`已转为「${parentLabel}」下的快捷节点`);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [displayWorkflow, applyUpdatedRun, states, showToast]
+  );
+
   const handleSelectToolFromPicker = async (tool: InstalledTool) => {
     if (!nodePicker || !displayWorkflow) return;
+    if (nodePicker.mode === 'quick-run') {
+      await handleQuickRunToolFromPicker(tool);
+      return;
+    }
     const parentNode = nodePicker.node;
     const hasParams = (tool.manifest.params?.length || 0) > 0;
 
     if (hasParams) {
-      setPendingTool({ parentNode, tool });
+      setPendingTool({ parentNode, tool, mode: 'create' });
       return;
     }
 
@@ -3544,7 +3898,8 @@ const WorkspaceCanvas: React.FC = () => {
     pauseAfter: boolean,
     autoRun: boolean,
     newWorkflowInputs?: ToolParamField[],
-    manualOnly?: boolean
+    manualOnly?: boolean,
+    runOnce?: boolean
   ) => {
     if (!pendingTool || !displayWorkflow) return;
     if (newWorkflowInputs?.length) {
@@ -3558,6 +3913,7 @@ const WorkspaceCanvas: React.FC = () => {
         params,
         pauseAfter,
         ...(manualOnly ? { manualOnly: true } : {}),
+        ...(runOnce && !manualOnly ? { runOnce: true } : {}),
         autoRun,
       });
       const nextDoc = resolveDisplayedWorkflow(activeWorkflow, runId, res.run);
@@ -3566,7 +3922,17 @@ const WorkspaceCanvas: React.FC = () => {
       }
       applyUpdatedRun(res.run);
       setPendingTool(null);
-      selectSingleNode(res.node.id);
+      if (
+        manualOnly &&
+        !autoRun &&
+        !showManualBranches &&
+        !expandedManualParentIds.has(pendingTool.parentNode.id)
+      ) {
+        clearSelection();
+        showToast('已添加到快捷操作');
+      } else {
+        selectSingleNode(res.node.id);
+      }
       return;
     }
 
@@ -3576,12 +3942,23 @@ const WorkspaceCanvas: React.FC = () => {
       params,
       pauseAfter,
       ...(manualOnly ? { manualOnly: true } : {}),
+      ...(runOnce && !manualOnly ? { runOnce: true } : {}),
       autoRun,
     });
     expandParentBranch(res.workflow, pendingTool.parentNode.id);
     setActiveWorkflow(res.workflow);
     setPendingTool(null);
-    selectSingleNode(res.node.id);
+    if (
+      manualOnly &&
+      !autoRun &&
+      !showManualBranches &&
+      !expandedManualParentIds.has(pendingTool.parentNode.id)
+    ) {
+      clearSelection();
+      showToast('已添加到快捷操作');
+    } else {
+      selectSingleNode(res.node.id);
+    }
   };
 
   const handleSaveEditNode = async (
@@ -3589,7 +3966,8 @@ const WorkspaceCanvas: React.FC = () => {
     pauseAfter: boolean,
     autoRun: boolean,
     newWorkflowInputs?: ToolParamField[],
-    manualOnly?: boolean
+    manualOnly?: boolean,
+    runOnce?: boolean
   ) => {
     if (!editingNode || !displayWorkflow) return;
     if (newWorkflowInputs?.length) {
@@ -3602,6 +3980,7 @@ const WorkspaceCanvas: React.FC = () => {
         params,
         pauseAfter,
         ...(manualOnly !== undefined ? { manualOnly } : {}),
+        ...(runOnce !== undefined ? { runOnce } : {}),
         autoRun,
       });
       applyUpdatedRun(res.run);
@@ -3614,6 +3993,7 @@ const WorkspaceCanvas: React.FC = () => {
       params,
       pauseAfter,
       ...(manualOnly !== undefined ? { manualOnly } : {}),
+      ...(runOnce !== undefined ? { runOnce } : {}),
       autoRun,
     });
     setActiveWorkflow(res.workflow);
@@ -3893,6 +4273,64 @@ const WorkspaceCanvas: React.FC = () => {
     return selectedToolNodeIds.every((id) => Boolean(byId.get(id)?.manualOnly));
   }, [displayWorkflow, selectedToolNodeIds]);
 
+  const multiSelectAllRunOnce = useMemo(() => {
+    if (!displayWorkflow || selectedToolNodeIds.length === 0) return false;
+    const byId = new Map(displayWorkflow.nodes.map((n) => [n.id, n]));
+    return selectedToolNodeIds.every((id) => {
+      const n = byId.get(id);
+      return Boolean(n?.runOnce && !n?.manualOnly);
+    });
+  }, [displayWorkflow, selectedToolNodeIds]);
+
+  const visibleFlowNodeIdSet = useMemo(
+    () => new Set(graph.nodes.map((n) => n.id)),
+    [graph.nodes]
+  );
+
+  const visibleSelectedToolNodeIds = useMemo(
+    () => selectedToolNodeIds.filter((id) => visibleFlowNodeIdSet.has(id)),
+    [selectedToolNodeIds, visibleFlowNodeIdSet]
+  );
+
+  const workflowHasManualNodes = useMemo(
+    () => hasManualNodes(displayWorkflow),
+    [displayWorkflow]
+  );
+
+  const manualBranchCount = useMemo(
+    () => countManualSubtreeRoots(displayWorkflow),
+    [displayWorkflow]
+  );
+
+  const activeQuickActionsParent = useMemo(() => {
+    if (!quickActionsPopover || !displayWorkflow) return null;
+    return (
+      displayWorkflow.nodes.find((n) => n.id === quickActionsPopover.parentNode.id) || null
+    );
+  }, [quickActionsPopover, displayWorkflow]);
+
+  const activeQuickActionsEntries = useMemo(() => {
+    if (!activeQuickActionsParent || !displayWorkflow) return [];
+    return collectQuickActionsForParent(
+      displayWorkflow,
+      activeQuickActionsParent.id,
+      toolsById,
+      states,
+      { isRunMode: Boolean(activeRunId) }
+    );
+  }, [activeQuickActionsParent, displayWorkflow, toolsById, states, activeRunId]);
+
+  useEffect(() => {
+    setExpandedManualParentIds(new Set());
+    setQuickActionsPopover(null);
+  }, [activeWorkflow?.id, activeRunId]);
+
+  useEffect(() => {
+    if (quickActionsPopover && activeQuickActionsEntries.length === 0) {
+      setQuickActionsPopover(null);
+    }
+  }, [quickActionsPopover, activeQuickActionsEntries.length]);
+
   const hasClipboardNodes = Boolean(clipboard && clipboard.nodes.length > 0);
 
   const hasChildrenById = useMemo(() => {
@@ -3913,6 +4351,7 @@ const WorkspaceCanvas: React.FC = () => {
       const hasBlockingOverlay = Boolean(
         contextMenu ||
           nodePicker ||
+          quickActionsPopover ||
           pendingTool ||
           editingNode ||
           standaloneModal ||
@@ -4138,6 +4577,7 @@ const WorkspaceCanvas: React.FC = () => {
       const hasBlockingOverlay = Boolean(
         contextMenu ||
           nodePicker ||
+          quickActionsPopover ||
           pendingTool ||
           editingNode ||
           standaloneModal ||
@@ -4186,6 +4626,7 @@ const WorkspaceCanvas: React.FC = () => {
     selectedToolNodeIds,
     contextMenu,
     nodePicker,
+    quickActionsPopover,
     pendingTool,
     editingNode,
     standaloneModal,
@@ -4730,6 +5171,23 @@ const WorkspaceCanvas: React.FC = () => {
               <Icon name="fit-overview" color={isOverviewMode ? '#0071E3' : undefined} />
             </button>
 
+            {workflowHasManualNodes && (
+              <button
+                type="button"
+                className={`canvas-dock-btn ${showManualBranches ? 'is-accent' : ''}`}
+                title={
+                  showManualBranches
+                    ? `收起快捷支线到节点 (${manualBranchCount})`
+                    : `在画布中展开快捷支线 (${manualBranchCount})`
+                }
+                aria-label={showManualBranches ? '收起快捷支线' : '展开快捷支线'}
+                aria-pressed={showManualBranches}
+                onClick={handleToggleShowManualBranches}
+              >
+                <Icon name="bolt" color={showManualBranches ? '#0071E3' : undefined} />
+              </button>
+            )}
+
             {primaryActiveNodeId && (
               <button
                 type="button"
@@ -4759,7 +5217,7 @@ const WorkspaceCanvas: React.FC = () => {
         )}
       </div>
 
-      {!activeToolRun && selectedToolNodeIds.length > 0 && (
+      {!activeToolRun && visibleSelectedToolNodeIds.length > 0 && (
         <div
           className={`selection-toolbar ${hasRightDrawer ? 'is-drawer-offset' : ''}`}
           role="toolbar"
@@ -4829,6 +5287,15 @@ const WorkspaceCanvas: React.FC = () => {
           <button
             type="button"
             className="icon-btn"
+            title={multiSelectAllRunOnce ? '恢复自动执行' : '设为仅执行一次'}
+            onClick={() => void handleToggleRunOnce()}
+          >
+            <Icon name="repeat-once" />
+            <span>{multiSelectAllRunOnce ? '恢复自动' : '仅一次'}</span>
+          </button>
+          <button
+            type="button"
+            className="icon-btn"
             title={multiSelectAllManual ? '恢复自动执行' : '设为手动节点'}
             onClick={() => void handleToggleManualOnly()}
           >
@@ -4881,15 +5348,17 @@ const WorkspaceCanvas: React.FC = () => {
 
       {nodePicker && (
         <NodePicker
-          key={`${nodePicker.node.id}-${nodePicker.openedAt}`}
+          key={`${nodePicker.node.id}-${nodePicker.mode || 'add'}-${nodePicker.openedAt}`}
           x={nodePicker.x}
           y={nodePicker.y}
           anchorRect={nodePicker.anchorRect}
+          mode={nodePicker.mode || 'add'}
           tools={pickerContextInfo.tools}
           parentContext={pickerContextInfo.context}
           workflowInputs={displayWorkflow?.inputs}
           inputValues={activeInputValues}
           onSelectTool={(t) => void handleSelectToolFromPicker(t)}
+          onQuickRunTool={(t) => void handleQuickRunToolFromPicker(t)}
           onOpenToolsModal={() => setShowToolsModal(true)}
           onClose={(options) => {
             const targetId = nodePicker.node.id;
@@ -4901,6 +5370,42 @@ const WorkspaceCanvas: React.FC = () => {
               flowNodeEl?.focus({ preventScroll: true });
             }
           }}
+        />
+      )}
+
+      {quickActionsPopover && activeQuickActionsParent && activeQuickActionsEntries.length > 0 && (
+        <QuickActionsPopover
+          key={`${activeQuickActionsParent.id}-${quickActionsPopover.openedAt}`}
+          parentNode={activeQuickActionsParent}
+          parentTitle={
+            resolveNodeDisplay(
+              activeQuickActionsParent,
+              activeQuickActionsParent.toolId
+                ? toolsById.get(activeQuickActionsParent.toolId)
+                : undefined,
+              states[activeQuickActionsParent.id],
+              displayWorkflow?.inputs,
+              { isRunMode: Boolean(activeRunId) }
+            ).primary
+          }
+          anchorRect={quickActionsPopover.anchorRect}
+          entries={activeQuickActionsEntries}
+          isExpandedOnCanvas={
+            showManualBranches || expandedManualParentIds.has(activeQuickActionsParent.id)
+          }
+          canEditEntry={(entry) => canEditNode(entry.node)}
+          onRunEntry={(entry) => void handleRunQuickActionEntry(entry)}
+          onStopEntry={(entry) => void handleStopQuickActionEntry(entry)}
+          onInspectEntry={handleInspectQuickActionEntry}
+          onEditEntry={(entry) => handleStartEditNode(entry.node)}
+          onDeleteEntry={(entry) => void handleDeleteNode(entry.node.id)}
+          onQuickRunNew={() =>
+            handleOpenPicker(activeQuickActionsParent, quickActionsPopover.anchorRect, 'quick-run')
+          }
+          onToggleExpandOnCanvas={() =>
+            handleToggleParentManualExpanded(activeQuickActionsParent.id)
+          }
+          onClose={() => setQuickActionsPopover(null)}
         />
       )}
 
@@ -4931,8 +5436,10 @@ const WorkspaceCanvas: React.FC = () => {
           isMultiSelect={Boolean(contextMenu.isMultiSelect)}
           multiSelectToolCount={selectedToolNodeIds.length}
           multiSelectAllManual={multiSelectAllManual}
+          multiSelectAllRunOnce={multiSelectAllRunOnce}
           isRunMode={Boolean(activeRunId)}
-          onAddChild={(node) => handleOpenPicker(node)}
+          onAddChild={(node) => handleOpenPicker(node, undefined, 'add')}
+          onQuickRunChild={(node) => handleOpenPicker(node, undefined, 'quick-run')}
           onToggleCollapse={handleToggleCollapseNode}
           onRenameWorkflow={activeRunId ? undefined : handleOpenRenameActiveWorkflow}
           onOpenMemo={handleOpenMemoDrawer}
@@ -4960,6 +5467,7 @@ const WorkspaceCanvas: React.FC = () => {
           onContinueNode={(id) => void handleContinueNode(id)}
           onStopNode={(id) => void handleStopNode(id)}
           onTogglePauseAfter={(node) => void handleTogglePauseAfter(node)}
+          onToggleRunOnce={(node) => void handleToggleRunOnce(node)}
           onToggleManualOnly={(node) => void handleToggleManualOnly(node)}
           onOpenExternal={handleOpenExternal}
           onCopyNodes={() => {
@@ -4995,9 +5503,12 @@ const WorkspaceCanvas: React.FC = () => {
             pendingTool.parentNode.id,
             true
           )}
-          mode="create"
+          mode={pendingTool.mode === 'quick-run' ? 'quick-run' : 'create'}
           onCancel={() => setPendingTool(null)}
           onSave={handleSaveNewNode}
+          onQuickRun={(params) =>
+            handleStartContextualQuickRun(pendingTool.parentNode, pendingTool.tool, params)
+          }
         />
       )}
 
@@ -5016,6 +5527,7 @@ const WorkspaceCanvas: React.FC = () => {
           initialValues={getEffectiveRunNodeParams(editingNode.node, activeRunId, activeRun)}
           initialPauseAfter={Boolean(editingNode.node.pauseAfter)}
           initialManualOnly={Boolean(editingNode.node.manualOnly)}
+          initialRunOnce={Boolean(editingNode.node.runOnce && !editingNode.node.manualOnly)}
           mode="edit"
           onCancel={() => setEditingNode(null)}
           onSave={handleSaveEditNode}
@@ -5182,6 +5694,17 @@ const WorkspaceCanvas: React.FC = () => {
             activeToolRun.state
           );
           const standaloneFollowUp = resolveStandaloneFollowUp(activeToolRun, standaloneManifest);
+          const promoteOriginParent =
+            activeToolRun.origin &&
+            displayWorkflow &&
+            activeToolRun.origin.workflowId === displayWorkflow.id
+              ? displayWorkflow.nodes.find((n) => n.id === activeToolRun.origin!.parentNodeId)
+              : undefined;
+          const promoteTargetLabel = promoteOriginParent
+            ? states[promoteOriginParent.id]?.resolvedTitle ||
+              promoteOriginParent.resolvedTitle ||
+              promoteOriginParent.title
+            : undefined;
           return (
             <OutputDrawer
               node={standaloneNode}
@@ -5192,6 +5715,13 @@ const WorkspaceCanvas: React.FC = () => {
               canEdit={Boolean(standaloneInstalled)}
               followUp={standaloneFollowUp.config}
               canFollowUp={standaloneFollowUp.canFollowUp}
+              onPromoteToQuickNode={
+                promoteOriginParent
+                  ? () => void handlePromoteToolRunToQuickNode(activeToolRun)
+                  : undefined
+              }
+              promoteTargetLabel={promoteTargetLabel}
+              isPromoted={promotedToolRunIds.has(activeToolRun.id)}
               onEdit={
                 standaloneInstalled
                   ? () =>

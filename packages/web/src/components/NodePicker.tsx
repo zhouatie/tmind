@@ -29,11 +29,13 @@ export interface NodePickerProps {
   x: number;
   y: number;
   anchorRect?: PickerAnchorRect;
+  mode?: 'add' | 'quick-run';
   tools: InstalledTool[];
   parentContext?: Record<string, string>;
   workflowInputs?: ToolParamField[];
   inputValues?: Record<string, unknown>;
   onSelectTool: (tool: InstalledTool) => void;
+  onQuickRunTool?: (tool: InstalledTool) => void;
   onOpenToolsModal: () => void;
   onClose: (options?: { restoreFocus?: boolean }) => void;
 }
@@ -55,17 +57,19 @@ export const NodePicker: React.FC<NodePickerProps> = ({
   x,
   y,
   anchorRect,
+  mode = 'add',
   tools,
   parentContext,
   workflowInputs,
   inputValues,
   onSelectTool,
+  onQuickRunTool,
   onOpenToolsModal,
   onClose,
 }) => {
   const pickerRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
-  const itemRefs = useRef<(HTMLButtonElement | null)[]>([]);
+  const itemRefs = useRef<(HTMLElement | null)[]>([]);
   const composingRef = useRef(false);
   const lastPointerRef = useRef<{ x: number; y: number } | null>(null);
   const previewTimerRef = useRef<number | null>(null);
@@ -190,13 +194,17 @@ export const NodePicker: React.FC<NodePickerProps> = ({
   }, [clearPreviewTimer, onClose]);
 
   const selectTool = useCallback(
-    (tool: InstalledTool) => {
+    (tool: InstalledTool, asQuickRun = false) => {
       hidePreview();
       recordRecentToolId(tool.manifest.id);
-      onSelectTool(tool);
+      if ((asQuickRun || mode === 'quick-run') && onQuickRunTool) {
+        onQuickRunTool(tool);
+      } else {
+        onSelectTool(tool);
+      }
       onClose();
     },
-    [hidePreview, onSelectTool, onClose]
+    [hidePreview, mode, onQuickRunTool, onSelectTool, onClose]
   );
 
   const computePreviewPos = useCallback(
@@ -329,7 +337,7 @@ export const NodePicker: React.FC<NodePickerProps> = ({
       }
       const chosen = safeActiveIndex >= 0 ? results[safeActiveIndex] : undefined;
       if (chosen) {
-        selectTool(chosen.tool);
+        selectTool(chosen.tool, e.altKey && Boolean(onQuickRunTool));
       }
     }
   };
@@ -392,14 +400,14 @@ export const NodePicker: React.FC<NodePickerProps> = ({
         }}
       >
         <div className="node-picker-search">
-          <Icon name="search" color="#6A6A6A" />
+          <Icon name={mode === 'quick-run' ? 'bolt' : 'search'} color={mode === 'quick-run' ? '#0071E3' : '#6A6A6A'} />
           <input
             ref={inputRef}
             type="text"
             className="node-picker-input"
             value={query}
-            placeholder="搜索节点"
-            aria-label="搜索节点"
+            placeholder={mode === 'quick-run' ? '快捷运行（不落树）' : '搜索节点'}
+            aria-label={mode === 'quick-run' ? '搜索快捷运行工具' : '搜索节点'}
             role="combobox"
             aria-expanded="true"
             aria-autocomplete="list"
@@ -462,13 +470,12 @@ export const NodePicker: React.FC<NodePickerProps> = ({
               const { tool, nameHighlights, categoryHighlights } = entry;
               const isFocused = idx === safeActiveIndex;
               return (
-                <button
+                <div
                   key={tool.manifest.id}
                   id={`node-picker-opt-${tool.manifest.id}`}
                   ref={(el) => {
                     itemRefs.current[idx] = el;
                   }}
-                  type="button"
                   role="option"
                   aria-selected={isFocused}
                   className={`node-picker-item ${isFocused ? 'is-focused' : ''}`}
@@ -496,10 +503,27 @@ export const NodePicker: React.FC<NodePickerProps> = ({
                       {renderHighlightedText(tool.manifest.name, nameHighlights)}
                     </span>
                   </span>
-                  <span className="node-picker-item-category">
-                    {renderHighlightedText(tool.manifest.category, categoryHighlights)}
+                  <span className="node-picker-item-right">
+                    <span className="node-picker-item-category">
+                      {renderHighlightedText(tool.manifest.category, categoryHighlights)}
+                    </span>
+                    {mode === 'add' && onQuickRunTool && (
+                      <button
+                        type="button"
+                        className="node-picker-quick-btn"
+                        title="仅运行一次（不落树，⌥Enter）"
+                        aria-label={`仅运行一次 ${tool.manifest.name}`}
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          selectTool(tool, true);
+                        }}
+                      >
+                        <Icon name="bolt" color="#0071E3" />
+                      </button>
+                    )}
                   </span>
-                </button>
+                </div>
               );
             })
           )}

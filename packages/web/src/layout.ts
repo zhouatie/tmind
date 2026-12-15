@@ -4,6 +4,13 @@ import { summarizeHiddenSubtree } from './node-collapse';
 import { getManualBlockedNodeIds } from './execution-scope';
 import { resolveNodeDisplay } from './node-display';
 import { resolveContextCwdClient } from './directory-path';
+import {
+  collectQuickActionsForParent,
+  selectVisibleQuickActions,
+  summarizeQuickActionsForParent,
+  type ParentQuickActionsSummary,
+  type QuickActionEntry,
+} from './quick-actions';
 import type {
   InstalledTool,
   NodeRunStatus,
@@ -26,6 +33,10 @@ export interface MindNodeData extends Record<string, unknown> {
   isCollapsed?: boolean;
   collapsedCount?: number;
   collapsedStatus?: NodeRunStatus;
+  quickActionsCount?: number;
+  quickActionsStatus?: NodeRunStatus;
+  quickActionsExpanded?: boolean;
+  quickActionsEntries?: QuickActionEntry[];
   layoutDirection: LayoutDirection;
   estimatedWidth: number;
   estimatedHeight: number;
@@ -63,6 +74,11 @@ export interface MindNodeData extends Record<string, unknown> {
   onEditInputs: () => void;
   onStartRun: () => void;
   onToggleCollapse?: (nodeId: string) => void;
+  onOpenQuickActions?: (
+    node: WorkflowNode,
+    anchorRect: { left: number; right: number; top: number; bottom: number }
+  ) => void;
+  onTriggerQuickAction?: (entry: QuickActionEntry) => void;
   onSelectRoot?: () => void;
   onHoverRootParam?: (paramId: string | null, expectedPrevId?: string) => void;
   onClickRootParam?: (item: RootDisplayParamItem) => void;
@@ -202,16 +218,23 @@ export function estimateNodeWidth(
   node: WorkflowNode,
   displayTitle: string,
   displayDetail?: string,
-  direction: LayoutDirection = 'horizontal'
+  direction: LayoutDirection = 'horizontal',
+  options?: { quickActionsCount?: number; hasQuickActionsDot?: boolean }
 ): number {
   const isRoot = node.kind === 'root';
-  // padding (24) + border (2) + icon (20) + gap (8) + reserved status-dot space (14 for non-root) + optional pause/manual icons (28 each)
+  const quickCapsuleWidth =
+    options?.quickActionsCount && options.quickActionsCount > 0
+      ? 46 + (options.hasQuickActionsDot ? 10 : 0) + (options.quickActionsCount >= 10 ? 6 : 0)
+      : 0;
+  // padding (24) + border (2) + icon (20) + gap (8) + reserved status-dot space (14 for non-root) + optional pause/manual/once/supervisor/quick-capsule badges
   const chromeWidth = isRoot
-    ? 54 + (node.supervisor?.enabled ? 24 : 0)
+    ? 54 + (node.supervisor?.enabled ? 24 : 0) + quickCapsuleWidth
     : 68 +
       (node.pauseAfter ? 28 : 0) +
       (node.manualOnly ? 28 : 0) +
-      (node.supervisor?.enabled ? 24 : 0);
+      (node.runOnce && !node.manualOnly ? 28 : 0) +
+      (node.supervisor?.enabled ? 24 : 0) +
+      quickCapsuleWidth;
   const maxBaseWidth =
     direction === 'vertical'
       ? isRoot
@@ -369,6 +392,11 @@ export function buildMindmapGraph(
     onEditInputs: () => void;
     onStartRun: () => void;
     onToggleCollapse?: (nodeId: string) => void;
+    onOpenQuickActions?: (
+      node: WorkflowNode,
+      anchorRect: { left: number; right: number; top: number; bottom: number }
+    ) => void;
+    onTriggerQuickAction?: (entry: QuickActionEntry) => void;
     onSelectRoot?: () => void;
     onHoverRootParam?: (paramId: string | null, expectedPrevId?: string) => void;
     onClickRootParam?: (item: RootDisplayParamItem) => void;
@@ -378,10 +406,14 @@ export function buildMindmapGraph(
     isRunMode?: boolean;
     direction?: LayoutDirection;
     collapsedNodeIds?: ReadonlySet<string>;
+    showManualBranches?: boolean;
+    expandedManualParentIds?: ReadonlySet<string>;
   } = {}
 ): { nodes: Node<MindNodeData>[]; edges: Edge[] } {
   const direction: LayoutDirection = options.direction ?? 'horizontal';
   const collapsedNodeIds = options.collapsedNodeIds;
+  const showManualBranches = options.showManualBranches ?? true;
+  const expandedManualParentIds = options.expandedManualParentIds;
   const byParent = new Map<string | null, WorkflowNode[]>();
   for (const n of doc.nodes) {
     const list = byParent.get(n.parentId) || [];
@@ -407,13 +439,135 @@ export function buildMindmapGraph(
     ])
   );
 
+  const quickActionsByParent = new Map<string, ParentQuickActionsSummary>();
+  const quickActionsEntriesByParent = new Map<string, QuickActionEntry[]>();
+  for (const node of doc.nodes) {
+    const entries = collectQuickActionsForParent(doc, node.id, toolsById, states, {
+      isRunMode: options.isRunMode,
+    });
+    if (entries.length > 0) {
+      quickActionsEntriesByParent.set(node.id, entries);
+      const summary = summarizeQuickActionsForParent(doc, node.id, toolsById, states, {
+        isRunMode: options.isRunMode,
+      });
+      if (summary) {
+        quickActionsByParent.set(node.id, summary);
+      }
+    }
+  }
+
+  const SATELLITE_TOP_RESERVE = 40;
+  const SATELLITE_STEM_HORIZONTAL = 12;
+
+  const estimateSatelliteStripWidth = (entries: QuickActionEntry[]): number => {
+    const { visible, overflowCount } = selectVisibleQuickActions(entries);
+    const titleFont =
+      "500 12px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif";
+    const metaFont =
+      "400 11px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif";
+    let total = 0;
+    for (let i = 0; i < visible.length; i++) {
+      if (i > 0) total += 6;
+      const entry = visible[i];
+      const hasDot = entry.status !== 'idle';
+      const titleW = Math.min(124, measureTextWidth(entry.title, titleFont, 12, 7));
+      const metaText = entry.contextLabel || entry.detail;
+      const metaW = metaText
+        ? 5 + Math.min(72, measureTextWidth(metaText, metaFont, 11, 6.2))
+        : 0;
+      total += 18 + (hasDot ? 12 : 0) + titleW + metaW;
+    }
+    if (overflowCount > 0) {
+      total += 6 + 34;
+    } else if (visible.length > 0) {
+      total += 6 + 26;
+    }
+    return Math.ceil(total / 4) * 4;
+  };
+
+  const isParentManualExpanded = (parentId: string): boolean =>
+    showManualBranches || Boolean(expandedManualParentIds?.has(parentId));
+
+  const getVisibleDirectChildren = (parentId: string): WorkflowNode[] => {
+    const directChildren = byParent.get(parentId) || [];
+    if (isParentManualExpanded(parentId)) {
+      return directChildren;
+    }
+    return directChildren.filter((child) => !(child.kind === 'tool' && child.manualOnly));
+  };
+
   const buildItem = (node: WorkflowNode): TreeItem => {
-    const directChildren = byParent.get(node.id) || [];
-    const isCollapsed = directChildren.length > 0 && Boolean(collapsedNodeIds?.has(node.id));
+    const visibleChildren = getVisibleDirectChildren(node.id);
+    const isCollapsed = visibleChildren.length > 0 && Boolean(collapsedNodeIds?.has(node.id));
     return {
       node,
-      children: isCollapsed ? [] : directChildren.map(buildItem),
+      children: isCollapsed ? [] : visibleChildren.map(buildItem),
     };
+  };
+
+  const getVisibleCollapsedSummary = (parentId: string) => {
+    if (showManualBranches) {
+      return summarizeHiddenSubtree(doc, parentId, states);
+    }
+    const visibleChildren = getVisibleDirectChildren(parentId);
+    if (visibleChildren.length === 0) return { count: 0 };
+    const statusPriority: Record<NodeRunStatus, number> = {
+      waiting: 6,
+      running: 5,
+      failed: 4,
+      ready: 3,
+      success: 2,
+      stopped: 1,
+      idle: 0,
+    };
+    const seen = new Set<string>();
+    const stack = [...visibleChildren];
+    let bestStatus: NodeRunStatus | undefined;
+    let bestPriority = 0;
+    while (stack.length > 0) {
+      const curr = stack.pop()!;
+      if (seen.has(curr.id)) continue;
+      seen.add(curr.id);
+      const st = states[curr.id]?.status;
+      if (st) {
+        const p = statusPriority[st] ?? 0;
+        if (p > bestPriority) {
+          bestPriority = p;
+          bestStatus = st;
+        }
+      }
+      for (const child of getVisibleDirectChildren(curr.id)) {
+        if (!seen.has(child.id)) {
+          stack.push(child);
+        }
+      }
+    }
+    return {
+      count: seen.size,
+      ...(bestStatus ? { status: bestStatus } : {}),
+    };
+  };
+
+  const hasFoldedSatellites = (nodeId: string): boolean =>
+    Boolean(quickActionsEntriesByParent.get(nodeId)?.length) && !isParentManualExpanded(nodeId);
+
+  const getSatelliteWidth = (nodeId: string): number => {
+    if (!hasFoldedSatellites(nodeId)) return 0;
+    const entries = quickActionsEntriesByParent.get(nodeId);
+    return entries && entries.length > 0 ? estimateSatelliteStripWidth(entries) : 0;
+  };
+
+  const getQuickActionsOptions = (nodeId: string) => {
+    const qa = quickActionsByParent.get(nodeId);
+    // In Plan A, folded quick actions render as external satellites above/beside the node,
+    // so the inline pill capsule is only shown when expanded on canvas as a collapse-back handle.
+    if (!qa || !isParentManualExpanded(nodeId)) return undefined;
+    const hasDot =
+      qa.status === 'running' ||
+      qa.status === 'waiting' ||
+      qa.status === 'ready' ||
+      qa.status === 'failed';
+    return { quickActionsCount: qa.actionCount, hasQuickActionsDot: hasDot };
   };
 
   const manualBlockedIds = getManualBlockedNodeIds(doc);
@@ -434,18 +588,23 @@ export function buildMindmapGraph(
         wfNode,
         display?.primary ?? wfNode.title,
         display?.detail,
-        'vertical'
+        'vertical',
+        getQuickActionsOptions(wfNode.id)
       );
-      const visualW =
+      const satRightOverhang = hasFoldedSatellites(wfNode.id)
+        ? SATELLITE_STEM_HORIZONTAL + getSatelliteWidth(wfNode.id)
+        : 0;
+      const baseVisualW =
         wfNode.kind === 'root' && rootInputsBox.width > 0
           ? Math.max(pillW, rootInputsBox.width)
           : pillW;
+      const visualW = satRightOverhang > 0 ? baseVisualW + satRightOverhang * 2 : baseVisualW;
       const visualH =
         wfNode.kind === 'root' && rootInputsBox.height > 0
           ? NODE_PILL_HEIGHT + rootInputsBox.height
           : NODE_PILL_HEIGHT;
 
-      visualWidthById.set(wfNode.id, visualW);
+      visualWidthById.set(wfNode.id, baseVisualW);
       visualHeightById.set(wfNode.id, visualH);
 
       const children = hNode.children || [];
@@ -491,9 +650,10 @@ export function buildMindmapGraph(
 
     for (const hNode of rootHierarchy.descendants()) {
       const wfNode = hNode.data.node;
-      const hasChildren = (byParent.get(wfNode.id)?.length || 0) > 0;
+      const hasChildren = getVisibleDirectChildren(wfNode.id).length > 0;
       const isCollapsed = hasChildren && Boolean(collapsedNodeIds?.has(wfNode.id));
-      const collapsedSummary = isCollapsed ? summarizeHiddenSubtree(doc, wfNode.id, states) : null;
+      const collapsedSummary = isCollapsed ? getVisibleCollapsedSummary(wfNode.id) : null;
+      const quickSummary = quickActionsByParent.get(wfNode.id);
       const visualW = visualWidthById.get(wfNode.id) ?? MIN_NODE_WIDTH;
       const visualH = visualHeightById.get(wfNode.id) ?? NODE_PILL_HEIGHT;
       const centerX = centerXById.get(wfNode.id) ?? 0;
@@ -514,6 +674,14 @@ export function buildMindmapGraph(
           isCollapsed,
           collapsedCount: collapsedSummary?.count ?? 0,
           ...(collapsedSummary?.status ? { collapsedStatus: collapsedSummary.status } : {}),
+          ...(quickSummary
+            ? {
+                quickActionsCount: quickSummary.actionCount,
+                ...(quickSummary.status ? { quickActionsStatus: quickSummary.status } : {}),
+                quickActionsExpanded: isParentManualExpanded(wfNode.id),
+                quickActionsEntries: quickActionsEntriesByParent.get(wfNode.id),
+              }
+            : {}),
           layoutDirection: 'vertical',
           estimatedWidth: visualW,
           estimatedHeight: visualH,
@@ -570,21 +738,37 @@ export function buildMindmapGraph(
       : HORIZONTAL_SIBLING_GAP;
 
   const subtreeHeightById = new Map<string, number>();
+  const centerRelById = new Map<string, number>();
+  const childTopExtraById = new Map<string, number>();
   rootHierarchy.eachAfter((hNode) => {
     const wfNode = hNode.data.node;
+    const topPad = hasFoldedSatellites(wfNode.id) ? SATELLITE_TOP_RESERVE : 0;
     const children = hNode.children || [];
     if (children.length === 0) {
-      subtreeHeightById.set(wfNode.id, NODE_PILL_HEIGHT);
+      subtreeHeightById.set(wfNode.id, NODE_PILL_HEIGHT + topPad);
+      centerRelById.set(wfNode.id, topPad + NODE_PILL_HEIGHT / 2);
+      childTopExtraById.set(wfNode.id, 0);
       return;
     }
     let span = 0;
+    let firstChildCenter = 0;
+    let lastChildCenter = 0;
     for (let i = 0; i < children.length; i++) {
       if (i > 0) {
         span += horizontalSiblingGap(children[i - 1], children[i]);
       }
-      span += subtreeHeightById.get(children[i].data.node.id) ?? NODE_PILL_HEIGHT;
+      const cId = children[i].data.node.id;
+      const cCenter = span + (centerRelById.get(cId) ?? NODE_PILL_HEIGHT / 2);
+      if (i === 0) firstChildCenter = cCenter;
+      lastChildCenter = cCenter;
+      span += subtreeHeightById.get(cId) ?? NODE_PILL_HEIGHT;
     }
-    subtreeHeightById.set(wfNode.id, Math.max(NODE_PILL_HEIGHT, span));
+    const naturalCenter = (firstChildCenter + lastChildCenter) / 2;
+    const naturalPillTop = naturalCenter - NODE_PILL_HEIGHT / 2;
+    const extraTop = Math.max(0, topPad - naturalPillTop);
+    childTopExtraById.set(wfNode.id, extraTop);
+    centerRelById.set(wfNode.id, naturalCenter + extraTop);
+    subtreeHeightById.set(wfNode.id, Math.max(NODE_PILL_HEIGHT + topPad, span + extraTop));
   });
 
   const rootInputsWidth = estimateRootInputsWidth(options.rootParams, options.isRunMode);
@@ -601,7 +785,8 @@ export function buildMindmapGraph(
         wfNode,
         display?.primary ?? wfNode.title,
         display?.detail,
-        'horizontal'
+        'horizontal',
+        getQuickActionsOptions(wfNode.id)
       ) + (wfNode.kind === 'root' ? roundedRootInputsWidth : 0);
     nodeWidthById.set(wfNode.id, width);
 
@@ -612,14 +797,20 @@ export function buildMindmapGraph(
       const parentNode = hNode.parent.data.node;
       const parentX = nodeX.get(parentNode.id) ?? 0;
       const parentWidth = nodeWidthById.get(parentNode.id) ?? MIN_NODE_WIDTH;
-      const rawX = parentX + parentWidth + HORIZONTAL_GAP;
+      // Only push child horizontally past parent's satellite strip when the child itself
+      // also carries a satellite strip on the same top track.
+      const parentEffectiveW =
+        hasFoldedSatellites(parentNode.id) && hasFoldedSatellites(wfNode.id)
+          ? Math.max(parentWidth, getSatelliteWidth(parentNode.id))
+          : parentWidth;
+      const rawX = parentX + parentEffectiveW + HORIZONTAL_GAP;
       nodeX.set(wfNode.id, Math.ceil(rawX / 4) * 4);
     }
 
     const children = hNode.children || [];
     if (children.length === 0) return;
 
-    let cursorY = bandTopById.get(wfNode.id) ?? 0;
+    let cursorY = (bandTopById.get(wfNode.id) ?? 0) + (childTopExtraById.get(wfNode.id) ?? 0);
     for (let i = 0; i < children.length; i++) {
       if (i > 0) {
         cursorY += horizontalSiblingGap(children[i - 1], children[i]);
@@ -635,7 +826,11 @@ export function buildMindmapGraph(
     const wfNode = hNode.data.node;
     const children = hNode.children || [];
     if (children.length === 0) {
-      rawCenterYById.set(wfNode.id, (bandTopById.get(wfNode.id) ?? 0) + NODE_PILL_HEIGHT / 2);
+      const topPad = hasFoldedSatellites(wfNode.id) ? SATELLITE_TOP_RESERVE : 0;
+      rawCenterYById.set(
+        wfNode.id,
+        (bandTopById.get(wfNode.id) ?? 0) + topPad + NODE_PILL_HEIGHT / 2
+      );
       return;
     }
     const firstY = rawCenterYById.get(children[0].data.node.id) ?? 0;
@@ -655,9 +850,10 @@ export function buildMindmapGraph(
 
   for (const hNode of rootHierarchy.descendants()) {
     const wfNode = hNode.data.node;
-    const hasChildren = (byParent.get(wfNode.id)?.length || 0) > 0;
+    const hasChildren = getVisibleDirectChildren(wfNode.id).length > 0;
     const isCollapsed = hasChildren && Boolean(collapsedNodeIds?.has(wfNode.id));
-    const collapsedSummary = isCollapsed ? summarizeHiddenSubtree(doc, wfNode.id, states) : null;
+    const collapsedSummary = isCollapsed ? getVisibleCollapsedSummary(wfNode.id) : null;
+    const quickSummary = quickActionsByParent.get(wfNode.id);
     const baseY = snapSymmetricGrid((rawCenterYById.get(wfNode.id) ?? 0) - rootRawY);
     const display = displayById.get(wfNode.id);
     const estimatedW = nodeWidthById.get(wfNode.id) ?? MIN_NODE_WIDTH;
@@ -680,6 +876,14 @@ export function buildMindmapGraph(
         isCollapsed,
         collapsedCount: collapsedSummary?.count ?? 0,
         ...(collapsedSummary?.status ? { collapsedStatus: collapsedSummary.status } : {}),
+        ...(quickSummary
+          ? {
+              quickActionsCount: quickSummary.actionCount,
+              ...(quickSummary.status ? { quickActionsStatus: quickSummary.status } : {}),
+              quickActionsExpanded: isParentManualExpanded(wfNode.id),
+              quickActionsEntries: quickActionsEntriesByParent.get(wfNode.id),
+            }
+          : {}),
         layoutDirection: 'horizontal',
         estimatedWidth: estimatedW,
         estimatedHeight: estimatedH,

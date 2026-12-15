@@ -74,6 +74,7 @@ export function resolveStandaloneFollowUp(
     return { canFollowUp: false };
   }
   const context: Record<string, string> = {
+    ...(run.baseContext || {}),
     ...(run.cwd ? { cwd: run.cwd } : {}),
     ...(run.state.resolvedContext || {}),
   };

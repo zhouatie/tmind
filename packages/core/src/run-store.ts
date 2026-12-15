@@ -175,6 +175,7 @@ export function createWorkflowRunSnapshot(doc: WorkflowDocument): WorkflowRunSna
       params: clonedParams,
       ...(node.pauseAfter ? { pauseAfter: true } : {}),
       ...(node.manualOnly ? { manualOnly: true } : {}),
+      ...(node.runOnce && !node.manualOnly ? { runOnce: true } : {}),
       ...(node.supervisor ? { supervisor: deepClone(node.supervisor) } : {}),
       createdAt: node.createdAt,
     };

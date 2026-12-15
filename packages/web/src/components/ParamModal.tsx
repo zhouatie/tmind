@@ -34,17 +34,20 @@ export interface ParamModalProps {
   initialValues?: Record<string, unknown>;
   initialPauseAfter?: boolean;
   initialManualOnly?: boolean;
+  initialRunOnce?: boolean;
   initialCwd?: string;
   showStandaloneCwd?: boolean;
-  mode?: 'create' | 'edit' | 'standalone' | 'standalone-edit';
+  mode?: 'create' | 'edit' | 'quick-run' | 'standalone' | 'standalone-edit';
   onCancel: () => void;
   onSave?: (
     params: Record<string, unknown>,
     pauseAfter: boolean,
     autoRun: boolean,
     newWorkflowInputs?: ToolParamField[],
-    manualOnly?: boolean
+    manualOnly?: boolean,
+    runOnce?: boolean
   ) => Promise<void>;
+  onQuickRun?: (params: Record<string, unknown>) => Promise<void>;
   onRunStandalone?: (
     params: Record<string, unknown>,
     cwd: string
@@ -61,14 +64,17 @@ export const ParamModal: React.FC<ParamModalProps> = ({
   initialValues,
   initialPauseAfter = false,
   initialManualOnly = false,
+  initialRunOnce = false,
   initialCwd,
   showStandaloneCwd = false,
   mode = 'create',
   onCancel,
   onSave,
+  onQuickRun,
   onRunStandalone,
 }) => {
   const isStandalone = mode === 'standalone' || mode === 'standalone-edit';
+  const isQuickRun = mode === 'quick-run';
   const fields = tool.manifest.params || [];
   const [values, setValues] = useState<Record<string, unknown>>(() =>
     buildInitialParamValues(fields, initialValues)
@@ -78,7 +84,9 @@ export const ParamModal: React.FC<ParamModalProps> = ({
   );
 
   const [pauseAfter, setPauseAfter] = useState<boolean>(initialPauseAfter);
-  const [manualOnly, setManualOnly] = useState<boolean>(initialManualOnly);
+  const [executionPolicy, setExecutionPolicy] = useState<'auto' | 'once' | 'manual'>(() =>
+    initialManualOnly ? 'manual' : initialRunOnce ? 'once' : 'auto'
+  );
   const [advancedOpen, setAdvancedOpen] = useState<boolean>(() => {
     if (mode !== 'edit' && mode !== 'standalone-edit') return false;
     const initial = buildInitialParamValues(fields, initialValues);
@@ -289,8 +297,7 @@ export const ParamModal: React.FC<ParamModalProps> = ({
     }
   };
 
-  const validateAndSubmit = async (autoRun: boolean) => {
-    if (submitting || isUploading) return;
+  const validateFields = (): Record<string, unknown> | null => {
     for (const f of visibleFields) {
       if (f.required) {
         const val = values[f.key];
@@ -299,14 +306,38 @@ export const ParamModal: React.FC<ParamModalProps> = ({
             setAdvancedOpen(true);
           }
           setError(`请填写 ${f.label}`);
-          return;
+          return null;
         }
       }
     }
+    return collectVisibleParamValues(fields, values);
+  };
+
+  const validateAndQuickRun = async () => {
+    if (submitting || isUploading || !onQuickRun) return;
+    const submittedValues = validateFields();
+    if (!submittedValues) return;
     setSubmitting(true);
     setError(null);
     try {
-      const submittedValues = collectVisibleParamValues(fields, values);
+      await onQuickRun(submittedValues);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setSubmitting(false);
+    }
+  };
+
+  const validateAndSubmit = async (autoRun: boolean) => {
+    if (submitting || isUploading) return;
+    if (isQuickRun) {
+      await validateAndQuickRun();
+      return;
+    }
+    const submittedValues = validateFields();
+    if (!submittedValues) return;
+    setSubmitting(true);
+    setError(null);
+    try {
       if (isStandalone && onRunStandalone) {
         await onRunStandalone(submittedValues, standaloneCwd.trim());
         return;
@@ -329,7 +360,8 @@ export const ParamModal: React.FC<ParamModalProps> = ({
         pauseAfter,
         autoRun,
         createdInputs.length > 0 ? createdInputs : undefined,
-        manualOnly
+        executionPolicy === 'manual',
+        executionPolicy === 'once'
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -339,15 +371,37 @@ export const ParamModal: React.FC<ParamModalProps> = ({
 
   const handleFormSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (isQuickRun) {
+      void validateAndQuickRun();
+      return;
+    }
     void validateAndSubmit(!preferSaveOnly);
   };
 
   const handlePanelKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (configOpen) return;
+    if (
+      mode === 'create' &&
+      onQuickRun &&
+      e.altKey &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.shiftKey &&
+      e.key === 'Enter'
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      void validateAndQuickRun();
+      return;
+    }
     if (isModalSubmitShortcut(e)) {
       e.preventDefault();
       e.stopPropagation();
-      void validateAndSubmit(!preferSaveOnly);
+      if (isQuickRun) {
+        void validateAndQuickRun();
+      } else {
+        void validateAndSubmit(!preferSaveOnly);
+      }
     }
   };
 
@@ -564,8 +618,43 @@ export const ParamModal: React.FC<ParamModalProps> = ({
               </div>
             )}
 
-            {!isStandalone && (
+            {!isStandalone && !isQuickRun && (
               <>
+                <div className="toggle-row policy-row">
+                  <span className="toggle-label">执行方式</span>
+                  <div className="segmented-control" role="radiogroup" aria-label="执行方式">
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={executionPolicy === 'auto'}
+                      className={`segmented-option ${executionPolicy === 'auto' ? 'is-active' : ''}`}
+                      onClick={() => setExecutionPolicy('auto')}
+                    >
+                      自动
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={executionPolicy === 'once'}
+                      className={`segmented-option ${executionPolicy === 'once' ? 'is-active' : ''}`}
+                      title="首次自动执行，成功后再次重跑自动跳过并透传上下文"
+                      onClick={() => setExecutionPolicy('once')}
+                    >
+                      仅一次
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={executionPolicy === 'manual'}
+                      className={`segmented-option ${executionPolicy === 'manual' ? 'is-active' : ''}`}
+                      title="不参与自动流水线，收拢为父节点的快捷操作"
+                      onClick={() => setExecutionPolicy('manual')}
+                    >
+                      仅手动
+                    </button>
+                  </div>
+                </div>
+
                 <label className="toggle-row">
                   <span className="toggle-label">执行后暂停</span>
                   <span className="toggle-control">
@@ -574,19 +663,6 @@ export const ParamModal: React.FC<ParamModalProps> = ({
                       className="toggle-input"
                       checked={pauseAfter}
                       onChange={(e) => setPauseAfter(e.target.checked)}
-                    />
-                    <span className="toggle-track" aria-hidden="true" />
-                  </span>
-                </label>
-
-                <label className="toggle-row">
-                  <span className="toggle-label">仅手动执行</span>
-                  <span className="toggle-control">
-                    <input
-                      type="checkbox"
-                      className="toggle-input"
-                      checked={manualOnly}
-                      onChange={(e) => setManualOnly(e.target.checked)}
                     />
                     <span className="toggle-track" aria-hidden="true" />
                   </span>
@@ -645,7 +721,16 @@ export const ParamModal: React.FC<ParamModalProps> = ({
             <button type="button" className="icon-btn" onClick={onCancel}>
               取消
             </button>
-            {isStandalone ? (
+            {isQuickRun ? (
+              <button
+                type="submit"
+                className="primary-btn"
+                disabled={submitting || isUploading}
+              >
+                <Icon name="bolt" color="#FFFFFF" />
+                <span>运行一次</span>
+              </button>
+            ) : isStandalone ? (
               <button
                 type="submit"
                 className="primary-btn"
@@ -654,15 +739,41 @@ export const ParamModal: React.FC<ParamModalProps> = ({
                 {mode === 'standalone-edit' ? '重新执行' : '执行'}
               </button>
             ) : preferSaveOnly ? (
-              <button
-                type="submit"
-                className="primary-btn"
-                disabled={submitting || isUploading}
-              >
-                {mode === 'edit' ? '保存' : '添加'}
-              </button>
+              <>
+                {mode === 'create' && onQuickRun && (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title="基于当前节点上下文运行一次，不落树 (⌥Enter)"
+                    disabled={submitting || isUploading}
+                    onClick={() => void validateAndQuickRun()}
+                  >
+                    <Icon name="bolt" />
+                    <span>仅运行一次</span>
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  className="primary-btn"
+                  disabled={submitting || isUploading}
+                >
+                  {mode === 'edit' ? '保存' : '添加'}
+                </button>
+              </>
             ) : (
               <>
+                {mode === 'create' && onQuickRun && (
+                  <button
+                    type="button"
+                    className="icon-btn"
+                    title="基于当前节点上下文运行一次，不落树 (⌥Enter)"
+                    disabled={submitting || isUploading}
+                    onClick={() => void validateAndQuickRun()}
+                  >
+                    <Icon name="bolt" />
+                    <span>仅运行一次</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="icon-btn"

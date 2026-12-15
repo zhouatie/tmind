@@ -28,6 +28,9 @@ export interface OutputDrawerProps {
   onCleanup?: () => void;
   onOpenExternal?: (url: string) => void;
   onOpenTreeView?: () => void;
+  onPromoteToQuickNode?: () => void;
+  promoteTargetLabel?: string;
+  isPromoted?: boolean;
   onFollowUp?: (input: string) => Promise<void>;
   onClose: () => void;
 }
@@ -48,6 +51,9 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
   onCleanup,
   onOpenExternal,
   onOpenTreeView,
+  onPromoteToQuickNode,
+  promoteTargetLabel,
+  isPromoted = false,
   onFollowUp,
   onClose,
 }) => {
@@ -346,6 +352,27 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
               onClick={onCleanup}
             >
               <Icon name="cleanup" />
+            </button>
+          )}
+          {onPromoteToQuickNode && (
+            <button
+              type="button"
+              className={`node-action-btn ${isPromoted ? '' : 'accent'}`}
+              title={
+                isPromoted
+                  ? '已转为快捷节点'
+                  : promoteTargetLabel
+                    ? `转为「${promoteTargetLabel}」下的快捷节点`
+                    : '转为快捷节点'
+              }
+              aria-label={isPromoted ? '已转为快捷节点' : '转为快捷节点'}
+              disabled={isPromoted}
+              onClick={onPromoteToQuickNode}
+            >
+              <Icon
+                name={isPromoted ? 'check' : 'bookmark-add'}
+                color={isPromoted ? '#248A3D' : '#0071E3'}
+              />
             </button>
           )}
           {canEdit && onEdit && (

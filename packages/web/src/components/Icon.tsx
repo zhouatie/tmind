@@ -2,6 +2,8 @@ import React from 'react';
 import {
   Add,
   ArrowUpRight,
+  Bolt,
+  BookmarkAdd,
   Box,
   Broom,
   Chat,
@@ -32,6 +34,7 @@ import {
   PinTack,
   Play,
   Refresh,
+  RepeatOne,
   Route,
   RowHorizontal,
   RowVertical,
@@ -56,6 +59,8 @@ import {
 
 const ICON_MAP: Record<string, IconComponent> = {
   add: Add,
+  bolt: Bolt,
+  'bookmark-add': BookmarkAdd,
   box: Box,
   chat: Chat,
   cleanup: Broom,
@@ -91,6 +96,7 @@ const ICON_MAP: Record<string, IconComponent> = {
   pin: PinTack,
   play: Play,
   refresh: Refresh,
+  'repeat-once': RepeatOne,
   route: Route,
   save: Save,
   search: Search,

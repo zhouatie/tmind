@@ -8,6 +8,7 @@ import type {
   RunStatus,
   ToolManifest,
   ToolRun,
+  ToolRunOrigin,
   ToolRunSummary,
   WorkflowDocument,
 } from './types.js';
@@ -51,6 +52,7 @@ export function toToolRunSummary(run: ToolRun): ToolRunSummary {
     ...(run.toolIcon ? { toolIcon: run.toolIcon } : {}),
     name: run.name,
     ...(run.cwd ? { cwd: run.cwd } : {}),
+    ...(run.origin ? { origin: run.origin } : {}),
     status: run.status,
     ...(cleanableCount > 0 ? { cleanableCount } : {}),
     createdAt: run.createdAt,
@@ -222,11 +224,26 @@ export class ToolRunStore {
       params?: Record<string, unknown>;
       cwd?: string;
       name?: string;
+      baseContext?: Record<string, string>;
+      inputs?: Record<string, unknown>;
+      origin?: ToolRunOrigin;
     } = {}
   ): ToolRun {
     const now = new Date().toISOString();
     const id = createId('trun');
-    const cwd = options.cwd?.trim() || undefined;
+    const baseContext: Record<string, string> | undefined =
+      options.baseContext && Object.keys(options.baseContext).length > 0
+        ? { ...options.baseContext }
+        : undefined;
+    const cwd = options.cwd?.trim() || baseContext?.cwd?.trim() || undefined;
+    const effectiveContext: Record<string, string> = {
+      ...(baseContext || {}),
+      ...(cwd ? { cwd } : {}),
+    };
+    const inputs =
+      options.inputs && typeof options.inputs === 'object' && !Array.isArray(options.inputs)
+        ? { ...options.inputs }
+        : undefined;
     const params =
       options.params && typeof options.params === 'object' && !Array.isArray(options.params)
         ? { ...options.params }
@@ -234,8 +251,10 @@ export class ToolRunStore {
     const name = computeNodeTitle(
       manifest,
       params,
-      cwd ? { cwd } : {},
-      options.name
+      effectiveContext,
+      options.name,
+      undefined,
+      inputs
     );
 
     const run: ToolRun = {
@@ -247,6 +266,9 @@ export class ToolRunStore {
       name,
       ...(cwd ? { cwd } : {}),
       params,
+      ...(Object.keys(effectiveContext).length > 0 ? { baseContext: effectiveContext } : {}),
+      ...(inputs && Object.keys(inputs).length > 0 ? { inputs } : {}),
+      ...(options.origin ? { origin: { ...options.origin } } : {}),
       status: 'running',
       createdAt: now,
       updatedAt: now,

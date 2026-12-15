@@ -256,3 +256,75 @@ test('computeRunStatus, snapshots, and paste preserve manualOnly and includedNod
   // Without includedNodeIds, sync/midscene are auto nodes that haven't run -> stopped
   assert.equal(computeRunStatus(doc, states), 'stopped');
 });
+
+test('ExecutionEngine skips already-succeeded runOnce nodes and preserves runOnce in snapshots and paste', async () => {
+  await withTempHome(async (tmpDir) => {
+    const logPath = path.join(tmpDir, 'run-once.log');
+    const registry = new ToolRegistry(tmpDir);
+    registry.installManifest({
+      id: 'once-init',
+      name: 'Init',
+      category: 'Test',
+      mode: 'oneshot',
+      provides: { token: '{{output.json.token}}' },
+      command: `node -e "const fs=require('fs'); fs.appendFileSync(process.argv[1], 'init\\n'); console.log(JSON.stringify({ token: 'tok-99' }));" ${JSON.stringify(logPath)}`,
+    });
+    registry.installManifest({
+      id: 'once-step',
+      name: 'Step',
+      category: 'Test',
+      mode: 'oneshot',
+      command: `node -e "const fs=require('fs'); fs.appendFileSync(process.argv[1], 'step:' + process.argv[2] + '\\n'); console.log(process.argv[2]);" ${JSON.stringify(logPath)} {{shell:context.token}}`,
+    });
+
+    const doc = createEmptyWorkflow('RunOnce Test');
+    const now = new Date().toISOString();
+    doc.nodes.push(
+      {
+        id: 'init',
+        parentId: 'root',
+        kind: 'tool',
+        toolId: 'once-init',
+        title: 'Init',
+        params: {},
+        runOnce: true,
+        createdAt: now,
+      },
+      {
+        id: 'step',
+        parentId: 'init',
+        kind: 'tool',
+        toolId: 'once-step',
+        title: 'Step',
+        params: {},
+        createdAt: now,
+      }
+    );
+
+    const snap = createWorkflowRunSnapshot(doc);
+    assert.equal(snap.nodes.find((n) => n.id === 'init')?.runOnce, true);
+
+    const pasted = instantiatePastedSubtrees(doc, 'root', [
+      { id: 'c1', parentId: null, toolId: 'once-init', title: 'Init Copy', params: {}, runOnce: true },
+    ]);
+    assert.equal(pasted.pastedNodes[0].runOnce, true);
+    assert.equal(pasted.pastedNodes[0].manualOnly, undefined);
+
+    const engine = new ExecutionEngine(registry);
+    const runStore = new RunStore();
+    const run = runStore.create(doc, { name: 'RunOnce 1' });
+
+    const r1 = await engine.runWorkflow(doc, { runId: run.id });
+    assert.equal(r1.ok, true);
+    assert.deepEqual(fs.readFileSync(logPath, 'utf-8').trim().split('\n'), ['init', 'step:tok-99']);
+
+    // Second run skips init (runOnce) while still passing context.token to step
+    const r2 = await engine.runWorkflow(doc, { runId: run.id });
+    assert.equal(r2.ok, true);
+    assert.deepEqual(fs.readFileSync(logPath, 'utf-8').trim().split('\n'), [
+      'init',
+      'step:tok-99',
+      'step:tok-99',
+    ]);
+  });
+});

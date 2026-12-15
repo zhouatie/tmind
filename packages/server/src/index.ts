@@ -1235,6 +1235,93 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   });
 
   // Standalone Tool Runs API
+  const getToolRunBaseContext = (toolRun: ToolRun): Record<string, string> | undefined => {
+    const merged: Record<string, string> = {
+      ...(toolRun.baseContext || {}),
+      ...(toolRun.cwd ? { cwd: toolRun.cwd } : {}),
+    };
+    return Object.keys(merged).length > 0 ? merged : undefined;
+  };
+
+  const resolveNextExecutionFlags = (
+    current: { manualOnly?: boolean; runOnce?: boolean },
+    patch: { manualOnly?: boolean; runOnce?: boolean }
+  ): { manualOnly: boolean; runOnce: boolean } => {
+    let manualOnly =
+      patch.manualOnly !== undefined ? Boolean(patch.manualOnly) : Boolean(current.manualOnly);
+    let runOnce =
+      patch.runOnce !== undefined ? Boolean(patch.runOnce) : Boolean(current.runOnce);
+    if (patch.manualOnly === true && patch.runOnce === undefined) {
+      runOnce = false;
+    } else if (patch.runOnce === true && patch.manualOnly === undefined) {
+      manualOnly = false;
+    }
+    if (manualOnly) {
+      runOnce = false;
+    }
+    return { manualOnly, runOnce };
+  };
+
+  const startContextualQuickRun = async (options: {
+    toolId: string;
+    params?: Record<string, unknown>;
+    name?: string;
+    baseContext: Record<string, string>;
+    inputs?: Record<string, unknown>;
+    origin: {
+      workflowId: string;
+      workflowName?: string;
+      runId?: string;
+      parentNodeId: string;
+      parentNodeTitle?: string;
+    };
+  }): Promise<{ toolRun: ToolRun } | { error: string; status: 400 | 404 }> => {
+    const tool = await registry.getTool(options.toolId);
+    if (!tool) {
+      return { error: `Tool not found: ${options.toolId}`, status: 404 };
+    }
+    if (tool.manifest.mode === 'config' || tool.manifest.mode === 'supervisor') {
+      return {
+        error: `Tool "${tool.manifest.id}" (${tool.manifest.mode}) cannot be run as a quick action`,
+        status: 400,
+      };
+    }
+
+    const params =
+      options.params && typeof options.params === 'object' && !Array.isArray(options.params)
+        ? options.params
+        : {};
+    const cwd = options.baseContext.cwd?.trim() || workspaceCwd;
+    const effectiveBaseContext: Record<string, string> = {
+      ...options.baseContext,
+      ...(cwd ? { cwd } : {}),
+    };
+    const toolRun = toolRuns.create(tool.manifest, {
+      params,
+      cwd,
+      name: options.name,
+      baseContext: effectiveBaseContext,
+      inputs: options.inputs,
+      origin: options.origin,
+    });
+    activeToolRuns.set(toolRun.id, toolRun);
+    broadcast({
+      type: 'tool-run:updated',
+      payload: { toolRun: toToolRunSummary(toolRun) },
+    });
+
+    const doc = buildStandaloneWorkflowDoc(toolRun);
+    void engine
+      .runNode(doc, STANDALONE_NODE_ID, {
+        runId: toolRun.id,
+        inputs: toolRun.inputs,
+        baseContext: getToolRunBaseContext(toolRun),
+      })
+      .catch(() => {});
+
+    return { toolRun };
+  };
+
   app.get('/api/tool-runs', (c) => {
     return c.json({
       toolRuns: toolRuns.list(engine.getActiveRunIds(STANDALONE_WORKFLOW_ID)),
@@ -1318,14 +1405,21 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     }
     if (typeof body.cwd === 'string') {
       toolRun.cwd = body.cwd.trim() || workspaceCwd;
+      toolRun.baseContext = {
+        ...(toolRun.baseContext || {}),
+        ...(toolRun.cwd ? { cwd: toolRun.cwd } : {}),
+      };
     }
+    const rerunBaseContext = getToolRunBaseContext(toolRun);
     toolRun.toolName = tool.manifest.name;
     toolRun.toolIcon = tool.manifest.icon;
     toolRun.name = computeNodeTitle(
       tool.manifest,
       toolRun.params,
-      toolRun.cwd ? { cwd: toolRun.cwd } : {},
-      typeof body.name === 'string' ? body.name : undefined
+      rerunBaseContext || {},
+      typeof body.name === 'string' ? body.name : undefined,
+      undefined,
+      toolRun.inputs
     );
     toolRun.status = 'running';
     toolRun.startedAt = new Date().toISOString();
@@ -1351,7 +1445,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     void engine
       .runNode(doc, STANDALONE_NODE_ID, {
         runId: toolRun.id,
-        baseContext: toolRun.cwd ? { cwd: toolRun.cwd } : undefined,
+        inputs: toolRun.inputs,
+        baseContext: rerunBaseContext,
       })
       .catch(() => {});
 
@@ -1452,10 +1547,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     }
 
     const doc = buildStandaloneWorkflowDoc(toolRun);
-    const baseContext = toolRun.cwd ? { cwd: toolRun.cwd } : undefined;
+    const baseContext = getToolRunBaseContext(toolRun);
     try {
       await engine.assertCanFollowUp(doc, STANDALONE_NODE_ID, {
         runId: toolRun.id,
+        inputs: toolRun.inputs,
         baseContext,
       });
     } catch (err) {
@@ -1478,6 +1574,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     void engine
       .followUpNode(doc, STANDALONE_NODE_ID, input, {
         runId: toolRun.id,
+        inputs: toolRun.inputs,
         baseContext,
         ...(targetTreeNode ? { targetTreeNode } : {}),
       })
@@ -1493,9 +1590,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     }
     const body = (await c.req.json().catch(() => ({}))) as { force?: boolean };
     const doc = buildStandaloneWorkflowDoc(toolRun);
-    const baseContext = toolRun.cwd ? { cwd: toolRun.cwd } : undefined;
+    const baseContext = getToolRunBaseContext(toolRun);
     const result = await engine.cleanupNodes(doc, {
       runId: toolRun.id,
+      inputs: toolRun.inputs,
       baseContext,
       force: Boolean(body.force),
     });
@@ -1521,9 +1619,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       const toolRun = getOrLoadToolRun(runId);
       if (toolRun) {
         const doc = buildStandaloneWorkflowDoc(toolRun);
-        const baseContext = toolRun.cwd ? { cwd: toolRun.cwd } : undefined;
+        const baseContext = getToolRunBaseContext(toolRun);
         const cleanupRes = await engine.cleanupNodes(doc, {
           runId: toolRun.id,
+          inputs: toolRun.inputs,
           baseContext,
           force,
         });
@@ -1813,6 +1912,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       params?: Record<string, unknown>;
       pauseAfter?: boolean;
       manualOnly?: boolean;
+      runOnce?: boolean;
       autoRun?: boolean;
     };
 
@@ -1855,6 +1955,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
 
     const params = body.params || {};
     const title = computeNodeTitle(installed.manifest, params, parentContext, body.title);
+    const flags = resolveNextExecutionFlags({}, { manualOnly: body.manualOnly, runOnce: body.runOnce });
     const newNode: WorkflowNode = {
       id: createId('n'),
       parentId: parent.id,
@@ -1863,7 +1964,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       title,
       params,
       ...(body.pauseAfter ? { pauseAfter: true } : {}),
-      ...(body.manualOnly ? { manualOnly: true } : {}),
+      ...(flags.manualOnly ? { manualOnly: true } : {}),
+      ...(flags.runOnce ? { runOnce: true } : {}),
       createdAt: new Date().toISOString(),
     };
 
@@ -1899,6 +2001,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       params?: Record<string, unknown>;
       pauseAfter?: boolean;
       manualOnly?: boolean;
+      runOnce?: boolean;
       supervisor?: Partial<SupervisorConfig> | null;
       autoRun?: boolean;
     };
@@ -1931,8 +2034,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
 
     const nextPauseAfter =
       body.pauseAfter !== undefined ? Boolean(body.pauseAfter) : target.pauseAfter;
-    const nextManualOnly =
-      body.manualOnly !== undefined ? Boolean(body.manualOnly) : target.manualOnly;
+    const nextFlags = resolveNextExecutionFlags(target, {
+      manualOnly: body.manualOnly,
+      runOnce: body.runOnce,
+    });
     const hasSupervisorUpdate = body.supervisor !== undefined;
     const nextSupervisor = hasSupervisorUpdate
       ? body.supervisor && body.supervisor.enabled !== false
@@ -1951,7 +2056,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
             title: nextTitle,
             params: nextParams,
             ...(nextPauseAfter ? { pauseAfter: true } : { pauseAfter: undefined }),
-            ...(nextManualOnly ? { manualOnly: true } : { manualOnly: undefined }),
+            ...(nextFlags.manualOnly ? { manualOnly: true } : { manualOnly: undefined }),
+            ...(nextFlags.runOnce ? { runOnce: true } : { runOnce: undefined }),
             ...(nextSupervisor ? { supervisor: nextSupervisor } : { supervisor: undefined }),
             ...(body.params ? { resolvedTitle: undefined, resolvedContext: undefined } : {}),
           }
@@ -1983,6 +2089,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     const body = (await c.req.json().catch(() => ({}))) as {
       nodeIds?: unknown;
       manualOnly?: boolean;
+      runOnce?: boolean;
       pauseAfter?: boolean;
     };
     const rawIds = Array.isArray(body.nodeIds)
@@ -1997,12 +2104,15 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       if (n.kind !== 'tool' || !targetIds.has(n.id)) return n;
       const nextPauseAfter =
         body.pauseAfter !== undefined ? Boolean(body.pauseAfter) : n.pauseAfter;
-      const nextManualOnly =
-        body.manualOnly !== undefined ? Boolean(body.manualOnly) : n.manualOnly;
+      const nextFlags = resolveNextExecutionFlags(n, {
+        manualOnly: body.manualOnly,
+        runOnce: body.runOnce,
+      });
       return {
         ...n,
         ...(nextPauseAfter ? { pauseAfter: true } : { pauseAfter: undefined }),
-        ...(nextManualOnly ? { manualOnly: true } : { manualOnly: undefined }),
+        ...(nextFlags.manualOnly ? { manualOnly: true } : { manualOnly: undefined }),
+        ...(nextFlags.runOnce ? { runOnce: true } : { runOnce: undefined }),
       };
     });
 
@@ -2187,6 +2297,59 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   });
 
   // Execution API
+  app.post('/api/workflows/:id/nodes/:nodeId/quick-run', async (c) => {
+    const workflowId = c.req.param('id');
+    const parentNodeId = c.req.param('nodeId');
+    const doc = store.load(workflowId);
+    if (!doc) {
+      return c.json({ error: `Workflow not found: ${workflowId}` }, 404);
+    }
+    const parent = doc.nodes.find((n) => n.id === parentNodeId);
+    if (!parent) {
+      return c.json({ error: `Parent node not found: ${parentNodeId}` }, 404);
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      toolId?: string;
+      params?: Record<string, unknown>;
+      name?: string;
+    };
+    if (!body.toolId || typeof body.toolId !== 'string') {
+      return c.json({ error: 'toolId is required' }, 400);
+    }
+
+    const allTools = await registry.listTools();
+    const toolsById = new Map(allTools.map((t) => [t.manifest.id, t.manifest]));
+    const liveStates = engine.getWorkflowStates(doc.id);
+    const effectiveInputs = resolveWorkflowInputs(doc);
+    const parentContext = resolveNodeContext(
+      doc,
+      parent.id,
+      toolsById,
+      true,
+      liveStates,
+      effectiveInputs
+    );
+
+    const res = await startContextualQuickRun({
+      toolId: body.toolId,
+      params: body.params,
+      name: typeof body.name === 'string' ? body.name : undefined,
+      baseContext: parentContext,
+      inputs: effectiveInputs,
+      origin: {
+        workflowId: doc.id,
+        workflowName: doc.name,
+        parentNodeId: parent.id,
+        parentNodeTitle: liveStates[parent.id]?.resolvedTitle || parent.resolvedTitle || parent.title,
+      },
+    });
+    if ('error' in res) {
+      return c.json({ error: res.error }, res.status);
+    }
+    return c.json({ toolRun: res.toolRun }, 201);
+  });
+
   app.post('/api/workflows/:id/nodes/:nodeId/run', (c) => {
     const workflowId = c.req.param('id');
     const nodeId = c.req.param('nodeId');
@@ -2642,6 +2805,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       params?: Record<string, unknown>;
       pauseAfter?: boolean;
       manualOnly?: boolean;
+      runOnce?: boolean;
       autoRun?: boolean;
     };
 
@@ -2685,6 +2849,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       undefined,
       effectiveInputs
     );
+    const flags = resolveNextExecutionFlags({}, { manualOnly: body.manualOnly, runOnce: body.runOnce });
     const newNode: WorkflowNode = {
       id: createId('n'),
       parentId: parent.id,
@@ -2693,7 +2858,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       title,
       params,
       ...(body.pauseAfter ? { pauseAfter: true } : {}),
-      ...(body.manualOnly ? { manualOnly: true } : {}),
+      ...(flags.manualOnly ? { manualOnly: true } : {}),
+      ...(flags.runOnce ? { runOnce: true } : {}),
       createdAt: new Date().toISOString(),
     };
 
@@ -2737,6 +2903,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       params?: Record<string, unknown>;
       pauseAfter?: boolean;
       manualOnly?: boolean;
+      runOnce?: boolean;
       supervisor?: Partial<SupervisorConfig> | null;
       startSupervisor?: boolean;
       autoRun?: boolean;
@@ -2771,8 +2938,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
 
     const nextPauseAfter =
       body.pauseAfter !== undefined ? Boolean(body.pauseAfter) : target.pauseAfter;
-    const nextManualOnly =
-      body.manualOnly !== undefined ? Boolean(body.manualOnly) : target.manualOnly;
+    const nextFlags = resolveNextExecutionFlags(target, {
+      manualOnly: body.manualOnly,
+      runOnce: body.runOnce,
+    });
     const hasSupervisorUpdate = body.supervisor !== undefined;
     const nextSupervisor = hasSupervisorUpdate
       ? body.supervisor && body.supervisor.enabled !== false
@@ -2791,7 +2960,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
             title: nextTitle,
             params: nextParams,
             ...(nextPauseAfter ? { pauseAfter: true } : { pauseAfter: undefined }),
-            ...(nextManualOnly ? { manualOnly: true } : { manualOnly: undefined }),
+            ...(nextFlags.manualOnly ? { manualOnly: true } : { manualOnly: undefined }),
+            ...(nextFlags.runOnce ? { runOnce: true } : { runOnce: undefined }),
             ...(nextSupervisor ? { supervisor: nextSupervisor } : { supervisor: undefined }),
           }
         : n
@@ -2900,6 +3070,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     const body = (await c.req.json().catch(() => ({}))) as {
       nodeIds?: unknown;
       manualOnly?: boolean;
+      runOnce?: boolean;
       pauseAfter?: boolean;
     };
     const rawIds = Array.isArray(body.nodeIds)
@@ -2914,12 +3085,15 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       if (n.kind !== 'tool' || !targetIds.has(n.id)) return n;
       const nextPauseAfter =
         body.pauseAfter !== undefined ? Boolean(body.pauseAfter) : n.pauseAfter;
-      const nextManualOnly =
-        body.manualOnly !== undefined ? Boolean(body.manualOnly) : n.manualOnly;
+      const nextFlags = resolveNextExecutionFlags(n, {
+        manualOnly: body.manualOnly,
+        runOnce: body.runOnce,
+      });
       return {
         ...n,
         ...(nextPauseAfter ? { pauseAfter: true } : { pauseAfter: undefined }),
-        ...(nextManualOnly ? { manualOnly: true } : { manualOnly: undefined }),
+        ...(nextFlags.manualOnly ? { manualOnly: true } : { manualOnly: undefined }),
+        ...(nextFlags.runOnce ? { runOnce: true } : { runOnce: undefined }),
       };
     });
 
@@ -3473,6 +3647,65 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     return c.json({ ok: true, ...(startedSupervisor ? { supervisor: startedSupervisor } : {}) });
   });
 
+  app.post('/api/workflows/:id/runs/:runId/nodes/:nodeId/quick-run', async (c) => {
+    const workflowId = c.req.param('id');
+    const runId = c.req.param('runId');
+    const parentNodeId = c.req.param('nodeId');
+    const run = getOrLoadRun(workflowId, runId);
+    if (!run) {
+      return c.json({ error: `Run not found: ${runId}` }, 404);
+    }
+    const doc = getRunDoc(run);
+    if (!doc) {
+      return c.json({ error: `Workflow not found: ${workflowId}` }, 404);
+    }
+    const parent = doc.nodes.find((n) => n.id === parentNodeId);
+    if (!parent) {
+      return c.json({ error: `Parent node not found: ${parentNodeId}` }, 404);
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      toolId?: string;
+      params?: Record<string, unknown>;
+      name?: string;
+    };
+    if (!body.toolId || typeof body.toolId !== 'string') {
+      return c.json({ error: 'toolId is required' }, 400);
+    }
+
+    const allTools = await registry.listTools();
+    const toolsById = new Map(allTools.map((t) => [t.manifest.id, t.manifest]));
+    const liveStates = { ...run.states, ...engine.getWorkflowStates(workflowId, run.id) };
+    const effectiveInputs = resolveWorkflowInputs(doc, run.inputs);
+    const parentContext = resolveNodeContext(
+      doc,
+      parent.id,
+      toolsById,
+      true,
+      liveStates,
+      effectiveInputs
+    );
+
+    const res = await startContextualQuickRun({
+      toolId: body.toolId,
+      params: body.params,
+      name: typeof body.name === 'string' ? body.name : undefined,
+      baseContext: parentContext,
+      inputs: effectiveInputs,
+      origin: {
+        workflowId,
+        workflowName: doc.name,
+        runId: run.id,
+        parentNodeId: parent.id,
+        parentNodeTitle: liveStates[parent.id]?.resolvedTitle || parent.resolvedTitle || parent.title,
+      },
+    });
+    if ('error' in res) {
+      return c.json({ error: res.error }, res.status);
+    }
+    return c.json({ toolRun: res.toolRun }, 201);
+  });
+
   app.post('/api/workflows/:id/runs/:runId/nodes/:nodeId/run', async (c) => {
     const workflowId = c.req.param('id');
     const runId = c.req.param('runId');
@@ -3923,6 +4156,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         resolvedTitle: st?.resolvedTitle,
         pauseAfter: Boolean(node.pauseAfter),
         manualOnly: Boolean(node.manualOnly),
+        runOnce: Boolean(node.runOnce && !node.manualOnly),
         ...(scopeSet
           ? {
               supervisorRole:

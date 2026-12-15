@@ -559,7 +559,8 @@ button {
 }
 
 .mind-node-pause,
-.mind-node-manual {
+.mind-node-manual,
+.mind-node-once {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -567,8 +568,266 @@ button {
   opacity: 0.72;
 }
 
-.mind-node-pause.is-active {
+.mind-node-pause.is-active,
+.mind-node-once.is-done {
+  opacity: 0.92;
+}
+
+/* Quick Actions Capsule (compact inline trigger on parent node for folded manual branches) */
+.mind-node-quick-capsule {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  height: 22px;
+  padding: 0 7px 0 5px;
+  margin-left: 2px;
+  border-radius: 999px;
+  border: 1px solid rgba(24, 24, 24, 0.08);
+  background: rgba(24, 24, 24, 0.045);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.mind-node-quick-capsule .reicon-box {
+  width: 14px;
+  height: 14px;
+}
+
+.mind-node-quick-capsule .reicon {
+  width: 13px;
+  height: 13px;
+}
+
+.mind-node-quick-capsule:hover {
+  background: rgba(0, 113, 227, 0.1);
+  border-color: rgba(0, 113, 227, 0.28);
+  color: var(--accent);
+}
+
+.mind-node-quick-capsule.is-expanded,
+.mind-node-quick-capsule.is-active {
+  background: rgba(0, 113, 227, 0.08);
+  border-color: rgba(0, 113, 227, 0.36);
+  color: var(--accent);
+}
+
+.mind-node-quick-capsule.is-failed {
+  border-color: rgba(215, 0, 21, 0.32);
+}
+
+.mind-node.is-root .mind-node-quick-capsule {
+  background: rgba(255, 255, 255, 0.14);
+  border-color: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+}
+
+.mind-node.is-root .mind-node-quick-capsule:hover,
+.mind-node.is-root .mind-node-quick-capsule.is-expanded,
+.mind-node.is-root .mind-node-quick-capsule.is-active {
+  background: rgba(255, 255, 255, 0.24);
+  border-color: rgba(255, 255, 255, 0.42);
+}
+
+.mind-node-quick-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  margin-right: 2px;
+  flex-shrink: 0;
+}
+
+.mind-node-quick-dot.running {
+  background: var(--accent);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.mind-node-quick-dot.waiting {
+  background: var(--bg-canvas);
+  border: 1.5px solid var(--accent);
+}
+
+.mind-node-quick-dot.ready {
+  background: var(--success);
+}
+
+.mind-node-quick-dot.failed {
+  background: var(--danger);
+}
+
+.mind-node-quick-count {
+  line-height: 1;
+}
+
+/* Plan A: Satellite Quick-Actions Strip (24px compact chips with dashed stem, mirroring root-inputs-anchor) */
+.mind-node-satellites {
+  position: absolute;
+  bottom: 100%;
+  left: 0;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  pointer-events: auto;
+}
+
+.mind-node-satellites.is-vertical {
+  bottom: auto;
+  left: 100%;
+  top: 50%;
+  transform: translateY(-50%);
+  flex-direction: row;
+  align-items: center;
+}
+
+.mind-node-satellite-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.mind-node-satellite-stem {
+  width: 1.5px;
+  height: 12px;
+  margin-left: 20px;
+  border-left: 1.5px dashed #c7c7cc;
+  flex-shrink: 0;
+  transition: border-color 140ms ease;
+}
+
+.mind-node-satellites.is-vertical .mind-node-satellite-stem {
+  width: 12px;
+  height: 1.5px;
+  margin-left: 0;
+  border-left: none;
+  border-top: 1.5px dashed #c7c7cc;
+}
+
+.mind-node-satellites.is-active .mind-node-satellite-stem,
+.mind-node-satellites:hover .mind-node-satellite-stem {
+  border-color: rgba(0, 113, 227, 0.55);
+}
+
+.mind-node-satellite-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 8px;
+  background: #fafafa;
+  border: 1px dashed rgba(24, 24, 24, 0.16);
+  color: #4a4a4f;
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color 130ms ease,
+    border-color 130ms ease,
+    color 130ms ease,
+    opacity 130ms ease;
+}
+
+.mind-node-satellite-chip:hover {
+  background: var(--bg-canvas);
+  border-style: solid;
+  border-color: rgba(0, 113, 227, 0.45);
+  color: var(--accent);
+}
+
+.mind-node-satellite-chip.is-active {
+  background: rgba(0, 113, 227, 0.06);
+  border-style: solid;
+  border-color: rgba(0, 113, 227, 0.4);
+  color: var(--accent);
+}
+
+.mind-node-satellite-chip.is-failed {
+  border-style: solid;
+  border-color: rgba(215, 0, 21, 0.35);
+}
+
+.mind-node-satellite-chip.is-more {
+  padding: 0 7px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.mind-node-satellite-chip.is-more.is-icon-only {
+  width: 24px;
+  padding: 0;
+  opacity: 0.72;
+}
+
+.mind-node-satellite-chip.is-more.is-icon-only:hover {
   opacity: 1;
+}
+
+.mind-node-satellite-chip.is-more .reicon-box {
+  width: 14px;
+  height: 14px;
+}
+
+.mind-node-satellite-chip.is-more .reicon {
+  width: 13px;
+  height: 13px;
+}
+
+.mind-node-satellite-title {
+  max-width: 124px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mind-node-satellite-meta {
+  max-width: 72px;
+  font-size: 11px;
+  font-weight: 400;
+  color: #8e8e93;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.mind-node-satellite-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.mind-node-satellite-dot.running {
+  background: var(--accent);
+  animation: pulse 1.2s ease-in-out infinite;
+}
+
+.mind-node-satellite-dot.waiting {
+  background: var(--bg-canvas);
+  border: 1.5px solid var(--accent);
+}
+
+.mind-node-satellite-dot.ready,
+.mind-node-satellite-dot.success {
+  background: var(--success);
+}
+
+.mind-node-satellite-dot.failed {
+  background: var(--danger);
+}
+
+.mind-node-satellite-dot.stopped {
+  background: var(--text-secondary);
 }
 
 .mind-node.is-manual-subtree {
@@ -890,6 +1149,17 @@ button {
 .mind-node.is-selected:not(.is-multi-selected) .mind-node-actions {
   opacity: 1;
   pointer-events: auto;
+  transform: translateY(0);
+}
+
+/* When Plan A satellite strip sits above the node in horizontal layout, reveal hover actions cleanly below */
+.mind-node.has-satellites:not(.is-vertical) .mind-node-actions {
+  top: calc(100% + 4px);
+  transform: translateY(-4px);
+}
+
+.mind-node.has-satellites:not(.is-vertical):not(.is-multi-selected):hover .mind-node-actions,
+.mind-node.has-satellites:not(.is-vertical).is-selected:not(.is-multi-selected) .mind-node-actions {
   transform: translateY(0);
 }
 
@@ -1349,6 +1619,13 @@ button {
   text-overflow: ellipsis;
 }
 
+.node-picker-item-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
 .node-picker-item-category {
   flex-shrink: 0;
   max-width: 72px;
@@ -1360,8 +1637,201 @@ button {
   text-overflow: ellipsis;
 }
 
+.node-picker-quick-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease, background-color 120ms ease;
+}
+
+.node-picker-item:hover .node-picker-quick-btn,
+.node-picker-item.is-focused .node-picker-quick-btn {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.node-picker-quick-btn:hover {
+  background: rgba(0, 113, 227, 0.1);
+}
+
 .node-picker-item.is-focused .node-picker-item-category {
   color: var(--text-secondary);
+}
+
+/* Quick Actions Popover (floating surface for folded manual actions) */
+.quick-actions-popover {
+  position: fixed;
+  z-index: 60;
+  width: 304px;
+  max-height: 360px;
+  display: flex;
+  flex-direction: column;
+  padding: 6px;
+  border-radius: 12px;
+  background: var(--bg-canvas);
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.1), 0 2px 6px rgba(0, 0, 0, 0.04);
+  user-select: none;
+}
+
+.quick-actions-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 28px;
+  padding: 2px 4px 6px 6px;
+}
+
+.quick-actions-header-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.quick-actions-header-text {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.quick-actions-header-count {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.quick-actions-header-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.quick-actions-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  overflow-y: auto;
+  max-height: 256px;
+}
+
+.quick-action-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 6px;
+  border-radius: 8px;
+  cursor: pointer;
+  transition: background-color 110ms ease;
+}
+
+.quick-action-row:hover,
+.quick-action-row.is-focused {
+  background: var(--bg-hover);
+}
+
+.quick-action-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.quick-action-text {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.quick-action-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.quick-action-row.is-focused .quick-action-title,
+.quick-action-row.is-active .quick-action-title {
+  color: var(--accent);
+}
+
+.quick-action-meta {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 1;
+  min-width: 0;
+}
+
+.quick-action-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.quick-action-row-actions {
+  display: none;
+  align-items: center;
+  gap: 2px;
+}
+
+.quick-action-row:hover .quick-action-row-actions,
+.quick-action-row.is-focused .quick-action-row-actions {
+  display: inline-flex;
+}
+
+.quick-actions-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  margin-top: 6px;
+  padding-top: 4px;
+}
+
+.quick-actions-footer-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  flex: 1;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.quick-actions-footer-btn:hover {
+  background: var(--bg-surface);
+  color: var(--text-primary);
 }
 
 .node-picker-mark {
@@ -1909,6 +2379,46 @@ button {
   min-height: 28px;
   cursor: pointer;
   user-select: none;
+}
+
+.toggle-row.policy-row {
+  cursor: default;
+}
+
+.segmented-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  flex-shrink: 0;
+}
+
+.segmented-option {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 24px;
+  padding: 0 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  transition:
+    background-color 120ms ease,
+    color 120ms ease,
+    box-shadow 120ms ease;
+}
+
+.segmented-option:hover {
+  color: var(--text-primary);
+}
+
+.segmented-option.is-active {
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
 }
 
 .toggle-label {

@@ -14,6 +14,7 @@ import { Icon } from './Icon';
 
 type MenuItem =
   | { kind: 'add-child'; id: string }
+  | { kind: 'quick-run'; id: string }
   | { kind: 'toggle-collapse'; id: string }
   | { kind: 'rename-workflow'; id: string }
   | { kind: 'edit-memo'; id: string }
@@ -29,6 +30,7 @@ type MenuItem =
   | { kind: 'stop'; id: string }
   | { kind: 'run'; id: string }
   | { kind: 'toggle-pause'; id: string }
+  | { kind: 'toggle-once'; id: string }
   | { kind: 'toggle-manual'; id: string }
   | { kind: 'copy'; id: string }
   | { kind: 'cut'; id: string }
@@ -50,8 +52,10 @@ export interface ContextMenuProps {
   isMultiSelect?: boolean;
   multiSelectToolCount?: number;
   multiSelectAllManual?: boolean;
+  multiSelectAllRunOnce?: boolean;
   isRunMode?: boolean;
   onAddChild?: (node: WorkflowNode) => void;
+  onQuickRunChild?: (node: WorkflowNode) => void;
   onToggleCollapse?: (nodeId: string) => void;
   onRenameWorkflow?: () => void;
   onOpenMemo?: () => void;
@@ -67,6 +71,7 @@ export interface ContextMenuProps {
   onContinueNode?: (nodeId: string) => void;
   onStopNode: (nodeId: string) => void;
   onTogglePauseAfter?: (node: WorkflowNode) => void;
+  onToggleRunOnce?: (node?: WorkflowNode) => void;
   onToggleManualOnly?: (node?: WorkflowNode) => void;
   onOpenExternal?: (url: string) => void;
   onCopyNodes?: () => void;
@@ -92,8 +97,10 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   isMultiSelect = false,
   multiSelectToolCount = 0,
   multiSelectAllManual = false,
+  multiSelectAllRunOnce = false,
   isRunMode = false,
   onAddChild,
+  onQuickRunChild,
   onToggleCollapse,
   onRenameWorkflow,
   onOpenMemo,
@@ -109,6 +116,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
   onContinueNode,
   onStopNode,
   onTogglePauseAfter,
+  onToggleRunOnce,
   onToggleManualOnly,
   onOpenExternal,
   onCopyNodes,
@@ -130,6 +138,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         if (isRunMode && onStartScopedRun) {
           list.push({ kind: 'start-scoped-run', id: 'start-scoped-run' });
         }
+        if (onToggleRunOnce) list.push({ kind: 'toggle-once', id: 'toggle-once' });
         if (onToggleManualOnly) list.push({ kind: 'toggle-manual', id: 'toggle-manual' });
         if (onCopyNodes) list.push({ kind: 'copy', id: 'copy' });
         if (onCutNodes) list.push({ kind: 'cut', id: 'cut' });
@@ -140,6 +149,9 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
 
     if (onAddChild) {
       list.push({ kind: 'add-child', id: 'add-child' });
+    }
+    if (onQuickRunChild) {
+      list.push({ kind: 'quick-run', id: 'quick-run' });
     }
     if (hasChildren && onToggleCollapse) {
       list.push({ kind: 'toggle-collapse', id: 'toggle-collapse' });
@@ -175,6 +187,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     if (onAttachSupervisor) list.push({ kind: 'attach-supervisor', id: 'attach-supervisor' });
     if (!isRunning && onSuperviseScope) list.push({ kind: 'supervise-scope', id: 'supervise-scope' });
     if (onTogglePauseAfter) list.push({ kind: 'toggle-pause', id: 'toggle-pause' });
+    if (onToggleRunOnce) list.push({ kind: 'toggle-once', id: 'toggle-once' });
     if (onToggleManualOnly) list.push({ kind: 'toggle-manual', id: 'toggle-manual' });
     if (onCopyNodes) list.push({ kind: 'copy', id: 'copy' });
     if (onCutNodes) list.push({ kind: 'cut', id: 'cut' });
@@ -193,6 +206,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     canPaste,
     isRunning,
     onAddChild,
+    onQuickRunChild,
     onToggleCollapse,
     onRenameWorkflow,
     onOpenMemo,
@@ -206,6 +220,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
     onOpenExternal,
     onEditNode,
     onTogglePauseAfter,
+    onToggleRunOnce,
     onToggleManualOnly,
     onCopyNodes,
     onCutNodes,
@@ -246,6 +261,10 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         case 'add-child':
           onClose();
           onAddChild?.(targetNode);
+          break;
+        case 'quick-run':
+          onClose();
+          onQuickRunChild?.(targetNode);
           break;
         case 'toggle-collapse':
           onToggleCollapse?.(targetNode.id);
@@ -313,6 +332,10 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
           onTogglePauseAfter?.(targetNode);
           onClose();
           break;
+        case 'toggle-once':
+          onToggleRunOnce?.(isMultiSelect ? undefined : targetNode);
+          onClose();
+          break;
         case 'toggle-manual':
           onToggleManualOnly?.(isMultiSelect ? undefined : targetNode);
           onClose();
@@ -346,6 +369,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       isMultiSelect,
       onClose,
       onAddChild,
+      onQuickRunChild,
       onToggleCollapse,
       onRenameWorkflow,
       onOpenMemo,
@@ -360,6 +384,7 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
       onStopNode,
       onRunNode,
       onTogglePauseAfter,
+      onToggleRunOnce,
       onToggleManualOnly,
       onCopyNodes,
       onCutNodes,
@@ -432,7 +457,9 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         const isFocused = focusedIndex === idx;
         const showSpacer =
           (!isMultiSelect &&
-            ((items[idx - 1]?.kind === 'add-child' && item.kind !== 'toggle-collapse') ||
+            (((items[idx - 1]?.kind === 'add-child' || items[idx - 1]?.kind === 'quick-run') &&
+              item.kind !== 'quick-run' &&
+              item.kind !== 'toggle-collapse') ||
               items[idx - 1]?.kind === 'toggle-collapse')) ||
           (isMultiSelect &&
             (items[idx - 1]?.kind === 'run-scope' ||
@@ -444,7 +471,9 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         const iconName =
           item.kind === 'add-child'
             ? 'add'
-            : item.kind === 'toggle-collapse'
+            : item.kind === 'quick-run'
+              ? 'bolt'
+              : item.kind === 'toggle-collapse'
               ? isCollapsed
                 ? 'chevron-right'
                 : 'minus'
@@ -474,8 +503,10 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                               ? 'play'
                               : item.kind === 'toggle-pause'
                                 ? 'pause'
-                                : item.kind === 'toggle-manual'
-                                  ? 'hand'
+                                : item.kind === 'toggle-once'
+                                  ? 'repeat-once'
+                                  : item.kind === 'toggle-manual'
+                                    ? 'hand'
                                   : item.kind === 'copy'
                                     ? 'copy'
                                     : item.kind === 'cut'
@@ -487,7 +518,9 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
         const label =
           item.kind === 'add-child'
             ? '添加子节点'
-            : item.kind === 'toggle-collapse'
+            : item.kind === 'quick-run'
+              ? '快捷运行…'
+              : item.kind === 'toggle-collapse'
               ? isCollapsed
                 ? collapsedCount > 0
                   ? `展开子节点 (${collapsedCount})`
@@ -537,7 +570,15 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({
                                 ? targetNode.pauseAfter
                                   ? '取消暂停点'
                                   : '执行后暂停'
-                                : item.kind === 'toggle-manual'
+                                : item.kind === 'toggle-once'
+                                  ? isMultiSelect
+                                    ? multiSelectAllRunOnce
+                                      ? '恢复自动执行'
+                                      : '设为仅一次'
+                                    : targetNode.runOnce && !targetNode.manualOnly
+                                      ? '恢复自动执行'
+                                      : '设为仅一次'
+                                  : item.kind === 'toggle-manual'
                                   ? isMultiSelect
                                     ? multiSelectAllManual
                                       ? '恢复自动执行'

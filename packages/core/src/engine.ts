@@ -1687,9 +1687,12 @@ export class ExecutionEngine extends EventEmitter {
       await Promise.all(
         children.map(async (child) => {
           const existing = this.getNodeState(doc.id, child.id, options.runId);
+          const alreadyCompleted =
+            existing?.status === 'success' || existing?.status === 'ready';
           if (
-            options.reuseCompletedSet?.has(child.id) &&
-            (existing?.status === 'success' || existing?.status === 'ready')
+            alreadyCompleted &&
+            (options.reuseCompletedSet?.has(child.id) ||
+              (Boolean(child.runOnce) && !child.manualOnly))
           ) {
             await runSubtree(child.id);
             return;

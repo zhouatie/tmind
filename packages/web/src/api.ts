@@ -286,6 +286,7 @@ export const api = {
       params?: Record<string, unknown>;
       pauseAfter?: boolean;
       manualOnly?: boolean;
+      runOnce?: boolean;
       autoRun?: boolean;
     }
   ): Promise<{ workflow: WorkflowDocument; node: WorkflowNode }> {
@@ -302,6 +303,7 @@ export const api = {
       params?: Record<string, unknown>;
       pauseAfter?: boolean;
       manualOnly?: boolean;
+      runOnce?: boolean;
       supervisor?: Partial<SupervisorConfig> | null;
       autoRun?: boolean;
     }
@@ -319,6 +321,7 @@ export const api = {
     payload: {
       nodeIds: string[];
       manualOnly?: boolean;
+      runOnce?: boolean;
       pauseAfter?: boolean;
     }
   ): Promise<{ workflow: WorkflowDocument }> {
@@ -367,6 +370,7 @@ export const api = {
         params: Record<string, unknown>;
         pauseAfter?: boolean;
         manualOnly?: boolean;
+        runOnce?: boolean;
       }>;
     }
   ): Promise<{
@@ -378,6 +382,23 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     });
+  },
+  quickRunNode(
+    workflowId: string,
+    parentNodeId: string,
+    payload: {
+      toolId: string;
+      params?: Record<string, unknown>;
+      name?: string;
+    }
+  ): Promise<{ toolRun: ToolRun }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/nodes/${encodeURIComponent(parentNodeId)}/quick-run`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
   },
   runNode(workflowId: string, nodeId: string): Promise<{ ok: boolean }> {
     return request(
@@ -619,6 +640,7 @@ export const api = {
       params?: Record<string, unknown>;
       pauseAfter?: boolean;
       manualOnly?: boolean;
+      runOnce?: boolean;
       autoRun?: boolean;
     }
   ): Promise<{ run: WorkflowRun; node: WorkflowNode }> {
@@ -639,6 +661,7 @@ export const api = {
       params?: Record<string, unknown>;
       pauseAfter?: boolean;
       manualOnly?: boolean;
+      runOnce?: boolean;
       supervisor?: Partial<SupervisorConfig> | null;
       startSupervisor?: boolean;
       autoRun?: boolean;
@@ -663,6 +686,7 @@ export const api = {
     payload: {
       nodeIds: string[];
       manualOnly?: boolean;
+      runOnce?: boolean;
       pauseAfter?: boolean;
     }
   ): Promise<{ run: WorkflowRun }> {
@@ -720,6 +744,7 @@ export const api = {
         params: Record<string, unknown>;
         pauseAfter?: boolean;
         manualOnly?: boolean;
+        runOnce?: boolean;
       }>;
     }
   ): Promise<{
@@ -794,6 +819,24 @@ export const api = {
   ): Promise<{ ok: boolean; supervisor?: SupervisorRuntimeState }> {
     return request(
       `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/run`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+  quickRunRunNode(
+    workflowId: string,
+    runId: string,
+    parentNodeId: string,
+    payload: {
+      toolId: string;
+      params?: Record<string, unknown>;
+      name?: string;
+    }
+  ): Promise<{ toolRun: ToolRun }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(parentNodeId)}/quick-run`,
       {
         method: 'POST',
         body: JSON.stringify(payload),

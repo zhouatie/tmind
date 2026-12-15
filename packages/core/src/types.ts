@@ -160,6 +160,7 @@ export interface WorkflowNode {
   params: Record<string, unknown>;
   pauseAfter?: boolean;
   manualOnly?: boolean;
+  runOnce?: boolean;
   supervisor?: SupervisorConfig;
   resolvedTitle?: string;
   resolvedContext?: Record<string, string>;
@@ -479,6 +480,14 @@ export interface GlobalRunItem {
   archivedAt?: string;
 }
 
+export interface ToolRunOrigin {
+  workflowId: string;
+  workflowName?: string;
+  runId?: string;
+  parentNodeId: string;
+  parentNodeTitle?: string;
+}
+
 export interface ToolRun {
   version: 1;
   id: string;
@@ -488,6 +497,9 @@ export interface ToolRun {
   name: string;
   cwd?: string;
   params: Record<string, unknown>;
+  baseContext?: Record<string, string>;
+  inputs?: Record<string, unknown>;
+  origin?: ToolRunOrigin;
   status: RunStatus;
   createdAt: string;
   updatedAt: string;
@@ -504,6 +516,7 @@ export interface ToolRunSummary {
   toolIcon?: string;
   name: string;
   cwd?: string;
+  origin?: ToolRunOrigin;
   status: RunStatus;
   cleanableCount?: number;
   createdAt: string;
