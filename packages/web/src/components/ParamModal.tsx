@@ -647,7 +647,7 @@ export const ParamModal: React.FC<ParamModalProps> = ({
                       role="radio"
                       aria-checked={executionPolicy === 'manual'}
                       className={`segmented-option ${executionPolicy === 'manual' ? 'is-active' : ''}`}
-                      title="不参与自动流水线，收拢为父节点的快捷操作"
+                      title="不参与自动流水线，仅在手动点击时执行"
                       onClick={() => setExecutionPolicy('manual')}
                     >
                       仅手动

@@ -35,147 +35,180 @@ const noopCallbacks = {
   onEditInputs: () => {},
   onStartRun: () => {},
   onToggleCollapse: () => {},
-  onOpenQuickActions: () => {},
 };
+
+function getNodeBounds(flowNode) {
+  const originX = flowNode.origin?.[0] ?? 0;
+  const originY = flowNode.origin?.[1] ?? 0;
+  const width = flowNode.data.estimatedWidth;
+  const height = flowNode.data.estimatedHeight;
+  const left = flowNode.position.x - width * originX;
+  const top = flowNode.position.y - height * originY;
+  return { left, right: left + width, top, bottom: top + height };
+}
+
+function assertNoNodeOverlap(flowNodes, label) {
+  for (let i = 0; i < flowNodes.length; i++) {
+    for (let j = i + 1; j < flowNodes.length; j++) {
+      const a = flowNodes[i];
+      const b = flowNodes[j];
+      const ba = getNodeBounds(a);
+      const bb = getNodeBounds(b);
+      const overlapsX = ba.left < bb.right && bb.left < ba.right;
+      const overlapsY = ba.top < bb.bottom && bb.top < ba.bottom;
+      assert.ok(
+        !(overlapsX && overlapsY),
+        `${label}: nodes ${a.id} (${JSON.stringify(ba)}) and ${b.id} (${JSON.stringify(bb)}) overlap`
+      );
+    }
+  }
+}
 
 function makeMixedPipeline() {
   return {
     version: 1,
-    id: 'wf_quick',
+    id: 'wf_manual_tree',
     name: 'Mixed Pipeline',
     updatedAt: '2026-12-15T00:00:00.000Z',
     nodes: [
       { id: 'root', parentId: null, kind: 'root', title: 'Root', params: {}, createdAt: '' },
       { id: 'raven', parentId: 'root', kind: 'tool', toolId: 'raven', title: 'Raven 工作区', params: {}, runOnce: true, createdAt: '' },
-      // Manual leaf 1
-      { id: 'add_repo', parentId: 'raven', kind: 'tool', toolId: 'repo', title: '添加仓库', params: {}, manualOnly: true, createdAt: '' },
-      // Manual chain: dir -> [deploy, rn_start]
       { id: 'dir_app', parentId: 'raven', kind: 'tool', toolId: 'dir', title: '项目目录: rn-note-publish', params: { path: 'rn-note-publish' }, manualOnly: true, createdAt: '' },
-      { id: 'deploy', parentId: 'dir_app', kind: 'tool', toolId: 'deploy', title: 'Febase 预发部署', params: {}, createdAt: '' },
       { id: 'rn_start', parentId: 'dir_app', kind: 'tool', toolId: 'rn', title: 'RN 启动', params: {}, createdAt: '' },
-      // Main auto branch
+      { id: 'git_commit', parentId: 'dir_app', kind: 'tool', toolId: 'git', title: 'Git 自动提交', params: {}, createdAt: '' },
+      { id: 'git_push', parentId: 'git_commit', kind: 'tool', toolId: 'push', title: 'Git 推送远程', params: {}, createdAt: '' },
+      { id: 'deploy', parentId: 'dir_app', kind: 'tool', toolId: 'deploy', title: 'Febase 预发部署', params: {}, createdAt: '' },
+      { id: 'bugbash', parentId: 'raven', kind: 'tool', toolId: 'doc', title: '创建 Bugbash 文档', params: {}, manualOnly: true, createdAt: '' },
       { id: 't3', parentId: 'raven', kind: 'tool', toolId: 't3', title: 'T3 对话会话', params: {}, createdAt: '' },
-      { id: 'mara', parentId: 't3', kind: 'tool', toolId: 'mara', title: 'Mara 测试', params: {}, createdAt: '' },
+      { id: 'mara', parentId: 't3', kind: 'tool', toolId: 'mara', title: 'Mara 自动化测试', params: {}, createdAt: '' },
+      { id: 'sync_om', parentId: 'raven', kind: 'tool', toolId: 'sync', title: '同步测试用例到 Overmind', params: {}, manualOnly: true, createdAt: '' },
     ],
   };
 }
 
-test('collectQuickActionsForParent flattens leaves and compresses manual chains with context labels', async () => {
-  const qa = await loadModule('src/quick-actions.ts');
-  const doc = makeMixedPipeline();
-  const toolsById = new Map([
-    ['dir', { id: 'dir', name: '项目目录', category: 'Dir', mode: 'oneshot', command: 'true', titleTemplate: '项目目录: {{params.path}}' }],
-    ['deploy', { id: 'deploy', name: 'Febase 预发部署', category: 'Deploy', mode: 'oneshot', command: 'true' }],
-    ['rn', { id: 'rn', name: 'RN 启动', category: 'Dev', mode: 'daemon', command: 'true' }],
-    ['repo', { id: 'repo', name: '添加仓库', category: 'Git', mode: 'oneshot', command: 'true' }],
-  ]);
-
-  const entries = qa.collectQuickActionsForParent(doc, 'raven', toolsById, {
-    deploy: { status: 'running' },
-  });
-
-  assert.equal(entries.length, 3);
-  assert.deepEqual(
-    entries.map((e) => e.id),
-    ['add_repo', 'deploy', 'rn_start']
-  );
-  assert.equal(entries[0].contextLabel, undefined);
-  assert.deepEqual(entries[0].chainNodeIds, ['add_repo']);
-
-  assert.equal(entries[1].title, 'Febase 预发部署');
-  assert.equal(entries[1].contextLabel, 'rn-note-publish');
-  assert.deepEqual(entries[1].chainNodeIds, ['dir_app', 'deploy']);
-  assert.equal(entries[1].status, 'running');
-
-  assert.equal(entries[2].title, 'RN 启动');
-  assert.equal(entries[2].contextLabel, 'rn-note-publish');
-  assert.deepEqual(entries[2].chainNodeIds, ['dir_app', 'rn_start']);
-
-  const summary = qa.summarizeQuickActionsForParent(doc, 'raven', toolsById, {
-    deploy: { status: 'running' },
-  });
-  assert.equal(summary.actionCount, 3);
-  assert.equal(summary.totalNodeCount, 4);
-  assert.equal(summary.status, 'running');
-
-  assert.equal(qa.findManualAnchorParentId(doc, 'deploy'), 'raven');
-  assert.equal(qa.findManualAnchorParentId(doc, 'add_repo'), 'raven');
-  assert.equal(qa.findManualAnchorParentId(doc, 't3'), null);
-});
-
-test('selectVisibleQuickActions prioritizes active/failed actions into top 3 slots while preserving order', async () => {
-  const qa = await loadModule('src/quick-actions.ts');
-  const entries = [
-    { id: 'a', title: 'A', status: 'idle' },
-    { id: 'b', title: 'B', status: 'idle' },
-    { id: 'c', title: 'C', status: 'idle' },
-    { id: 'd', title: 'D', status: 'running' },
-    { id: 'e', title: 'E', status: 'failed' },
-  ];
-  const { visible, overflowCount } = qa.selectVisibleQuickActions(entries, 3);
-  assert.deepEqual(
-    visible.map((e) => e.id),
-    ['a', 'd', 'e']
-  );
-  assert.equal(overflowCount, 2);
-});
-
-test('buildMindmapGraph folds manual branches into Plan A satellites with collision-free spacing and respects per-parent expansion', async () => {
+test('vertical layout keeps auto trunk dead-straight and places manual subtrees in compact right side-rail without overlap', async () => {
   const layout = await loadModule('src/layout.ts');
   const doc = makeMixedPipeline();
   const states = {
     deploy: { status: 'running' },
   };
 
-  for (const direction of ['horizontal', 'vertical']) {
-    const foldedGraph = layout.buildMindmapGraph(doc, new Map(), states, noopCallbacks, {
-      direction,
-      showManualBranches: false,
-    });
+  const graph = layout.buildMindmapGraph(doc, new Map(), states, noopCallbacks, {
+    direction: 'vertical',
+  });
 
-    assert.deepEqual(
-      foldedGraph.nodes.map((n) => n.id).sort(),
-      ['mara', 'raven', 'root', 't3']
-    );
+  assert.equal(graph.nodes.length, doc.nodes.length);
+  assertNoNodeOverlap(graph.nodes, 'vertical-side-rail');
 
-    const ravenNode = foldedGraph.nodes.find((n) => n.id === 'raven');
-    assert.equal(ravenNode.data.quickActionsCount, 3);
-    assert.equal(ravenNode.data.quickActionsStatus, 'running');
-    assert.equal(ravenNode.data.quickActionsExpanded, false);
-    assert.equal(ravenNode.data.quickActionsEntries.length, 3);
-    assert.equal(ravenNode.data.hasChildren, true);
-
-    if (direction === 'horizontal') {
-      // Single-child main trunk stays dead-straight horizontally
-      const t3Node = foldedGraph.nodes.find((n) => n.id === 't3');
-      assert.equal(ravenNode.position.y, t3Node.position.y);
-    }
-
-    // Expanding just 'raven' reveals manual branches on canvas while keeping capsule metadata
-    const expandedParentGraph = layout.buildMindmapGraph(doc, new Map(), states, noopCallbacks, {
-      direction,
-      showManualBranches: false,
-      expandedManualParentIds: new Set(['raven']),
-    });
-    assert.deepEqual(
-      expandedParentGraph.nodes.map((n) => n.id).sort(),
-      ['add_repo', 'deploy', 'dir_app', 'mara', 'raven', 'rn_start', 'root', 't3']
-    );
-    const ravenExpanded = expandedParentGraph.nodes.find((n) => n.id === 'raven');
-    assert.equal(ravenExpanded.data.quickActionsCount, 3);
-    assert.equal(ravenExpanded.data.quickActionsExpanded, true);
+  const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+  // Auto trunk stays dead-straight at x = 0
+  for (const autoId of ['root', 'raven', 't3', 'mara']) {
+    assert.equal(byId.get(autoId).position.x, 0, `auto trunk node ${autoId} should sit on x=0`);
+    assert.equal(byId.get(autoId).data.isManualSubtree, false);
+    assert.equal(byId.get(autoId).data.isSideRailManual, undefined);
   }
+  assert.equal(byId.get('raven').data.hasSideRailManualChildren, true);
+
+  // Manual side-rail nodes are compact (28px), left-aligned, and indented by depth
+  const dirApp = byId.get('dir_app');
+  const rnStart = byId.get('rn_start');
+  const gitCommit = byId.get('git_commit');
+  const gitPush = byId.get('git_push');
+  const bugbash = byId.get('bugbash');
+  const syncOm = byId.get('sync_om');
+
+  assert.equal(dirApp.data.isSideRailManual, true);
+  assert.equal(dirApp.data.estimatedHeight, 28);
+  assert.deepEqual(dirApp.origin, [0, 0]);
+  assert.equal(dirApp.position.x, bugbash.position.x);
+  assert.equal(dirApp.position.x, syncOm.position.x);
+  assert.equal(rnStart.position.x, dirApp.position.x + 20);
+  assert.equal(gitCommit.position.x, dirApp.position.x + 20);
+  assert.equal(gitPush.position.x, dirApp.position.x + 40);
+  assert.ok(dirApp.position.x > getNodeBounds(byId.get('raven')).right);
+
+  // Manual edges use custom orthogonal manualTree edge with dashed stroke
+  const rootManualEdge = graph.edges.find((e) => e.target === 'dir_app');
+  const nestedManualEdge = graph.edges.find((e) => e.target === 'git_push');
+  const autoEdge = graph.edges.find((e) => e.target === 't3');
+  assert.equal(rootManualEdge?.type, 'manualTree');
+  assert.equal(rootManualEdge?.sourceHandle, 'manual-out');
+  assert.equal(rootManualEdge?.targetHandle, 'manual-in');
+  assert.equal(nestedManualEdge?.type, 'manualTree');
+  assert.equal(nestedManualEdge?.sourceHandle, 'manual-child-out');
+  assert.equal(nestedManualEdge?.targetHandle, 'manual-in');
+  assert.equal(autoEdge?.type, 'default');
+  assert.equal(autoEdge?.style?.strokeDasharray, undefined);
+
+  // Collapsing a manual branch parent hides its descendants cleanly
+  const collapsed = layout.buildMindmapGraph(doc, new Map(), states, noopCallbacks, {
+    direction: 'vertical',
+    collapsedNodeIds: new Set(['dir_app']),
+  });
+  assertNoNodeOverlap(collapsed.nodes, 'vertical-side-rail-collapsed');
+  const collapsedIds = new Set(collapsed.nodes.map((n) => n.id));
+  assert.equal(collapsedIds.has('dir_app'), true);
+  assert.equal(collapsedIds.has('rn_start'), false);
+  assert.equal(collapsedIds.has('git_push'), false);
+  assert.equal(collapsed.nodes.find((n) => n.id === 'dir_app')?.data.collapsedCount, 4);
 });
 
-test('clipboard preserves runOnce flag across serialize and parse', async () => {
+test('vertical layout separates consecutive parents that both carry manual side-rail branches without overlap', async () => {
+  const layout = await loadModule('src/layout.ts');
+  const doc = makeMixedPipeline();
+  doc.nodes.push(
+    { id: 't3_m1', parentId: 't3', kind: 'tool', toolId: 'doc', title: 'T3 快捷动作 1', params: {}, manualOnly: true, createdAt: '' },
+    { id: 't3_m2', parentId: 't3', kind: 'tool', toolId: 'doc', title: 'T3 快捷动作 2', params: {}, manualOnly: true, createdAt: '' }
+  );
+
+  const graph = layout.buildMindmapGraph(doc, new Map(), {}, noopCallbacks, {
+    direction: 'vertical',
+  });
+  assertNoNodeOverlap(graph.nodes, 'vertical-multi-parent-side-rail');
+
+  const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+  assert.ok(
+    getNodeBounds(byId.get('t3_m1')).top >= getNodeBounds(byId.get('sync_om')).bottom + 12,
+    'second parent side-rail block should sit cleanly below the first parent side-rail block'
+  );
+});
+
+test('horizontal layout groups auto branches above compact manual branches without overlap', async () => {
+  const layout = await loadModule('src/layout.ts');
+  const doc = makeMixedPipeline();
+
+  const graph = layout.buildMindmapGraph(doc, new Map(), {}, noopCallbacks, {
+    direction: 'horizontal',
+  });
+  assert.equal(graph.nodes.length, doc.nodes.length);
+  assertNoNodeOverlap(graph.nodes, 'horizontal-grouped-manual');
+
+  const byId = new Map(graph.nodes.map((n) => [n.id, n]));
+  assert.equal(byId.get('dir_app').data.estimatedHeight, 28);
+  assert.equal(byId.get('t3').data.estimatedHeight, 34);
+  // Auto branch sits above manual branches under the same parent
+  assert.ok(
+    byId.get('t3').position.y < byId.get('dir_app').position.y,
+    'auto sibling should be grouped above manual siblings in horizontal layout'
+  );
+  assert.ok(
+    byId.get('t3').position.y < byId.get('bugbash').position.y,
+    'auto sibling should be grouped above manual siblings in horizontal layout'
+  );
+});
+
+test('clipboard preserves runOnce and manualOnly flags across serialize and parse', async () => {
   const clip = await loadModule('src/clipboard.ts');
   const doc = makeMixedPipeline();
-  const env = clip.buildClipboardEnvelope(doc, ['raven']);
+  const env = clip.buildClipboardEnvelope(doc, ['raven', 'bugbash']);
   assert.ok(env);
   const raw = clip.serializeClipboardEnvelope(env);
   const parsed = clip.parseClipboardEnvelope(raw);
   assert.ok(parsed);
   const ravenClip = parsed.nodes.find((n) => n.id === 'raven');
+  const manualClip = parsed.nodes.find((n) => n.id === 'bugbash');
   assert.equal(ravenClip?.runOnce, true);
   assert.equal(ravenClip?.manualOnly, undefined);
+  assert.equal(manualClip?.manualOnly, true);
+  assert.equal(manualClip?.runOnce, undefined);
 });

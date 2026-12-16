@@ -360,12 +360,12 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
               className={`node-action-btn ${isPromoted ? '' : 'accent'}`}
               title={
                 isPromoted
-                  ? '已转为快捷节点'
+                  ? '已转为手动节点'
                   : promoteTargetLabel
-                    ? `转为「${promoteTargetLabel}」下的快捷节点`
-                    : '转为快捷节点'
+                    ? `转为「${promoteTargetLabel}」下的手动节点`
+                    : '转为手动节点'
               }
-              aria-label={isPromoted ? '已转为快捷节点' : '转为快捷节点'}
+              aria-label={isPromoted ? '已转为手动节点' : '转为手动节点'}
               disabled={isPromoted}
               onClick={onPromoteToQuickNode}
             >

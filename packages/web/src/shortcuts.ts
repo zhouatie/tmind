@@ -43,7 +43,7 @@ export interface CanvasShortcutContext {
 const EDITABLE_SELECTOR =
   'input, textarea, select, [contenteditable="true"], [contenteditable=""]';
 const TOPBAR_OR_POPOVER_SELECTOR =
-  '.topbar, .dropdown-menu, [role="combobox"], .canvas-view-dock, .quick-actions-popover';
+  '.topbar, .dropdown-menu, [role="combobox"], .canvas-view-dock';
 const DRAWER_SELECTOR = '.output-drawer, .runs-sidebar';
 
 export const NEW_RUN_ARIA_KEYSHORTCUTS = 'Meta+Shift+Enter Control+Shift+Enter';

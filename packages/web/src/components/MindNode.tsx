@@ -1,7 +1,6 @@
 import React from 'react';
 import { Handle, Position, type NodeProps, type Node } from '@xyflow/react';
 import type { MindNodeData } from '../layout';
-import { selectVisibleQuickActions } from '../quick-actions';
 import {
   getCopyShortcutLabel,
   getNewRunShortcutLabel,
@@ -19,10 +18,6 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     isCollapsed = false,
     collapsedCount = 0,
     collapsedStatus,
-    quickActionsCount = 0,
-    quickActionsStatus,
-    quickActionsExpanded = false,
-    quickActionsEntries,
     layoutDirection,
     tool,
     runtime,
@@ -34,6 +29,8 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     anchoredSupervisorLive,
     isMultiSelected,
     isManualSubtree,
+    isSideRailManual = false,
+    hasSideRailManualChildren = false,
     isExcludedFromRun,
     paramHighlightRole,
     paramHighlightMode,
@@ -55,8 +52,6 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     onEditInputs,
     onStartRun,
     onToggleCollapse,
-    onOpenQuickActions,
-    onTriggerQuickAction,
     onSelectRoot,
     onHoverRootParam,
     onClickRootParam,
@@ -154,18 +149,10 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
     Boolean(node.runOnce) &&
     !node.manualOnly &&
     (status === 'success' || status === 'ready');
-  const hasActiveQuickActions =
-    quickActionsCount > 0 &&
-    (quickActionsStatus === 'running' ||
-      quickActionsStatus === 'waiting' ||
-      quickActionsStatus === 'ready');
-  const hasFailedQuickActions = quickActionsCount > 0 && quickActionsStatus === 'failed';
-  const showQuickActionsDot = hasActiveQuickActions || hasFailedQuickActions;
-  const hasFoldedSatellites =
-    !quickActionsExpanded && Boolean(quickActionsEntries && quickActionsEntries.length > 0);
-  const satellitePartition = hasFoldedSatellites
-    ? selectVisibleQuickActions(quickActionsEntries!)
-    : null;
+  const isManualProminent =
+    !isRoot &&
+    Boolean(isManualSubtree) &&
+    (status === 'running' || status === 'waiting' || status === 'ready' || status === 'failed');
 
   const hasNodeSupervisor = Boolean(node.supervisor?.enabled || anchoredSupervisor);
   const supervisorBadgeStatus = anchoredSupervisor?.status;
@@ -197,7 +184,7 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
 
   const nodePill = (
     <div
-      className={`mind-node ${isRoot ? 'is-root' : ''} ${isVertical ? 'is-vertical' : ''} ${hasDetail ? 'has-detail' : ''} ${isCollapsed ? 'is-collapsed' : ''} ${selected ? 'is-selected' : ''} ${isMultiSelected ? 'is-multi-selected' : ''} ${isWaiting ? 'is-waiting' : ''} ${isSupervisorActive ? 'is-supervisor-active' : ''} ${!isRoot && node.manualOnly ? 'is-manual-only' : ''} ${!isRoot && isManualSubtree ? 'is-manual-subtree' : ''} ${isRunOnceDone ? 'is-run-once-done' : ''} ${hasFoldedSatellites ? 'has-satellites' : ''} ${!isRoot && isExcludedFromRun ? 'is-excluded-from-run' : ''} ${paramRoleClass}`}
+      className={`mind-node ${isRoot ? 'is-root' : ''} ${isVertical ? 'is-vertical' : ''} ${hasDetail ? 'has-detail' : ''} ${isCollapsed ? 'is-collapsed' : ''} ${selected ? 'is-selected' : ''} ${isMultiSelected ? 'is-multi-selected' : ''} ${isWaiting ? 'is-waiting' : ''} ${isSupervisorActive ? 'is-supervisor-active' : ''} ${!isRoot && node.manualOnly ? 'is-manual-only' : ''} ${!isRoot && isManualSubtree ? 'is-manual-subtree' : ''} ${isSideRailManual ? 'is-side-rail-manual' : ''} ${isManualProminent ? 'is-manual-prominent' : ''} ${status === 'failed' ? 'is-failed' : ''} ${isRunOnceDone ? 'is-run-once-done' : ''} ${!isRoot && isExcludedFromRun ? 'is-excluded-from-run' : ''} ${paramRoleClass}`}
       data-node-id={node.id}
       onContextMenu={handleContextMenu}
       onDoubleClick={
@@ -209,7 +196,13 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
           : undefined
       }
     >
-      {!isRoot && <Handle type="target" position={isVertical ? Position.Top : Position.Left} />}
+      {!isRoot && (
+        <Handle
+          id={isSideRailManual ? 'manual-in' : undefined}
+          type="target"
+          position={isSideRailManual ? Position.Left : isVertical ? Position.Top : Position.Left}
+        />
+      )}
 
       <Icon
         name={isRoot ? 'hierarchy' : tool?.icon || 'command'}
@@ -279,138 +272,6 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
 
       {!isRoot && status !== 'idle' && (
         <span className={`status-dot ${statusDotClass}`} title={statusDotTitle} />
-      )}
-
-      {hasFoldedSatellites && satellitePartition && (
-        <div
-          className={`mind-node-satellites nodrag nopan ${isVertical ? 'is-vertical' : ''} ${
-            hasActiveQuickActions ? 'is-active' : ''
-          }`}
-          onMouseDown={(e) => e.stopPropagation()}
-          onClick={(e) => e.stopPropagation()}
-          onDoubleClick={(e) => e.stopPropagation()}
-        >
-          {isVertical && <span className="mind-node-satellite-stem" aria-hidden="true" />}
-          <div className="mind-node-satellite-row">
-            {satellitePartition.visible.map((entry) => {
-              const isEntryActive =
-                entry.status === 'running' ||
-                entry.status === 'ready' ||
-                entry.status === 'waiting';
-              const isEntryFailed = entry.status === 'failed';
-              const metaText = entry.contextLabel || entry.detail;
-              const statusHint =
-                entry.status === 'running'
-                  ? '运行中 · 点击查看日志'
-                  : entry.status === 'waiting'
-                    ? '待继续 · 点击查看日志'
-                    : entry.status === 'ready'
-                      ? '运行就绪 · 点击查看日志'
-                      : entry.status === 'failed'
-                        ? '上次失败 · 点击重新执行'
-                        : '点击执行（右键更多）';
-              const chipTitle = metaText
-                ? `${entry.title} · ${metaText} · ${statusHint}`
-                : `${entry.title} · ${statusHint}`;
-
-              return (
-                <button
-                  key={entry.id}
-                  type="button"
-                  className={`mind-node-satellite-chip ${isEntryActive ? 'is-active' : ''} ${
-                    isEntryFailed ? 'is-failed' : ''
-                  }`}
-                  title={chipTitle}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onTriggerQuickAction?.(entry);
-                  }}
-                  onContextMenu={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-                    onOpenQuickActions?.(node, {
-                      left: rect.left,
-                      right: rect.right,
-                      top: rect.top,
-                      bottom: rect.bottom,
-                    });
-                  }}
-                >
-                  {entry.status !== 'idle' && (
-                    <span className={`mind-node-satellite-dot ${entry.status}`} aria-hidden="true" />
-                  )}
-                  <span className="mind-node-satellite-title">{entry.title}</span>
-                  {metaText && <span className="mind-node-satellite-meta">{metaText}</span>}
-                </button>
-              );
-            })}
-
-            {onOpenQuickActions && (
-              <button
-                type="button"
-                className={`mind-node-satellite-chip is-more ${
-                  satellitePartition.overflowCount === 0 ? 'is-icon-only' : ''
-                }`}
-                title={
-                  satellitePartition.overflowCount > 0
-                    ? `查看全部 ${quickActionsCount} 个快捷操作`
-                    : '管理快捷操作 / 展开到画布'
-                }
-                aria-label={
-                  satellitePartition.overflowCount > 0
-                    ? `查看全部 ${quickActionsCount} 个快捷操作`
-                    : '管理快捷操作'
-                }
-                onClick={(e) => {
-                  e.stopPropagation();
-                  const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-                  onOpenQuickActions(node, {
-                    left: rect.left,
-                    right: rect.right,
-                    top: rect.top,
-                    bottom: rect.bottom,
-                  });
-                }}
-              >
-                {satellitePartition.overflowCount > 0 ? (
-                  <span>+{satellitePartition.overflowCount}</span>
-                ) : (
-                  <Icon name="bolt" color="#6A6A6A" />
-                )}
-              </button>
-            )}
-          </div>
-          {!isVertical && <span className="mind-node-satellite-stem" aria-hidden="true" />}
-        </div>
-      )}
-
-      {quickActionsExpanded && quickActionsCount > 0 && onOpenQuickActions && (
-        <button
-          type="button"
-          className={`mind-node-quick-capsule nodrag nopan is-expanded ${
-            hasActiveQuickActions ? 'is-active' : ''
-          } ${hasFailedQuickActions ? 'is-failed' : ''}`}
-          title={`快捷操作 (${quickActionsCount}) · 点击管理或收起`}
-          aria-label={`管理 ${displayTitle} 的 ${quickActionsCount} 个快捷操作`}
-          onMouseDown={(e) => e.stopPropagation()}
-          onClick={(e) => {
-            e.stopPropagation();
-            const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
-            onOpenQuickActions(node, {
-              left: rect.left,
-              right: rect.right,
-              top: rect.top,
-              bottom: rect.bottom,
-            });
-          }}
-        >
-          {showQuickActionsDot && quickActionsStatus && (
-            <span className={`mind-node-quick-dot ${quickActionsStatus}`} aria-hidden="true" />
-          )}
-          <Icon name="bolt" color={isRoot ? '#FFFFFF' : '#0071E3'} />
-          <span className="mind-node-quick-count">{quickActionsCount}</span>
-        </button>
       )}
 
       <div className="mind-node-actions" onDoubleClick={(e) => e.stopPropagation()}>
@@ -630,7 +491,21 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
         </div>
       )}
 
-      <Handle type="source" position={isVertical ? Position.Bottom : Position.Right} />
+      {isSideRailManual ? (
+        <Handle
+          id="manual-child-out"
+          type="source"
+          position={Position.Bottom}
+          className="manual-child-source-handle"
+        />
+      ) : (
+        <>
+          <Handle type="source" position={isVertical ? Position.Bottom : Position.Right} />
+          {isVertical && hasSideRailManualChildren && (
+            <Handle id="manual-out" type="source" position={Position.Right} />
+          )}
+        </>
+      )}
     </div>
   );
 

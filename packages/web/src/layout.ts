@@ -4,13 +4,6 @@ import { summarizeHiddenSubtree } from './node-collapse';
 import { getManualBlockedNodeIds } from './execution-scope';
 import { resolveNodeDisplay } from './node-display';
 import { resolveContextCwdClient } from './directory-path';
-import {
-  collectQuickActionsForParent,
-  selectVisibleQuickActions,
-  summarizeQuickActionsForParent,
-  type ParentQuickActionsSummary,
-  type QuickActionEntry,
-} from './quick-actions';
 import type {
   InstalledTool,
   NodeRunStatus,
@@ -33,10 +26,6 @@ export interface MindNodeData extends Record<string, unknown> {
   isCollapsed?: boolean;
   collapsedCount?: number;
   collapsedStatus?: NodeRunStatus;
-  quickActionsCount?: number;
-  quickActionsStatus?: NodeRunStatus;
-  quickActionsExpanded?: boolean;
-  quickActionsEntries?: QuickActionEntry[];
   layoutDirection: LayoutDirection;
   estimatedWidth: number;
   estimatedHeight: number;
@@ -50,6 +39,8 @@ export interface MindNodeData extends Record<string, unknown> {
   anchoredSupervisorLive?: boolean;
   isMultiSelected?: boolean;
   isManualSubtree?: boolean;
+  isSideRailManual?: boolean;
+  hasSideRailManualChildren?: boolean;
   isExcludedFromRun?: boolean;
   paramHighlightRole?: NodeParamHighlightRole;
   paramHighlightMode?: 'none' | 'param' | 'node';
@@ -74,11 +65,6 @@ export interface MindNodeData extends Record<string, unknown> {
   onEditInputs: () => void;
   onStartRun: () => void;
   onToggleCollapse?: (nodeId: string) => void;
-  onOpenQuickActions?: (
-    node: WorkflowNode,
-    anchorRect: { left: number; right: number; top: number; bottom: number }
-  ) => void;
-  onTriggerQuickAction?: (entry: QuickActionEntry) => void;
   onSelectRoot?: () => void;
   onHoverRootParam?: (paramId: string | null, expectedPrevId?: string) => void;
   onClickRootParam?: (item: RootDisplayParamItem) => void;
@@ -91,18 +77,28 @@ interface TreeItem {
 
 const HORIZONTAL_GAP = 64;
 const HORIZONTAL_SIBLING_GAP = 18;
+const HORIZONTAL_MANUAL_SIBLING_GAP = 10;
 const HORIZONTAL_BRANCH_GAP = 28;
 const VERTICAL_LEVEL_GAP = 44;
 const VERTICAL_SIBLING_GAP = 28;
+const SIDE_RAIL_GAP = 44;
+const SIDE_RAIL_BLOCK_GAP = 16;
+const MANUAL_TREE_INDENT = 20;
+const MANUAL_ROW_GAP = 8;
 const MIN_NODE_WIDTH = 116;
+const MIN_MANUAL_NODE_WIDTH = 92;
 export const NODE_DETAIL_MAX_WIDTH = 188;
+const MANUAL_DETAIL_MAX_WIDTH = 108;
 const MAX_NODE_WIDTH_HORIZONTAL = 224;
 const MAX_ROOT_WIDTH_HORIZONTAL = 264;
 const MAX_NODE_WIDTH_VERTICAL = 304;
 const MAX_ROOT_WIDTH_VERTICAL = 320;
 const MAX_DETAIL_NODE_WIDTH_HORIZONTAL = 420;
 const MAX_DETAIL_NODE_WIDTH_VERTICAL = 500;
+const MAX_MANUAL_NODE_WIDTH = 196;
+const MAX_MANUAL_DETAIL_NODE_WIDTH = 276;
 const NODE_PILL_HEIGHT = 34;
+const MANUAL_NODE_PILL_HEIGHT = 28;
 
 function snapSymmetricGrid(value: number): number {
   if (value === 0) return 0;
@@ -140,6 +136,42 @@ function measureDetailWidth(detail: string): number {
   const font =
     "400 13px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif";
   return measureTextWidth(detail, font, 13, 7.5);
+}
+
+function measureManualTitleWidth(title: string): number {
+  const font =
+    "500 12px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif";
+  return measureTextWidth(title, font, 12, 7);
+}
+
+function measureManualDetailWidth(detail: string): number {
+  const font =
+    "400 11px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif";
+  return measureTextWidth(detail, font, 11, 6.4);
+}
+
+function estimateManualNodeWidth(
+  node: WorkflowNode,
+  displayTitle: string,
+  displayDetail?: string
+): number {
+  // Compact 28px manual node: padding (16) + border (2) + icon (16) + gap (6) + status dot reserve (12) + badges
+  const chromeWidth =
+    52 +
+    (node.pauseAfter ? 22 : 0) +
+    (node.manualOnly ? 22 : 0) +
+    (node.supervisor?.enabled ? 20 : 0);
+  if (displayDetail) {
+    const titleWidth = Math.min(144, measureManualTitleWidth(displayTitle));
+    const detailWidth = Math.min(MANUAL_DETAIL_MAX_WIDTH, measureManualDetailWidth(displayDetail));
+    return Math.max(
+      MIN_MANUAL_NODE_WIDTH,
+      Math.min(MAX_MANUAL_DETAIL_NODE_WIDTH, chromeWidth + titleWidth + 6 + detailWidth)
+    );
+  }
+  const maxTitleTextWidth = Math.max(0, MAX_MANUAL_NODE_WIDTH - chromeWidth);
+  const textWidth = Math.min(maxTitleTextWidth, measureManualTitleWidth(displayTitle));
+  return Math.max(MIN_MANUAL_NODE_WIDTH, chromeWidth + textWidth);
 }
 
 const ROOT_INPUT_MAX_WIDTH = 220;
@@ -218,23 +250,17 @@ export function estimateNodeWidth(
   node: WorkflowNode,
   displayTitle: string,
   displayDetail?: string,
-  direction: LayoutDirection = 'horizontal',
-  options?: { quickActionsCount?: number; hasQuickActionsDot?: boolean }
+  direction: LayoutDirection = 'horizontal'
 ): number {
   const isRoot = node.kind === 'root';
-  const quickCapsuleWidth =
-    options?.quickActionsCount && options.quickActionsCount > 0
-      ? 46 + (options.hasQuickActionsDot ? 10 : 0) + (options.quickActionsCount >= 10 ? 6 : 0)
-      : 0;
-  // padding (24) + border (2) + icon (20) + gap (8) + reserved status-dot space (14 for non-root) + optional pause/manual/once/supervisor/quick-capsule badges
+  // padding (24) + border (2) + icon (20) + gap (8) + reserved status-dot space (14 for non-root) + optional pause/manual/once/supervisor badges
   const chromeWidth = isRoot
-    ? 54 + (node.supervisor?.enabled ? 24 : 0) + quickCapsuleWidth
+    ? 54 + (node.supervisor?.enabled ? 24 : 0)
     : 68 +
       (node.pauseAfter ? 28 : 0) +
       (node.manualOnly ? 28 : 0) +
       (node.runOnce && !node.manualOnly ? 28 : 0) +
-      (node.supervisor?.enabled ? 24 : 0) +
-      quickCapsuleWidth;
+      (node.supervisor?.enabled ? 24 : 0);
   const maxBaseWidth =
     direction === 'vertical'
       ? isRoot
@@ -392,11 +418,6 @@ export function buildMindmapGraph(
     onEditInputs: () => void;
     onStartRun: () => void;
     onToggleCollapse?: (nodeId: string) => void;
-    onOpenQuickActions?: (
-      node: WorkflowNode,
-      anchorRect: { left: number; right: number; top: number; bottom: number }
-    ) => void;
-    onTriggerQuickAction?: (entry: QuickActionEntry) => void;
     onSelectRoot?: () => void;
     onHoverRootParam?: (paramId: string | null, expectedPrevId?: string) => void;
     onClickRootParam?: (item: RootDisplayParamItem) => void;
@@ -406,14 +427,10 @@ export function buildMindmapGraph(
     isRunMode?: boolean;
     direction?: LayoutDirection;
     collapsedNodeIds?: ReadonlySet<string>;
-    showManualBranches?: boolean;
-    expandedManualParentIds?: ReadonlySet<string>;
   } = {}
 ): { nodes: Node<MindNodeData>[]; edges: Edge[] } {
   const direction: LayoutDirection = options.direction ?? 'horizontal';
   const collapsedNodeIds = options.collapsedNodeIds;
-  const showManualBranches = options.showManualBranches ?? true;
-  const expandedManualParentIds = options.expandedManualParentIds;
   const byParent = new Map<string | null, WorkflowNode[]>();
   for (const n of doc.nodes) {
     const list = byParent.get(n.parentId) || [];
@@ -439,172 +456,50 @@ export function buildMindmapGraph(
     ])
   );
 
-  const quickActionsByParent = new Map<string, ParentQuickActionsSummary>();
-  const quickActionsEntriesByParent = new Map<string, QuickActionEntry[]>();
-  for (const node of doc.nodes) {
-    const entries = collectQuickActionsForParent(doc, node.id, toolsById, states, {
-      isRunMode: options.isRunMode,
-    });
-    if (entries.length > 0) {
-      quickActionsEntriesByParent.set(node.id, entries);
-      const summary = summarizeQuickActionsForParent(doc, node.id, toolsById, states, {
-        isRunMode: options.isRunMode,
-      });
-      if (summary) {
-        quickActionsByParent.set(node.id, summary);
-      }
-    }
-  }
-
-  const SATELLITE_TOP_RESERVE = 40;
-  const SATELLITE_STEM_HORIZONTAL = 12;
-
-  const estimateSatelliteStripWidth = (entries: QuickActionEntry[]): number => {
-    const { visible, overflowCount } = selectVisibleQuickActions(entries);
-    const titleFont =
-      "500 12px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif";
-    const metaFont =
-      "400 11px 'Geist Variable', 'Geist', -apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif";
-    let total = 0;
-    for (let i = 0; i < visible.length; i++) {
-      if (i > 0) total += 6;
-      const entry = visible[i];
-      const hasDot = entry.status !== 'idle';
-      const titleW = Math.min(124, measureTextWidth(entry.title, titleFont, 12, 7));
-      const metaText = entry.contextLabel || entry.detail;
-      const metaW = metaText
-        ? 5 + Math.min(72, measureTextWidth(metaText, metaFont, 11, 6.2))
-        : 0;
-      total += 18 + (hasDot ? 12 : 0) + titleW + metaW;
-    }
-    if (overflowCount > 0) {
-      total += 6 + 34;
-    } else if (visible.length > 0) {
-      total += 6 + 26;
-    }
-    return Math.ceil(total / 4) * 4;
-  };
-
-  const isParentManualExpanded = (parentId: string): boolean =>
-    showManualBranches || Boolean(expandedManualParentIds?.has(parentId));
-
-  const getVisibleDirectChildren = (parentId: string): WorkflowNode[] => {
-    const directChildren = byParent.get(parentId) || [];
-    if (isParentManualExpanded(parentId)) {
-      return directChildren;
-    }
-    return directChildren.filter((child) => !(child.kind === 'tool' && child.manualOnly));
-  };
-
-  const buildItem = (node: WorkflowNode): TreeItem => {
-    const visibleChildren = getVisibleDirectChildren(node.id);
-    const isCollapsed = visibleChildren.length > 0 && Boolean(collapsedNodeIds?.has(node.id));
-    return {
-      node,
-      children: isCollapsed ? [] : visibleChildren.map(buildItem),
-    };
-  };
-
-  const getVisibleCollapsedSummary = (parentId: string) => {
-    if (showManualBranches) {
-      return summarizeHiddenSubtree(doc, parentId, states);
-    }
-    const visibleChildren = getVisibleDirectChildren(parentId);
-    if (visibleChildren.length === 0) return { count: 0 };
-    const statusPriority: Record<NodeRunStatus, number> = {
-      waiting: 6,
-      running: 5,
-      failed: 4,
-      ready: 3,
-      success: 2,
-      stopped: 1,
-      idle: 0,
-    };
-    const seen = new Set<string>();
-    const stack = [...visibleChildren];
-    let bestStatus: NodeRunStatus | undefined;
-    let bestPriority = 0;
-    while (stack.length > 0) {
-      const curr = stack.pop()!;
-      if (seen.has(curr.id)) continue;
-      seen.add(curr.id);
-      const st = states[curr.id]?.status;
-      if (st) {
-        const p = statusPriority[st] ?? 0;
-        if (p > bestPriority) {
-          bestPriority = p;
-          bestStatus = st;
-        }
-      }
-      for (const child of getVisibleDirectChildren(curr.id)) {
-        if (!seen.has(child.id)) {
-          stack.push(child);
-        }
-      }
-    }
-    return {
-      count: seen.size,
-      ...(bestStatus ? { status: bestStatus } : {}),
-    };
-  };
-
-  const hasFoldedSatellites = (nodeId: string): boolean =>
-    Boolean(quickActionsEntriesByParent.get(nodeId)?.length) && !isParentManualExpanded(nodeId);
-
-  const getSatelliteWidth = (nodeId: string): number => {
-    if (!hasFoldedSatellites(nodeId)) return 0;
-    const entries = quickActionsEntriesByParent.get(nodeId);
-    return entries && entries.length > 0 ? estimateSatelliteStripWidth(entries) : 0;
-  };
-
-  const getQuickActionsOptions = (nodeId: string) => {
-    const qa = quickActionsByParent.get(nodeId);
-    // In Plan A, folded quick actions render as external satellites above/beside the node,
-    // so the inline pill capsule is only shown when expanded on canvas as a collapse-back handle.
-    if (!qa || !isParentManualExpanded(nodeId)) return undefined;
-    const hasDot =
-      qa.status === 'running' ||
-      qa.status === 'waiting' ||
-      qa.status === 'ready' ||
-      qa.status === 'failed';
-    return { quickActionsCount: qa.actionCount, hasQuickActionsDot: hasDot };
-  };
-
   const manualBlockedIds = getManualBlockedNodeIds(doc);
-  const rootHierarchy = hierarchy<TreeItem>(buildItem(rootNode), (d) => d.children);
+  const isDirectManualChild = (child: WorkflowNode): boolean =>
+    child.kind === 'tool' && Boolean(child.manualOnly);
   const flowNodes: Node<MindNodeData>[] = [];
   const flowEdges: Edge[] = [];
 
   if (direction === 'vertical') {
+    const buildAutoItem = (node: WorkflowNode): TreeItem => {
+      const directChildren = byParent.get(node.id) || [];
+      const isCollapsed = directChildren.length > 0 && Boolean(collapsedNodeIds?.has(node.id));
+      const autoChildren = isCollapsed
+        ? []
+        : directChildren.filter((child) => !isDirectManualChild(child));
+      return {
+        node,
+        children: autoChildren.map(buildAutoItem),
+      };
+    };
+
+    const autoHierarchy = hierarchy<TreeItem>(buildAutoItem(rootNode), (d) => d.children);
     const rootInputsBox = estimateRootInputsVerticalBox(options.rootParams, options.isRunMode);
     const visualWidthById = new Map<string, number>();
     const visualHeightById = new Map<string, number>();
     const subtreeWidthById = new Map<string, number>();
 
-    rootHierarchy.eachAfter((hNode) => {
+    autoHierarchy.eachAfter((hNode) => {
       const wfNode = hNode.data.node;
       const display = displayById.get(wfNode.id);
       const pillW = estimateNodeWidth(
         wfNode,
         display?.primary ?? wfNode.title,
         display?.detail,
-        'vertical',
-        getQuickActionsOptions(wfNode.id)
+        'vertical'
       );
-      const satRightOverhang = hasFoldedSatellites(wfNode.id)
-        ? SATELLITE_STEM_HORIZONTAL + getSatelliteWidth(wfNode.id)
-        : 0;
-      const baseVisualW =
+      const visualW =
         wfNode.kind === 'root' && rootInputsBox.width > 0
           ? Math.max(pillW, rootInputsBox.width)
           : pillW;
-      const visualW = satRightOverhang > 0 ? baseVisualW + satRightOverhang * 2 : baseVisualW;
       const visualH =
         wfNode.kind === 'root' && rootInputsBox.height > 0
           ? NODE_PILL_HEIGHT + rootInputsBox.height
           : NODE_PILL_HEIGHT;
 
-      visualWidthById.set(wfNode.id, baseVisualW);
+      visualWidthById.set(wfNode.id, visualW);
       visualHeightById.set(wfNode.id, visualH);
 
       const children = hNode.children || [];
@@ -621,7 +516,7 @@ export function buildMindmapGraph(
     const centerXById = new Map<string, number>();
     const nodeYById = new Map<string, number>();
 
-    rootHierarchy.eachBefore((hNode) => {
+    autoHierarchy.eachBefore((hNode) => {
       const wfNode = hNode.data.node;
       if (!hNode.parent) {
         centerXById.set(wfNode.id, 0);
@@ -648,17 +543,45 @@ export function buildMindmapGraph(
       }
     });
 
-    for (const hNode of rootHierarchy.descendants()) {
+    interface AutoRect {
+      id: string;
+      node: WorkflowNode;
+      left: number;
+      right: number;
+      top: number;
+      bottom: number;
+      pillTop: number;
+      isCollapsed: boolean;
+      manualRoots: WorkflowNode[];
+    }
+
+    const autoRects: AutoRect[] = [];
+
+    for (const hNode of autoHierarchy.descendants()) {
       const wfNode = hNode.data.node;
-      const hasChildren = getVisibleDirectChildren(wfNode.id).length > 0;
+      const directChildren = byParent.get(wfNode.id) || [];
+      const hasChildren = directChildren.length > 0;
       const isCollapsed = hasChildren && Boolean(collapsedNodeIds?.has(wfNode.id));
-      const collapsedSummary = isCollapsed ? getVisibleCollapsedSummary(wfNode.id) : null;
-      const quickSummary = quickActionsByParent.get(wfNode.id);
+      const manualRoots = isCollapsed ? [] : directChildren.filter(isDirectManualChild);
+      const collapsedSummary = isCollapsed ? summarizeHiddenSubtree(doc, wfNode.id, states) : null;
       const visualW = visualWidthById.get(wfNode.id) ?? MIN_NODE_WIDTH;
       const visualH = visualHeightById.get(wfNode.id) ?? NODE_PILL_HEIGHT;
       const centerX = centerXById.get(wfNode.id) ?? 0;
       const posX = snapSymmetricGrid(centerX);
       const posY = nodeYById.get(wfNode.id) ?? 0;
+      const pillTop = posY + (visualH - NODE_PILL_HEIGHT);
+
+      autoRects.push({
+        id: wfNode.id,
+        node: wfNode,
+        left: posX - visualW / 2,
+        right: posX + visualW / 2,
+        top: posY,
+        bottom: posY + visualH,
+        pillTop,
+        isCollapsed,
+        manualRoots,
+      });
 
       const display = displayById.get(wfNode.id);
       flowNodes.push({
@@ -674,14 +597,7 @@ export function buildMindmapGraph(
           isCollapsed,
           collapsedCount: collapsedSummary?.count ?? 0,
           ...(collapsedSummary?.status ? { collapsedStatus: collapsedSummary.status } : {}),
-          ...(quickSummary
-            ? {
-                quickActionsCount: quickSummary.actionCount,
-                ...(quickSummary.status ? { quickActionsStatus: quickSummary.status } : {}),
-                quickActionsExpanded: isParentManualExpanded(wfNode.id),
-                quickActionsEntries: quickActionsEntriesByParent.get(wfNode.id),
-              }
-            : {}),
+          hasSideRailManualChildren: manualRoots.length > 0,
           layoutDirection: 'vertical',
           estimatedWidth: visualW,
           estimatedHeight: visualH,
@@ -700,7 +616,7 @@ export function buildMindmapGraph(
       });
     }
 
-    for (const link of rootHierarchy.links()) {
+    for (const link of autoHierarchy.links()) {
       const targetId = link.target.data.node.id;
       const targetRuntime = states[targetId];
       const isManualEdge = manualBlockedIds.has(targetId);
@@ -723,52 +639,215 @@ export function buildMindmapGraph(
       });
     }
 
+    // Place manual subtrees as compact right-hand side-rail outliner trees so the auto trunk stays straight
+    interface ManualOutlinerRow {
+      node: WorkflowNode;
+      parentId: string;
+      depth: number;
+      width: number;
+      hasChildren: boolean;
+      isCollapsed: boolean;
+      collapsedSummary: ReturnType<typeof summarizeHiddenSubtree> | null;
+      isDirectFromAutoParent: boolean;
+    }
+
+    const placedSideBlocks: Array<{ left: number; right: number; top: number; bottom: number }> = [];
+    const parentsWithManual = autoRects
+      .filter((r) => r.manualRoots.length > 0)
+      .sort((a, b) => a.pillTop - b.pillTop || b.right - a.right);
+
+    for (const parentRect of parentsWithManual) {
+      const rows: ManualOutlinerRow[] = [];
+      const visitedManual = new Set<string>();
+
+      const collectManualRows = (node: WorkflowNode, parentId: string, depth: number) => {
+        if (visitedManual.has(node.id)) return;
+        visitedManual.add(node.id);
+        const children = byParent.get(node.id) || [];
+        const hasChildren = children.length > 0;
+        const isCollapsed = hasChildren && Boolean(collapsedNodeIds?.has(node.id));
+        const collapsedSummary = isCollapsed ? summarizeHiddenSubtree(doc, node.id, states) : null;
+        const display = displayById.get(node.id);
+        const width = estimateManualNodeWidth(
+          node,
+          display?.primary ?? node.title,
+          display?.detail
+        );
+        rows.push({
+          node,
+          parentId,
+          depth,
+          width,
+          hasChildren,
+          isCollapsed,
+          collapsedSummary,
+          isDirectFromAutoParent: depth === 0,
+        });
+        if (!isCollapsed) {
+          for (const child of children) {
+            collectManualRows(child, node.id, depth + 1);
+          }
+        }
+      };
+
+      for (const mRoot of parentRect.manualRoots) {
+        collectManualRows(mRoot, parentRect.id, 0);
+      }
+      if (rows.length === 0) continue;
+
+      const blockHeight =
+        rows.length * MANUAL_NODE_PILL_HEIGHT + Math.max(0, rows.length - 1) * MANUAL_ROW_GAP;
+      const blockWidth = Math.max(
+        ...rows.map((r) => r.depth * MANUAL_TREE_INDENT + r.width)
+      );
+
+      // Align first compact manual row vertically with parent pill center, avoiding any earlier side-rail block
+      let railTopY = Math.round((parentRect.pillTop + 4) / 4) * 4;
+      let settled = false;
+      while (!settled) {
+        settled = true;
+        for (const prev of placedSideBlocks) {
+          if (railTopY < prev.bottom + SIDE_RAIL_BLOCK_GAP && railTopY + blockHeight + SIDE_RAIL_BLOCK_GAP > prev.top) {
+            railTopY = Math.ceil((prev.bottom + SIDE_RAIL_BLOCK_GAP) / 4) * 4;
+            settled = false;
+            break;
+          }
+        }
+      }
+
+      const railBottomY = railTopY + blockHeight;
+      let minRailX = parentRect.right + SIDE_RAIL_GAP;
+      for (const autoRect of autoRects) {
+        if (autoRect.bottom + 12 > railTopY && autoRect.top - 12 < railBottomY) {
+          minRailX = Math.max(minRailX, autoRect.right + SIDE_RAIL_GAP);
+        }
+      }
+      const railX = Math.ceil(minRailX / 4) * 4;
+
+      placedSideBlocks.push({
+        left: railX,
+        right: railX + blockWidth,
+        top: railTopY,
+        bottom: railBottomY,
+      });
+
+      rows.forEach((row, index) => {
+        const wfNode = row.node;
+        const display = displayById.get(wfNode.id);
+        const posX = railX + row.depth * MANUAL_TREE_INDENT;
+        const posY = railTopY + index * (MANUAL_NODE_PILL_HEIGHT + MANUAL_ROW_GAP);
+
+        flowNodes.push({
+          id: wfNode.id,
+          type: 'mindNode',
+          origin: [0, 0],
+          position: { x: posX, y: posY },
+          data: {
+            node: wfNode,
+            displayTitle: display?.primary ?? wfNode.title,
+            ...(display?.detail ? { displayDetail: display.detail } : {}),
+            hasChildren: row.hasChildren,
+            isCollapsed: row.isCollapsed,
+            collapsedCount: row.collapsedSummary?.count ?? 0,
+            ...(row.collapsedSummary?.status
+              ? { collapsedStatus: row.collapsedSummary.status }
+              : {}),
+            layoutDirection: 'vertical',
+            estimatedWidth: row.width,
+            estimatedHeight: MANUAL_NODE_PILL_HEIGHT,
+            tool: wfNode.toolId ? toolsById.get(wfNode.toolId) : undefined,
+            runtime: states[wfNode.id],
+            isManualSubtree: true,
+            isSideRailManual: true,
+            ...callbacks,
+          },
+        });
+
+        const targetRuntime = states[wfNode.id];
+        const isActive =
+          targetRuntime?.status === 'running' ||
+          targetRuntime?.status === 'ready' ||
+          targetRuntime?.status === 'waiting';
+
+        flowEdges.push({
+          id: `${row.parentId}->${wfNode.id}`,
+          source: row.parentId,
+          target: wfNode.id,
+          sourceHandle: row.isDirectFromAutoParent ? 'manual-out' : 'manual-child-out',
+          targetHandle: 'manual-in',
+          type: 'manualTree',
+          animated: targetRuntime?.status === 'running',
+          style: {
+            stroke: isActive ? '#0071E3' : '#D2D2D7',
+            strokeWidth: 1.5,
+            strokeDasharray: '3 3',
+          },
+        });
+      });
+    }
+
     return { nodes: flowNodes, edges: flowEdges };
   }
 
   // Horizontal mindmap layout:
+  // Group auto children first and manual branches below, using compact sizing for manual subtrees.
+  const buildHorizontalItem = (node: WorkflowNode): TreeItem => {
+    const directChildren = byParent.get(node.id) || [];
+    const isCollapsed = directChildren.length > 0 && Boolean(collapsedNodeIds?.has(node.id));
+    if (isCollapsed) {
+      return { node, children: [] };
+    }
+    const orderedChildren = manualBlockedIds.has(node.id)
+      ? directChildren
+      : [
+          ...directChildren.filter((c) => !isDirectManualChild(c)),
+          ...directChildren.filter(isDirectManualChild),
+        ];
+    return {
+      node,
+      children: orderedChildren.map(buildHorizontalItem),
+    };
+  };
+
+  const rootHierarchy = hierarchy<TreeItem>(buildHorizontalItem(rootNode), (d) => d.children);
+  const horizontalPillHeight = (nodeId: string): number =>
+    manualBlockedIds.has(nodeId) ? MANUAL_NODE_PILL_HEIGHT : NODE_PILL_HEIGHT;
+
   // Each subtree owns an exclusive vertical band (mirroring vertical layout) so variable-width
   // nodes at shallower depths never collide horizontally with descendants of narrower sibling branches.
   const horizontalSiblingGap = (
     prev: HierarchyNode<TreeItem>,
     next: HierarchyNode<TreeItem>
-  ): number =>
-    (prev.children?.length || 0) > 0 || (next.children?.length || 0) > 0
-      ? HORIZONTAL_BRANCH_GAP
-      : HORIZONTAL_SIBLING_GAP;
+  ): number => {
+    const prevManual = manualBlockedIds.has(prev.data.node.id);
+    const nextManual = manualBlockedIds.has(next.data.node.id);
+    if (prevManual !== nextManual) {
+      return HORIZONTAL_BRANCH_GAP;
+    }
+    if ((prev.children?.length || 0) > 0 || (next.children?.length || 0) > 0) {
+      return prevManual && nextManual ? HORIZONTAL_SIBLING_GAP : HORIZONTAL_BRANCH_GAP;
+    }
+    return prevManual && nextManual ? HORIZONTAL_MANUAL_SIBLING_GAP : HORIZONTAL_SIBLING_GAP;
+  };
 
   const subtreeHeightById = new Map<string, number>();
-  const centerRelById = new Map<string, number>();
-  const childTopExtraById = new Map<string, number>();
   rootHierarchy.eachAfter((hNode) => {
     const wfNode = hNode.data.node;
-    const topPad = hasFoldedSatellites(wfNode.id) ? SATELLITE_TOP_RESERVE : 0;
+    const selfH = horizontalPillHeight(wfNode.id);
     const children = hNode.children || [];
     if (children.length === 0) {
-      subtreeHeightById.set(wfNode.id, NODE_PILL_HEIGHT + topPad);
-      centerRelById.set(wfNode.id, topPad + NODE_PILL_HEIGHT / 2);
-      childTopExtraById.set(wfNode.id, 0);
+      subtreeHeightById.set(wfNode.id, selfH);
       return;
     }
     let span = 0;
-    let firstChildCenter = 0;
-    let lastChildCenter = 0;
     for (let i = 0; i < children.length; i++) {
       if (i > 0) {
         span += horizontalSiblingGap(children[i - 1], children[i]);
       }
       const cId = children[i].data.node.id;
-      const cCenter = span + (centerRelById.get(cId) ?? NODE_PILL_HEIGHT / 2);
-      if (i === 0) firstChildCenter = cCenter;
-      lastChildCenter = cCenter;
-      span += subtreeHeightById.get(cId) ?? NODE_PILL_HEIGHT;
+      span += subtreeHeightById.get(cId) ?? horizontalPillHeight(cId);
     }
-    const naturalCenter = (firstChildCenter + lastChildCenter) / 2;
-    const naturalPillTop = naturalCenter - NODE_PILL_HEIGHT / 2;
-    const extraTop = Math.max(0, topPad - naturalPillTop);
-    childTopExtraById.set(wfNode.id, extraTop);
-    centerRelById.set(wfNode.id, naturalCenter + extraTop);
-    subtreeHeightById.set(wfNode.id, Math.max(NODE_PILL_HEIGHT + topPad, span + extraTop));
+    subtreeHeightById.set(wfNode.id, Math.max(selfH, span));
   });
 
   const rootInputsWidth = estimateRootInputsWidth(options.rootParams, options.isRunMode);
@@ -780,14 +859,16 @@ export function buildMindmapGraph(
   rootHierarchy.eachBefore((hNode) => {
     const wfNode = hNode.data.node;
     const display = displayById.get(wfNode.id);
+    const isManualNode = manualBlockedIds.has(wfNode.id);
     const width =
-      estimateNodeWidth(
-        wfNode,
-        display?.primary ?? wfNode.title,
-        display?.detail,
-        'horizontal',
-        getQuickActionsOptions(wfNode.id)
-      ) + (wfNode.kind === 'root' ? roundedRootInputsWidth : 0);
+      (isManualNode
+        ? estimateManualNodeWidth(wfNode, display?.primary ?? wfNode.title, display?.detail)
+        : estimateNodeWidth(
+            wfNode,
+            display?.primary ?? wfNode.title,
+            display?.detail,
+            'horizontal'
+          )) + (wfNode.kind === 'root' ? roundedRootInputsWidth : 0);
     nodeWidthById.set(wfNode.id, width);
 
     if (!hNode.parent) {
@@ -797,40 +878,32 @@ export function buildMindmapGraph(
       const parentNode = hNode.parent.data.node;
       const parentX = nodeX.get(parentNode.id) ?? 0;
       const parentWidth = nodeWidthById.get(parentNode.id) ?? MIN_NODE_WIDTH;
-      // Only push child horizontally past parent's satellite strip when the child itself
-      // also carries a satellite strip on the same top track.
-      const parentEffectiveW =
-        hasFoldedSatellites(parentNode.id) && hasFoldedSatellites(wfNode.id)
-          ? Math.max(parentWidth, getSatelliteWidth(parentNode.id))
-          : parentWidth;
-      const rawX = parentX + parentEffectiveW + HORIZONTAL_GAP;
+      const gap = isManualNode ? 44 : HORIZONTAL_GAP;
+      const rawX = parentX + parentWidth + gap;
       nodeX.set(wfNode.id, Math.ceil(rawX / 4) * 4);
     }
 
     const children = hNode.children || [];
     if (children.length === 0) return;
 
-    let cursorY = (bandTopById.get(wfNode.id) ?? 0) + (childTopExtraById.get(wfNode.id) ?? 0);
+    let cursorY = bandTopById.get(wfNode.id) ?? 0;
     for (let i = 0; i < children.length; i++) {
       if (i > 0) {
         cursorY += horizontalSiblingGap(children[i - 1], children[i]);
       }
       const childId = children[i].data.node.id;
       bandTopById.set(childId, cursorY);
-      cursorY += subtreeHeightById.get(childId) ?? NODE_PILL_HEIGHT;
+      cursorY += subtreeHeightById.get(childId) ?? horizontalPillHeight(childId);
     }
   });
 
   const rawCenterYById = new Map<string, number>();
   rootHierarchy.eachAfter((hNode) => {
     const wfNode = hNode.data.node;
+    const selfH = horizontalPillHeight(wfNode.id);
     const children = hNode.children || [];
     if (children.length === 0) {
-      const topPad = hasFoldedSatellites(wfNode.id) ? SATELLITE_TOP_RESERVE : 0;
-      rawCenterYById.set(
-        wfNode.id,
-        (bandTopById.get(wfNode.id) ?? 0) + topPad + NODE_PILL_HEIGHT / 2
-      );
+      rawCenterYById.set(wfNode.id, (bandTopById.get(wfNode.id) ?? 0) + selfH / 2);
       return;
     }
     const firstY = rawCenterYById.get(children[0].data.node.id) ?? 0;
@@ -850,15 +923,16 @@ export function buildMindmapGraph(
 
   for (const hNode of rootHierarchy.descendants()) {
     const wfNode = hNode.data.node;
-    const hasChildren = getVisibleDirectChildren(wfNode.id).length > 0;
+    const hasChildren = (byParent.get(wfNode.id)?.length || 0) > 0;
     const isCollapsed = hasChildren && Boolean(collapsedNodeIds?.has(wfNode.id));
-    const collapsedSummary = isCollapsed ? getVisibleCollapsedSummary(wfNode.id) : null;
-    const quickSummary = quickActionsByParent.get(wfNode.id);
+    const collapsedSummary = isCollapsed ? summarizeHiddenSubtree(doc, wfNode.id, states) : null;
     const baseY = snapSymmetricGrid((rawCenterYById.get(wfNode.id) ?? 0) - rootRawY);
     const display = displayById.get(wfNode.id);
     const estimatedW = nodeWidthById.get(wfNode.id) ?? MIN_NODE_WIDTH;
     const estimatedH =
-      wfNode.kind === 'root' ? Math.max(NODE_PILL_HEIGHT, rootListHeight) : NODE_PILL_HEIGHT;
+      wfNode.kind === 'root'
+        ? Math.max(NODE_PILL_HEIGHT, rootListHeight)
+        : horizontalPillHeight(wfNode.id);
 
     flowNodes.push({
       id: wfNode.id,
@@ -876,14 +950,6 @@ export function buildMindmapGraph(
         isCollapsed,
         collapsedCount: collapsedSummary?.count ?? 0,
         ...(collapsedSummary?.status ? { collapsedStatus: collapsedSummary.status } : {}),
-        ...(quickSummary
-          ? {
-              quickActionsCount: quickSummary.actionCount,
-              ...(quickSummary.status ? { quickActionsStatus: quickSummary.status } : {}),
-              quickActionsExpanded: isParentManualExpanded(wfNode.id),
-              quickActionsEntries: quickActionsEntriesByParent.get(wfNode.id),
-            }
-          : {}),
         layoutDirection: 'horizontal',
         estimatedWidth: estimatedW,
         estimatedHeight: estimatedH,
