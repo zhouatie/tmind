@@ -348,6 +348,11 @@ const WorkspaceCanvas: React.FC = () => {
   const viewportTimerRef = useRef<number | null>(null);
   const autoFocusTimerRef = useRef<number | null>(null);
   const smartViewportBusyUntilRef = useRef<number>(0);
+  const pendingDeepLinkSupervisorRef = useRef<{
+    runId: string;
+    supervisorId?: string;
+    openDrawer: boolean;
+  } | null>(null);
   const dockActiveTimerRef = useRef<number | null>(null);
   const lastAutoFocusedActiveNodeIdRef = useRef<string | null>(null);
   const measureContextKeyRef = useRef<string>('');
@@ -707,8 +712,16 @@ const WorkspaceCanvas: React.FC = () => {
       return;
     }
     let cancelled = false;
+    const pendingDeepLink =
+      pendingDeepLinkSupervisorRef.current?.runId === runId
+        ? pendingDeepLinkSupervisorRef.current
+        : null;
+    if (pendingDeepLink) {
+      pendingDeepLinkSupervisorRef.current = null;
+    }
+    const requestedSupId = pendingDeepLink?.supervisorId;
     void api
-      .getRunSupervisor(wfId, runId)
+      .getRunSupervisor(wfId, runId, requestedSupId)
       .then((res) => {
         if (cancelled) return;
         const sessions =
@@ -720,12 +733,21 @@ const WorkspaceCanvas: React.FC = () => {
         const activeIds =
           res.activeSupervisorIds ||
           (res.active && res.state ? [res.state.id || 'default'] : []);
-        const chosenId = res.state?.id || sessions[sessions.length - 1]?.id || null;
+        const chosenId =
+          (requestedSupId && sessions.some((s) => (s.id || 'default') === requestedSupId)
+            ? requestedSupId
+            : undefined) ||
+          res.state?.id ||
+          sessions[sessions.length - 1]?.id ||
+          null;
         setSupervisorSessions(sessions);
         setActiveSupervisorIds(activeIds);
         setSelectedSupervisorId(chosenId);
         setSupervisorEventsById(chosenId ? { [chosenId]: res.events } : {});
         setSupervisorEffectiveScopesById(res.effectiveScopesById || {});
+        if (pendingDeepLink?.openDrawer && (sessions.length > 0 || Boolean(requestedSupId))) {
+          setShowSupervisorDrawer(true);
+        }
       })
       .catch(() => {
         if (cancelled) return;
@@ -773,7 +795,11 @@ const WorkspaceCanvas: React.FC = () => {
   const loadWorkflowById = useCallback(
     async (
       id: string,
-      options: { autoSelectActiveRun?: boolean; switchToken?: number } = {}
+      options: {
+        autoSelectActiveRun?: boolean;
+        initialRunId?: string;
+        switchToken?: number;
+      } = {}
     ): Promise<boolean> => {
       const baseToken = options.switchToken ?? viewSwitchGuardRef.current.current();
       const isStillValid = () =>
@@ -793,18 +819,36 @@ const WorkspaceCanvas: React.FC = () => {
 
       const isBackgroundRefreshWhileInRun =
         !options.autoSelectActiveRun &&
+        !options.initialRunId &&
         activeWorkflowIdRef.current === res.workflow.id &&
         Boolean(activeRunIdRef.current);
       if (!isBackgroundRefreshWhileInRun) {
         applyWorkflowLayoutDirection(
           res.workflow,
-          options.autoSelectActiveRun ? null : activeRunIdRef.current
+          options.initialRunId ?? (options.autoSelectActiveRun ? null : activeRunIdRef.current)
         );
       }
       setActiveWorkflow(res.workflow);
       activeWorkflowIdRef.current = res.workflow.id;
       setBlueprintStates(res.states);
       setRuns(res.runs);
+
+      if (options.initialRunId) {
+        const targetRun = res.runs.find((r) => r.id === options.initialRunId);
+        const runDetail = await api.getRun(id, options.initialRunId).catch(() => null);
+        if (runDetail && isStillValid()) {
+          setActiveRunId(runDetail.run.id);
+          activeRunIdRef.current = runDetail.run.id;
+          setActiveRun(runDetail.run);
+          return isStillValid();
+        }
+        if (targetRun && isStillValid()) {
+          setActiveRunId(targetRun.id);
+          activeRunIdRef.current = targetRun.id;
+          setActiveRun(null);
+          return isStillValid();
+        }
+      }
 
       if (options.autoSelectActiveRun) {
         const inProgress = res.runs.find(
@@ -888,10 +932,25 @@ const WorkspaceCanvas: React.FC = () => {
     setTemplates(tplRes.templates);
     setGlobalRuns(allRunsRes.runs);
     if (wfRes.workflows.length > 0) {
-      const first = wfRes.workflows[0];
+      const searchParams =
+        typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+      const wfParam = searchParams?.get('workflow')?.trim() || '';
+      const runParam = searchParams?.get('run')?.trim() || '';
+      const supParam = searchParams?.get('supervisor')?.trim() || '';
+      const targetWf =
+        (wfParam ? wfRes.workflows.find((w) => w.id === wfParam) : undefined) ||
+        wfRes.workflows[0];
+      if (runParam && targetWf.id === (wfParam || targetWf.id)) {
+        pendingDeepLinkSupervisorRef.current = {
+          runId: runParam,
+          ...(supParam ? { supervisorId: supParam } : {}),
+          openDrawer: Boolean(supParam),
+        };
+      }
       const switchToken = viewSwitchGuardRef.current.begin();
-      const committed = await loadWorkflowById(first.id, {
+      const committed = await loadWorkflowById(targetWf.id, {
         autoSelectActiveRun: true,
+        ...(runParam ? { initialRunId: runParam } : {}),
         switchToken,
       });
       if (committed) {
@@ -4678,7 +4737,8 @@ const WorkspaceCanvas: React.FC = () => {
       toolsById,
       states,
       activeInputValues,
-      Boolean(activeRunId)
+      Boolean(activeRunId),
+      activeRun?.baseContext
     );
     return {
       context: parentCtx,
@@ -4686,7 +4746,7 @@ const WorkspaceCanvas: React.FC = () => {
         isToolApplicableClient(t.manifest, nodePicker.node, parentCtx, capabilities)
       ),
     };
-  }, [nodePicker, displayWorkflow, tools, toolsById, states, activeInputValues, activeRunId]);
+  }, [nodePicker, displayWorkflow, tools, toolsById, states, activeInputValues, activeRunId, activeRun?.baseContext]);
 
   const selectedNodeFollowUp = useMemo(() => {
     if (!selectedNode || selectedNode.kind !== 'tool' || !selectedNode.toolId || !displayWorkflow) {
@@ -4703,7 +4763,8 @@ const WorkspaceCanvas: React.FC = () => {
       toolsById,
       states,
       activeInputValues,
-      Boolean(activeRunId)
+      Boolean(activeRunId),
+      activeRun?.baseContext
     );
     const requiredKeys = config.requiresContext || [];
     const hasRequiredContext =
@@ -4711,7 +4772,7 @@ const WorkspaceCanvas: React.FC = () => {
         ? requiredKeys.every((k) => Boolean(context[k]))
         : Boolean(states[selectedNode.id] || (!activeRunId && selectedNode.resolvedContext));
     return { config, canFollowUp: hasRequiredContext };
-  }, [selectedNode, displayWorkflow, toolsById, states, activeInputValues, activeRunId]);
+  }, [selectedNode, displayWorkflow, toolsById, states, activeInputValues, activeRunId, activeRun?.baseContext]);
 
   const pendingParentInfo = useMemo(() => {
     if (!pendingTool || !displayWorkflow) {
@@ -4723,9 +4784,10 @@ const WorkspaceCanvas: React.FC = () => {
       toolsById,
       states,
       activeInputValues,
-      Boolean(activeRunId)
+      Boolean(activeRunId),
+      activeRun?.baseContext
     );
-  }, [pendingTool, displayWorkflow, toolsById, states, activeInputValues, activeRunId]);
+  }, [pendingTool, displayWorkflow, toolsById, states, activeInputValues, activeRunId, activeRun?.baseContext]);
 
   const editingParentInfo = useMemo(() => {
     if (!editingNode || !displayWorkflow || !editingNode.node.parentId) {
@@ -4737,9 +4799,10 @@ const WorkspaceCanvas: React.FC = () => {
       toolsById,
       states,
       activeInputValues,
-      Boolean(activeRunId)
+      Boolean(activeRunId),
+      activeRun?.baseContext
     );
-  }, [editingNode, displayWorkflow, toolsById, states, activeInputValues, activeRunId]);
+  }, [editingNode, displayWorkflow, toolsById, states, activeInputValues, activeRunId, activeRun?.baseContext]);
 
   const workflowOptions = useMemo(
     () => workflows.map((wf) => ({ value: wf.id, label: wf.name })),
@@ -5870,7 +5933,8 @@ const WorkspaceCanvas: React.FC = () => {
                 toolsById,
                 states,
                 activeInputValues,
-                Boolean(treeModalTarget.runId)
+                Boolean(treeModalTarget.runId),
+                activeRun?.baseContext
               );
               const requiredKeys = config.requiresContext || [];
               const hasRequiredContext =

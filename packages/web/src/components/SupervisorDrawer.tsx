@@ -468,7 +468,9 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
               <button
                 type="button"
                 className="node-action-btn accent"
-                title="继续此监工线程"
+                title={
+                  state.mode === 'external' ? '由内置监工继续接管' : '继续此监工线程'
+                }
                 disabled={busy}
                 onClick={() => void handleResumeCurrent(false)}
               >
@@ -706,6 +708,14 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
       ) : (
         state && (
           <div className="supervisor-meta-bar">
+            {state.mode === 'external' && (
+              <>
+                <span className="supervisor-meta-item">
+                  {state.clientLabel ? `外部 · ${state.clientLabel}` : '外部监工'}
+                </span>
+                <span className="supervisor-meta-sep">·</span>
+              </>
+            )}
             {state.label && (
               <>
                 {state.anchorNodeId && onFocusNode ? (

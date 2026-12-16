@@ -934,7 +934,8 @@ export function resolveClientNodeContext(
   toolsById: Map<string, InstalledTool['manifest']>,
   states?: Record<string, NodeRuntimeState>,
   inputs?: Record<string, unknown>,
-  isRunMode = false
+  isRunMode = false,
+  initialContext?: Record<string, string>
 ): { context: Record<string, string>; capabilities: Set<string> } {
   const byId = new Map(doc.nodes.map((n) => [n.id, n]));
   const chain: WorkflowNode[] = [];
@@ -946,6 +947,14 @@ export function resolveClientNodeContext(
 
   const context: Record<string, string> = {};
   const capabilities = new Set<string>();
+  if (initialContext) {
+    for (const [k, v] of Object.entries(initialContext)) {
+      if (typeof v === 'string' && v.trim()) {
+        context[k] = v.trim();
+        capabilities.add(k);
+      }
+    }
+  }
 
   for (const node of chain) {
     if (node.kind !== 'tool' || !node.toolId) continue;

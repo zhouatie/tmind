@@ -42,6 +42,7 @@ export function normalizeSupervisorScopeNodeIds(raw?: unknown): string[] | undef
 export function normalizeSupervisorConfig(
   raw?: Partial<SupervisorConfig> | null
 ): SupervisorConfig {
+  const mode = raw?.mode === 'external' ? 'external' : raw?.mode === 'managed' ? 'managed' : undefined;
   const goal = typeof raw?.goal === 'string' && raw.goal.trim() ? raw.goal.trim() : undefined;
   const anchorNodeId =
     typeof raw?.anchorNodeId === 'string' && raw.anchorNodeId.trim()
@@ -50,6 +51,24 @@ export function normalizeSupervisorConfig(
   const scopeNodeIds = normalizeSupervisorScopeNodeIds(raw?.scopeNodeIds);
   const contextNodeIds = normalizeSupervisorScopeNodeIds(raw?.contextNodeIds);
   const label = typeof raw?.label === 'string' && raw.label.trim() ? raw.label.trim() : undefined;
+  const clientLabel =
+    typeof raw?.clientLabel === 'string' && raw.clientLabel.trim()
+      ? raw.clientLabel.trim()
+      : undefined;
+  const externalUrl =
+    typeof raw?.externalUrl === 'string' && raw.externalUrl.trim()
+      ? raw.externalUrl.trim()
+      : undefined;
+  const leaseTtlMs =
+    typeof raw?.leaseTtlMs === 'number' &&
+    Number.isFinite(raw.leaseTtlMs) &&
+    raw.leaseTtlMs >= 5_000
+      ? Math.min(3_600_000, Math.floor(raw.leaseTtlMs))
+      : undefined;
+  const disablePresetSupervisors =
+    typeof raw?.disablePresetSupervisors === 'boolean'
+      ? raw.disablePresetSupervisors
+      : undefined;
   const maxInterventions =
     typeof raw?.maxInterventions === 'number' &&
     Number.isFinite(raw.maxInterventions) &&
@@ -86,11 +105,16 @@ export function normalizeSupervisorConfig(
 
   return {
     enabled: raw?.enabled !== false,
+    ...(mode ? { mode } : {}),
     ...(goal ? { goal } : {}),
     ...(anchorNodeId ? { anchorNodeId } : {}),
     ...(scopeNodeIds ? { scopeNodeIds } : {}),
     ...(contextNodeIds ? { contextNodeIds } : {}),
     ...(label ? { label } : {}),
+    ...(clientLabel ? { clientLabel } : {}),
+    ...(externalUrl ? { externalUrl } : {}),
+    ...(leaseTtlMs ? { leaseTtlMs } : {}),
+    ...(disablePresetSupervisors !== undefined ? { disablePresetSupervisors } : {}),
     maxInterventions,
     maxNodeRetries,
     idleTimeoutMs,
@@ -142,9 +166,26 @@ export function createInitialSupervisorState(
     (typeof options.label === 'string' && options.label.trim() ? options.label.trim() : undefined) ??
     (typeof config.label === 'string' && config.label.trim() ? config.label.trim() : undefined) ??
     (typeof previous?.label === 'string' && previous.label.trim() ? previous.label.trim() : undefined);
+  const mode = config.mode ?? previous?.mode ?? 'managed';
+  const clientLabel =
+    (typeof config.clientLabel === 'string' && config.clientLabel.trim()
+      ? config.clientLabel.trim()
+      : undefined) ??
+    (typeof previous?.clientLabel === 'string' && previous.clientLabel.trim()
+      ? previous.clientLabel.trim()
+      : undefined);
+  const externalUrl =
+    (typeof config.externalUrl === 'string' && config.externalUrl.trim()
+      ? config.externalUrl.trim()
+      : undefined) ??
+    (typeof previous?.externalUrl === 'string' && previous.externalUrl.trim()
+      ? previous.externalUrl.trim()
+      : undefined);
 
   return {
     id,
+    mode,
+    ...(clientLabel ? { clientLabel } : {}),
     ...(anchorNodeId ? { anchorNodeId } : {}),
     ...(label ? { label } : {}),
     ...(scopeNodeIds ? { scopeNodeIds } : {}),
@@ -155,7 +196,8 @@ export function createInitialSupervisorState(
     maxInterventions,
     nodeRetries: previous?.nodeRetries ? { ...previous.nodeRetries } : {},
     ...(prevContext ? { context: prevContext } : {}),
-    ...(previous?.externalUrl ? { externalUrl: previous.externalUrl } : {}),
+    ...(externalUrl ? { externalUrl } : {}),
+    ...(mode === 'external' ? { lastHeartbeatAt: now } : {}),
     startedAt: previous?.startedAt || now,
     updatedAt: now,
   };

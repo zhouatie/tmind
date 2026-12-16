@@ -62,6 +62,7 @@ export interface FollowUpNodeOptions {
 export interface RunWorkflowOptions {
   runId?: string;
   inputs?: Record<string, unknown>;
+  baseContext?: Record<string, string>;
   fromNodeId?: string;
   includedNodeIds?: string[];
   reuseCompletedNodeIds?: string[];
@@ -72,6 +73,7 @@ export interface RunWorkflowOptions {
 export interface ContinueNodeOptions {
   runId?: string;
   inputs?: Record<string, unknown>;
+  baseContext?: Record<string, string>;
   includedNodeIds?: string[];
   paramOverridesByNode?: Record<string, Record<string, unknown>>;
   keepDaemons?: boolean;
@@ -1114,6 +1116,7 @@ export class ExecutionEngine extends EventEmitter {
           await this.runChildren(doc, node.id, {
             runId,
             inputs: effectiveInputs,
+            baseContext: options.baseContext,
             paramOverridesByNode: options.paramOverridesByNode,
             includedSet,
             keepDaemons: options.keepDaemons ?? true,
@@ -1659,6 +1662,7 @@ export class ExecutionEngine extends EventEmitter {
     options: {
       runId: string;
       inputs: Record<string, unknown>;
+      baseContext?: Record<string, string>;
       paramOverridesByNode?: Record<string, Record<string, unknown>>;
       includedSet?: ReadonlySet<string>;
       reuseCompletedSet?: ReadonlySet<string>;
@@ -1702,6 +1706,7 @@ export class ExecutionEngine extends EventEmitter {
           const outcome = await this.runNode(doc, child.id, {
             runId: options.runId,
             inputs: options.inputs,
+            baseContext: options.baseContext,
             paramOverrides: options.paramOverridesByNode?.[child.id],
           });
 
@@ -1774,6 +1779,7 @@ export class ExecutionEngine extends EventEmitter {
         const sub = await this.runChildren(doc, startNode.id, {
           runId,
           inputs: effectiveInputs,
+          baseContext: options.baseContext,
           paramOverridesByNode: options.paramOverridesByNode,
           includedSet,
           reuseCompletedSet,
@@ -1787,6 +1793,7 @@ export class ExecutionEngine extends EventEmitter {
         const outcome = await this.runNode(doc, startNode.id, {
           runId,
           inputs: effectiveInputs,
+          baseContext: options.baseContext,
           paramOverrides: options.paramOverridesByNode?.[startNode.id],
         });
         const latest = this.getNodeState(doc.id, startNode.id, runId) || outcome;
@@ -1806,6 +1813,7 @@ export class ExecutionEngine extends EventEmitter {
           const sub = await this.runChildren(doc, startNode.id, {
             runId,
             inputs: effectiveInputs,
+            baseContext: options.baseContext,
             paramOverridesByNode: options.paramOverridesByNode,
             includedSet,
             reuseCompletedSet,
@@ -1822,6 +1830,7 @@ export class ExecutionEngine extends EventEmitter {
       const sub = await this.runChildren(doc, startNode.id, {
         runId,
         inputs: effectiveInputs,
+        baseContext: options.baseContext,
         paramOverridesByNode: options.paramOverridesByNode,
         includedSet,
         reuseCompletedSet,
@@ -1875,6 +1884,7 @@ export class ExecutionEngine extends EventEmitter {
       return this.runWorkflow(doc, {
         runId,
         inputs: effectiveInputs,
+        baseContext: options.baseContext,
         fromNodeId: 'root',
         includedNodeIds: normalizedIncluded,
         paramOverridesByNode: options.paramOverridesByNode,
@@ -1894,6 +1904,7 @@ export class ExecutionEngine extends EventEmitter {
       return this.runWorkflow(doc, {
         runId,
         inputs: effectiveInputs,
+        baseContext: options.baseContext,
         fromNodeId: node.id,
         includedNodeIds: normalizedIncluded,
         paramOverridesByNode: options.paramOverridesByNode,
@@ -1924,6 +1935,7 @@ export class ExecutionEngine extends EventEmitter {
     const sub = await this.runChildren(doc, node.id, {
       runId,
       inputs: effectiveInputs,
+      baseContext: options.baseContext,
       paramOverridesByNode: options.paramOverridesByNode,
       includedSet,
       executedNodeIds,

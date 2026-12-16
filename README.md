@@ -49,6 +49,10 @@ node packages/cli/dist/index.js
 | `tmind tool list [--check]` | 列出已安装工具；`--check` 同时检测底层 CLI 是否可用 |
 | `tmind tool remove <id>` | 卸载工具 |
 | `tmind tool install-cli <id>` | 执行工具声明的 `installCommand`，安装底层 CLI |
+| `tmind ctl start <workflow>` | 通过运行中的 `tmind` 服务启动一轮工作流（Web 端实时可见），支持注入 `--cwd`、附着当前会话为外部监工（`--supervisor-mode external --goal <目标>`），服务未启动时默认后台静默拉起 `tmind --no-open` |
+| `tmind ctl plan <workflow>` | 预检工作流匹配、`cwd` 绑定与缺失的必填输入 |
+| `tmind ctl supervisor wait / report` | 外部监工事件驱动阻塞等待（含日志打包与噪音过滤）及向 Web 端实时上报诊断/动作/结论 |
+| `tmind skill install [--dir <path>]` | 安装通用 Agent Skill（`tmind-pipeline`）到指定目录（默认 `~/.agents/skills`，适用于 T3 Code、pi cli、Claude Code、Codex 等） |
 
 ---
 

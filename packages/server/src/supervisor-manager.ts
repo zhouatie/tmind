@@ -14,6 +14,7 @@ import {
   type ExecutionEngine,
   type SupervisorConfig,
   type SupervisorEvent,
+  type SupervisorMode,
   type SupervisorRuntimeState,
   type SupervisorStatus,
   type SupervisorTriggerKind,
@@ -22,6 +23,10 @@ import {
   type WorkflowDocument,
   type WorkflowRun,
 } from '@tmind/core';
+
+const DEFAULT_EXTERNAL_WATCHING_LEASE_MS = 90_000;
+const DEFAULT_EXTERNAL_ACTIVE_LEASE_MS = 600_000;
+const EXTERNAL_LEASE_SWEEP_INTERVAL_MS = 10_000;
 
 export interface SupervisorTrigger {
   id: string;
@@ -37,14 +42,18 @@ interface ActiveSupervisorEntry {
   workflowId: string;
   runId: string;
   supervisorId: string;
+  mode: SupervisorMode;
+  clientLabel?: string;
   anchorNodeId?: string;
   scopeNodeIds?: Set<string>;
   contextNodeIds?: Set<string>;
   startedSeq: number;
   idleTimeoutMs?: number;
   maxDurationMs?: number;
-  child: ChildProcess;
-  manifest: ToolManifest;
+  child?: ChildProcess;
+  manifest?: ToolManifest;
+  lastSeenAt: number;
+  leaseTtlMs: number;
   queue: SupervisorTrigger[];
   waiters: Array<(triggers: SupervisorTrigger[]) => void>;
   stderrTail: string;
@@ -126,9 +135,92 @@ export class SupervisorManager {
   private readonly eventStore = new SupervisorEventStore();
   private readonly active = new Map<string, ActiveSupervisorEntry>();
   private seqCounter = 0;
+  private leaseSweepTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(deps: SupervisorManagerDeps) {
     this.deps = deps;
+  }
+
+  private ensureLeaseSweepRunning(): void {
+    if (this.leaseSweepTimer) return;
+    this.leaseSweepTimer = setInterval(() => {
+      this.sweepExpiredExternalSessions();
+    }, EXTERNAL_LEASE_SWEEP_INTERVAL_MS);
+    this.leaseSweepTimer.unref?.();
+  }
+
+  private stopLeaseSweepIfIdle(): void {
+    if (!this.leaseSweepTimer) return;
+    for (const entry of this.active.values()) {
+      if (entry.mode === 'external' && !entry.stopping) {
+        return;
+      }
+    }
+    clearInterval(this.leaseSweepTimer);
+    this.leaseSweepTimer = null;
+  }
+
+  private sweepExpiredExternalSessions(): void {
+    const nowMs = Date.now();
+    const expired: ActiveSupervisorEntry[] = [];
+    for (const entry of this.active.values()) {
+      if (entry.mode !== 'external' || entry.stopping) continue;
+      if (entry.waiters.length > 0) {
+        entry.lastSeenAt = nowMs;
+        continue;
+      }
+      const session = this.getSession(entry.workflowId, entry.runId, entry.supervisorId);
+      const status = session?.status;
+      const effectiveTtl =
+        status === 'diagnosing' || status === 'acting'
+          ? Math.max(entry.leaseTtlMs, DEFAULT_EXTERNAL_ACTIVE_LEASE_MS)
+          : entry.leaseTtlMs;
+      if (nowMs - entry.lastSeenAt > effectiveTtl) {
+        expired.push(entry);
+      }
+    }
+
+    for (const entry of expired) {
+      const k = keyOf(entry.workflowId, entry.runId, entry.supervisorId);
+      if (this.active.get(k) !== entry) continue;
+      entry.stopping = true;
+      this.active.delete(k);
+      this.flushWaiters(entry, []);
+      this.syncRunTimeouts(entry.workflowId, entry.runId);
+      const run = this.deps.getRun(entry.workflowId, entry.runId);
+      const session = this.getSession(entry.workflowId, entry.runId, entry.supervisorId);
+      if (run && session && isSupervisorStatusLive(session.status)) {
+        const nowIso = new Date().toISOString();
+        const reason = '外部监工连接已超时断开，可在 Web 端继续恢复或重新附着';
+        this.emitSupervisorState(run, {
+          ...session,
+          status: 'paused',
+          activeNodeId: undefined,
+          summary: reason,
+          endedAt: nowIso,
+          updatedAt: nowIso,
+        });
+        this.appendEvent(
+          entry.workflowId,
+          entry.runId,
+          {
+            kind: 'system',
+            ok: false,
+            summary: reason,
+          },
+          entry.supervisorId
+        );
+      }
+    }
+
+    this.stopLeaseSweepIfIdle();
+  }
+
+  touchHeartbeat(workflowId: string, runId: string, supervisorId?: string): boolean {
+    const entry = this.resolveActiveEntry(workflowId, runId, supervisorId);
+    if (!entry || entry.stopping) return false;
+    entry.lastSeenAt = Date.now();
+    return true;
   }
 
   private getActiveEntriesForRun(workflowId: string, runId: string): ActiveSupervisorEntry[] {
@@ -706,9 +798,13 @@ export class SupervisorManager {
       ? createId('sup')
       : existingSession!.id || DEFAULT_SUPERVISOR_ID;
 
+    const requestedMode: SupervisorMode =
+      rawConfig?.mode === 'external' ? 'external' : 'managed';
+
     const mergedConfig = normalizeSupervisorConfig({
       ...(!isFreshSession && existingSession?.config ? existingSession.config : {}),
       ...(rawConfig || {}),
+      mode: requestedMode,
       ...(explicitAnchor ? { anchorNodeId: explicitAnchor } : {}),
       ...(explicitScope ? { scopeNodeIds: explicitScope } : {}),
       ...(explicitContext ? { contextNodeIds: explicitContext } : {}),
@@ -716,8 +812,11 @@ export class SupervisorManager {
       enabled: true,
     });
 
-    const manifest = await this.resolveSupervisorTool(mergedConfig.supervisorToolId);
-    if (!manifest) {
+    const manifest =
+      requestedMode === 'managed'
+        ? await this.resolveSupervisorTool(mergedConfig.supervisorToolId)
+        : undefined;
+    if (requestedMode === 'managed' && !manifest) {
       throw new Error(
         '未安装监工插件（mode: "supervisor"）。请先在工具管理中安装 plugins/supervisor.json。'
       );
@@ -754,7 +853,8 @@ export class SupervisorManager {
     const state = createInitialSupervisorState(
       {
         ...mergedConfig,
-        supervisorToolId: manifest.id,
+        mode: requestedMode,
+        ...(manifest ? { supervisorToolId: manifest.id } : {}),
         ...(resolvedAnchorNodeId ? { anchorNodeId: resolvedAnchorNodeId } : {}),
         ...(resolvedScopeNodeIds ? { scopeNodeIds: resolvedScopeNodeIds } : {}),
         ...(resolvedContextNodeIds ? { contextNodeIds: resolvedContextNodeIds } : {}),
@@ -775,18 +875,81 @@ export class SupervisorManager {
       if (existingSession.context && Object.keys(existingSession.context).length > 0) {
         state.context = { ...existingSession.context };
       }
-      if (existingSession.externalUrl) {
+      if (!state.externalUrl && existingSession.externalUrl) {
         state.externalUrl = existingSession.externalUrl;
       }
     }
 
+    const k = keyOf(workflowId, runId, supervisorId);
+    const scopeNote =
+      resolvedLabel && resolvedLabel !== '全流程' ? ` · 范围：${resolvedLabel}` : '';
+
+    if (requestedMode === 'external') {
+      const clientLabel = mergedConfig.clientLabel;
+      const clientTag = clientLabel ? ` (${clientLabel})` : '';
+      state.mode = 'external';
+      if (clientLabel) state.clientLabel = clientLabel;
+      state.status = 'watching';
+      state.pid = undefined;
+      state.endedAt = undefined;
+      state.escalationReason = undefined;
+      state.lastHeartbeatAt = new Date().toISOString();
+      state.summary =
+        options.initialTrigger?.summary || `外部监工${clientTag}已附着，持续巡检流水线`;
+
+      this.seqCounter += 1;
+      const entry: ActiveSupervisorEntry = {
+        workflowId,
+        runId,
+        supervisorId,
+        mode: 'external',
+        ...(clientLabel ? { clientLabel } : {}),
+        ...(resolvedAnchorNodeId ? { anchorNodeId: resolvedAnchorNodeId } : {}),
+        ...(resolvedScopeNodeIds ? { scopeNodeIds: new Set(resolvedScopeNodeIds) } : {}),
+        ...(resolvedContextNodeIds ? { contextNodeIds: new Set(resolvedContextNodeIds) } : {}),
+        startedSeq: this.seqCounter,
+        idleTimeoutMs: mergedConfig.idleTimeoutMs,
+        maxDurationMs: mergedConfig.maxDurationMs,
+        lastSeenAt: Date.now(),
+        leaseTtlMs: mergedConfig.leaseTtlMs ?? DEFAULT_EXTERNAL_WATCHING_LEASE_MS,
+        queue: [],
+        waiters: [],
+        stderrTail: '',
+        stopping: false,
+      };
+      this.active.set(k, entry);
+      this.ensureLeaseSweepRunning();
+      this.syncRunTimeouts(workflowId, runId);
+      this.emitSupervisorState(run, state);
+
+      this.appendEvent(
+        workflowId,
+        runId,
+        {
+          kind: 'system',
+          trigger: options.initialTrigger?.kind,
+          summary: mergedConfig.goal
+            ? `外部监工${clientTag}已附着${scopeNote} · 目标：${mergedConfig.goal}`
+            : `外部监工${clientTag}已附着${scopeNote} · 监督本次流水线执行并处理卡点`,
+        },
+        supervisorId
+      );
+
+      if (options.initialTrigger) {
+        this.enqueueTrigger(workflowId, runId, options.initialTrigger, { supervisorId });
+      }
+
+      return state;
+    }
+
+    state.mode = 'managed';
     state.status = 'watching';
     state.endedAt = undefined;
     state.escalationReason = undefined;
     state.summary = options.initialTrigger?.summary || '监工已启动，持续巡检流水线';
 
     const serverUrl = this.deps.getServerUrl();
-    const renderedCommand = renderTemplate(manifest.command, {
+    const renderedCommand = renderTemplate(manifest!.command, {
       params: {
         goal: mergedConfig.goal || '',
         profile: mergedConfig.profile || '',
@@ -804,7 +967,7 @@ export class SupervisorManager {
         ...(resolvedScopeNodeIds ? { scopeNodeIds: resolvedScopeNodeIds.join(',') } : {}),
       },
       parent: { output: '', outputFile: '' },
-      node: { id: manifest.id, title: manifest.name },
+      node: { id: manifest!.id, title: manifest!.name },
     });
 
     const shell = process.env.SHELL || '/bin/zsh';
@@ -832,12 +995,12 @@ export class SupervisorManager {
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
-    const k = keyOf(workflowId, runId, supervisorId);
     this.seqCounter += 1;
     const entry: ActiveSupervisorEntry = {
       workflowId,
       runId,
       supervisorId,
+      mode: 'managed',
       ...(resolvedAnchorNodeId ? { anchorNodeId: resolvedAnchorNodeId } : {}),
       ...(resolvedScopeNodeIds ? { scopeNodeIds: new Set(resolvedScopeNodeIds) } : {}),
       ...(resolvedContextNodeIds ? { contextNodeIds: new Set(resolvedContextNodeIds) } : {}),
@@ -846,6 +1009,8 @@ export class SupervisorManager {
       maxDurationMs: mergedConfig.maxDurationMs,
       child,
       manifest,
+      lastSeenAt: Date.now(),
+      leaseTtlMs: 0,
       queue: [],
       waiters: [],
       stderrTail: '',
@@ -857,8 +1022,6 @@ export class SupervisorManager {
     state.pid = child.pid;
     this.emitSupervisorState(run, state);
 
-    const scopeNote =
-      resolvedLabel && resolvedLabel !== '全流程' ? ` · 范围：${resolvedLabel}` : '';
     this.appendEvent(
       workflowId,
       runId,
@@ -1089,6 +1252,7 @@ export class SupervisorManager {
     if (!entry || entry.stopping) {
       return { active: false, triggers: [] };
     }
+    entry.lastSeenAt = Date.now();
     if (entry.queue.length > 0) {
       return { active: true, triggers: entry.queue.splice(0, entry.queue.length) };
     }
@@ -1101,6 +1265,9 @@ export class SupervisorManager {
         settled = true;
         clearTimeout(timer);
         const current = this.active.get(entryKey);
+        if (current && !current.stopping) {
+          current.lastSeenAt = Date.now();
+        }
         resolve({ active: Boolean(current && !current.stopping), triggers });
       };
       const timer = setTimeout(() => {
@@ -1195,6 +1362,20 @@ export class SupervisorManager {
       nextStatus === 'stopped' ||
       nextStatus === 'failed' ||
       nextStatus === 'paused';
+    const isDetachingExternal = isTerminal || nextStatus === 'escalated';
+
+    const activeKey = keyOf(workflowId, runId, targetId);
+    const activeEntry = this.active.get(activeKey);
+    if (activeEntry && !activeEntry.stopping) {
+      activeEntry.lastSeenAt = Date.now();
+      if (activeEntry.mode === 'external' && isDetachingExternal) {
+        activeEntry.stopping = true;
+        this.active.delete(activeKey);
+        this.flushWaiters(activeEntry, []);
+        this.syncRunTimeouts(workflowId, runId);
+        this.stopLeaseSweepIfIdle();
+      }
+    }
 
     const nextState: SupervisorRuntimeState = {
       ...base,
@@ -1217,6 +1398,7 @@ export class SupervisorManager {
             : base.escalationReason,
       context: nextContext,
       externalUrl: nextExternalUrl,
+      ...(base.mode === 'external' ? { lastHeartbeatAt: now } : {}),
       updatedAt: now,
       ...(isTerminal ? { endedAt: base.endedAt || now } : { endedAt: undefined }),
     };
@@ -1265,9 +1447,12 @@ export class SupervisorManager {
       detail: { message },
     };
 
-    // If target supervisor is not actively running, start/resume it first
+    // If target supervisor is not actively running, start/resume it first (as managed supervisor)
     if (!targetId || !this.isRunning(workflowId, runId, targetId)) {
-      const state = await this.start(workflowId, runId, targetSession?.config, {
+      const resumeConfig = targetSession?.config
+        ? { ...targetSession.config, mode: 'managed' as const }
+        : undefined;
+      const state = await this.start(workflowId, runId, resumeConfig, {
         ...(targetId ? { supervisorId: targetId } : {}),
         initialTrigger: trigger,
       });
@@ -1316,7 +1501,10 @@ export class SupervisorManager {
       entry.stopping = true;
       this.active.delete(k);
       this.flushWaiters(entry, []);
-      await killProcessGroup(entry.child);
+      if (entry.child) {
+        await killProcessGroup(entry.child);
+      }
+      this.stopLeaseSweepIfIdle();
     }
 
     const run = this.deps.getRun(workflowId, runId);
@@ -1404,6 +1592,10 @@ export class SupervisorManager {
   }
 
   async stopAll(): Promise<void> {
+    if (this.leaseSweepTimer) {
+      clearInterval(this.leaseSweepTimer);
+      this.leaseSweepTimer = null;
+    }
     const entries = Array.from(this.active.values());
     await Promise.all(
       entries.map((entry) =>

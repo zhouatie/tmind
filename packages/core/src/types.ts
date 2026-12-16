@@ -295,6 +295,8 @@ export interface TreeViewStats {
   skipped: number;
 }
 
+export type SupervisorMode = 'managed' | 'external';
+
 export type SupervisorStatus =
   | 'idle'
   | 'watching'
@@ -331,11 +333,16 @@ export type SupervisorActionType =
 
 export interface SupervisorConfig {
   enabled: boolean;
+  mode?: SupervisorMode;
   goal?: string;
   anchorNodeId?: string;
   scopeNodeIds?: string[];
   contextNodeIds?: string[];
   label?: string;
+  clientLabel?: string;
+  externalUrl?: string;
+  leaseTtlMs?: number;
+  disablePresetSupervisors?: boolean;
   maxInterventions?: number;
   maxNodeRetries?: number;
   idleTimeoutMs?: number;
@@ -370,6 +377,8 @@ export interface SupervisorEvent {
 
 export interface SupervisorRuntimeState {
   id?: string;
+  mode?: SupervisorMode;
+  clientLabel?: string;
   anchorNodeId?: string;
   label?: string;
   scopeNodeIds?: string[];
@@ -387,6 +396,7 @@ export interface SupervisorRuntimeState {
   context?: Record<string, string>;
   /** Optional external URL reported by the supervisor plugin for opening its session */
   externalUrl?: string;
+  lastHeartbeatAt?: string;
   startedAt?: string;
   updatedAt: string;
   endedAt?: string;
@@ -426,6 +436,7 @@ export interface WorkflowRun {
   name: string;
   status: RunStatus;
   inputs: Record<string, unknown>;
+  baseContext?: Record<string, string>;
   paramOverridesByNode?: Record<string, Record<string, unknown>>;
   includedNodeIds?: string[];
   snapshot?: WorkflowRunSnapshot;

@@ -402,12 +402,21 @@ export class RunStore {
     options: {
       name?: string;
       inputs?: Record<string, unknown>;
+      baseContext?: Record<string, string>;
       paramOverridesByNode?: Record<string, Record<string, unknown>>;
       includedNodeIds?: string[];
     } = {}
   ): WorkflowRun {
     const now = new Date().toISOString();
     const resolvedInputs = resolveWorkflowInputs(doc, options.inputs);
+    const cleanedBaseContext: Record<string, string> = {};
+    if (options.baseContext && typeof options.baseContext === 'object' && !Array.isArray(options.baseContext)) {
+      for (const [k, v] of Object.entries(options.baseContext)) {
+        if (typeof v === 'string' && v.trim()) {
+          cleanedBaseContext[k] = v.trim();
+        }
+      }
+    }
     const cleanedOverrides: Record<string, Record<string, unknown>> = {};
     if (options.paramOverridesByNode && typeof options.paramOverridesByNode === 'object') {
       for (const [nodeId, params] of Object.entries(options.paramOverridesByNode)) {
@@ -435,6 +444,7 @@ export class RunStore {
       name: deriveRunName(doc, resolvedInputs, existing.length, options.name, cleanedOverrides),
       status: 'running',
       inputs: resolvedInputs,
+      ...(Object.keys(cleanedBaseContext).length > 0 ? { baseContext: cleanedBaseContext } : {}),
       ...(Object.keys(cleanedOverrides).length > 0
         ? { paramOverridesByNode: cleanedOverrides }
         : {}),

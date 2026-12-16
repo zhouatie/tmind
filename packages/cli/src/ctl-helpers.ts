@@ -1,0 +1,681 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import {
+  ensureDir,
+  getServerInfoFile,
+  getTmindHome,
+  type SupervisorActionType,
+  type SupervisorEvent,
+  type SupervisorStatus,
+} from '@tmind/core';
+
+export interface ServerDiscoveryResult {
+  serverUrl: string;
+  started: boolean;
+  pid?: number;
+}
+
+export function resolveControlServerUrl(explicitUrl?: string): string {
+  if (explicitUrl?.trim()) {
+    return explicitUrl.trim().replace(/\/+$/, '');
+  }
+  if (process.env.TMIND_SERVER_URL?.trim()) {
+    return process.env.TMIND_SERVER_URL.trim().replace(/\/+$/, '');
+  }
+  const infoPath = getServerInfoFile();
+  if (fs.existsSync(infoPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(infoPath, 'utf-8')) as { url?: string };
+      if (parsed?.url?.trim()) {
+        return parsed.url.trim().replace(/\/+$/, '');
+      }
+    } catch {
+      // ignore invalid server.json
+    }
+  }
+  return 'http://127.0.0.1:3456';
+}
+
+export async function isServerHealthy(serverUrl: string, timeoutMs = 1500): Promise<boolean> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(`${serverUrl.replace(/\/+$/, '')}/api/health`, {
+      signal: controller.signal,
+    });
+    if (!res.ok) return false;
+    const data = (await res.json().catch(() => null)) as { ok?: boolean } | null;
+    return Boolean(data?.ok);
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function isLocalServerUrl(urlStr: string): boolean {
+  try {
+    const parsed = new URL(urlStr);
+    return (
+      parsed.hostname === '127.0.0.1' ||
+      parsed.hostname === 'localhost' ||
+      parsed.hostname === '::1' ||
+      parsed.hostname === '0.0.0.0'
+    );
+  } catch {
+    return false;
+  }
+}
+
+export async function ensureServerReady(options: {
+  explicitUrl?: string;
+  autoStart?: boolean;
+  cliEntryPath: string;
+  startupTimeoutMs?: number;
+}): Promise<ServerDiscoveryResult> {
+  const candidateUrl = resolveControlServerUrl(options.explicitUrl);
+  if (await isServerHealthy(candidateUrl)) {
+    return { serverUrl: candidateUrl, started: false };
+  }
+
+  const autoStart = options.autoStart !== false;
+  if (!autoStart) {
+    throw new Error(
+      `tmind 服务未运行（目标地址：${candidateUrl}）。请先运行 "tmind" 启动服务，或移除 --no-auto-start 允许后台自动拉起。`
+    );
+  }
+
+  if (options.explicitUrl?.trim() && !isLocalServerUrl(options.explicitUrl.trim())) {
+    throw new Error(
+      `无法连接到指定的远程 tmind 服务：${candidateUrl}`
+    );
+  }
+
+  let host = '127.0.0.1';
+  let port = '3456';
+  try {
+    const parsed = new URL(candidateUrl);
+    if (parsed.hostname && isLocalServerUrl(candidateUrl)) {
+      host = parsed.hostname;
+    }
+    if (parsed.port) {
+      port = parsed.port;
+    }
+  } catch {
+    // use defaults
+  }
+
+  const homeDir = getTmindHome();
+  ensureDir(homeDir);
+  const logPath = path.join(homeDir, 'server.log');
+  const logFd = fs.openSync(logPath, 'a');
+  let childPid: number | undefined;
+  try {
+    const child = spawn(
+      process.execPath,
+      [options.cliEntryPath, '--no-open', '--host', host, '--port', port],
+      {
+        cwd: process.cwd(),
+        env: { ...process.env },
+        detached: true,
+        stdio: ['ignore', logFd, logFd],
+      }
+    );
+    childPid = child.pid;
+    child.unref();
+  } finally {
+    fs.closeSync(logFd);
+  }
+
+  const deadline = Date.now() + (options.startupTimeoutMs ?? 8000);
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 150));
+    const latestUrl = resolveControlServerUrl(options.explicitUrl);
+    if (await isServerHealthy(latestUrl, 1000)) {
+      return { serverUrl: latestUrl, started: true, pid: childPid };
+    }
+    if (latestUrl !== candidateUrl && (await isServerHealthy(candidateUrl, 1000))) {
+      return { serverUrl: candidateUrl, started: true, pid: childPid };
+    }
+  }
+
+  throw new Error(
+    `尝试后台拉起 tmind 服务超时（目标：${candidateUrl}）。可查看日志：${logPath}`
+  );
+}
+
+export function buildWebRunUrl(
+  serverUrl: string,
+  workflowId: string,
+  runId: string,
+  supervisorId?: string
+): string {
+  const base = serverUrl.replace(/\/+$/, '');
+  const params = new URLSearchParams({
+    workflow: workflowId,
+    run: runId,
+  });
+  if (supervisorId) {
+    params.set('supervisor', supervisorId);
+  }
+  return `${base}/?${params.toString()}`;
+}
+
+export function detectExternalClientMetadata(): {
+  clientLabel?: string;
+  externalUrl?: string;
+} {
+  const env = process.env;
+  let clientLabel = env.TMIND_SUPERVISOR_CLIENT?.trim() || undefined;
+  if (!clientLabel) {
+    if (env.T3_ACP_MCP_NODE || env.T3_ACP_MCP_CALL || env.T3_THREAD_ID || env.T3_CODE) {
+      clientLabel = 'T3';
+    } else if (env.PI_SESSION_ID || env.PI_CODING_AGENT || env.PI_CLI) {
+      clientLabel = 'pi';
+    } else if (env.CLAUDECODE || env.CLAUDE_CODE_ENTRYPOINT) {
+      clientLabel = 'Claude';
+    } else if (env.CODEX_THREAD_ID || env.CODEX_SANDBOX) {
+      clientLabel = 'Codex';
+    }
+  }
+
+  const externalUrl =
+    env.TMIND_SUPERVISOR_URL?.trim() ||
+    env.T3_THREAD_URL?.trim() ||
+    undefined;
+
+  return {
+    ...(clientLabel ? { clientLabel } : {}),
+    ...(externalUrl ? { externalUrl } : {}),
+  };
+}
+
+export async function ctlFetchJson<T = unknown>(
+  serverUrl: string,
+  reqPath: string,
+  init?: RequestInit
+): Promise<T> {
+  const res = await fetch(`${serverUrl.replace(/\/+$/, '')}${reqPath}`, {
+    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
+    ...init,
+  });
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    const msg =
+      data && typeof data === 'object' && 'error' in data
+        ? String(data.error || res.statusText)
+        : `HTTP ${res.status}`;
+    throw new Error(msg);
+  }
+  return data as T;
+}
+
+export interface InspectNodeItem {
+  id: string;
+  parentId: string | null;
+  kind: 'root' | 'tool';
+  toolId?: string;
+  toolName?: string;
+  title: string;
+  resolvedTitle?: string;
+  mode?: string;
+  capabilities?: string[];
+  allowSupervisorContinue?: boolean;
+  supportsFollowUp?: boolean;
+  canFollowUpNow?: boolean;
+  supervisorRole?: 'root' | 'scope' | 'context';
+  status: string;
+  waitingReason?: string;
+  attemptCount?: number;
+  stalledAt?: string;
+  exitCode?: number | null;
+  error?: string;
+  cwd?: string;
+  externalUrl?: string;
+  outputTail?: string;
+  treeViewSummary?: {
+    filePath: string;
+    selectable: boolean;
+    stats?: {
+      totalLeaves: number;
+      enabledLeaves: number;
+      passed: number;
+      failed: number;
+      blocked: number;
+      running: number;
+      pending: number;
+      skipped: number;
+    };
+    failedItems?: Array<{
+      id: string;
+      title: string;
+      path: string;
+      status: string;
+      error?: string;
+      logSnippet?: string;
+      screenshotPath?: string;
+      reportPath?: string;
+    }>;
+  };
+}
+
+export interface InspectSnapshot {
+  workflow: { id: string; name: string; note?: string };
+  run: {
+    id: string;
+    name: string;
+    status: string;
+    inputs?: Record<string, unknown>;
+    baseContext?: Record<string, string>;
+    includedNodeIds?: string[];
+    scopeNodeIds?: string[];
+    contextNodeIds?: string[];
+    supervisor?: {
+      id?: string;
+      mode?: string;
+      clientLabel?: string;
+      status: SupervisorStatus;
+      interventions: number;
+      maxInterventions: number;
+      nodeRetries?: Record<string, number>;
+      summary?: string;
+      config?: {
+        goal?: string;
+        maxInterventions?: number;
+        maxNodeRetries?: number;
+        allowShell?: boolean;
+      };
+    } | null;
+  };
+  nodes: InspectNodeItem[];
+}
+
+export interface SupervisorTriggerItem {
+  id: string;
+  kind: string;
+  timestamp: string;
+  nodeId?: string;
+  nodeTitle?: string;
+  summary: string;
+  detail?: Record<string, unknown>;
+}
+
+export interface SupervisorWaitResult {
+  outcome: 'action_needed' | 'settled_healthy' | 'stopped' | 'timeout';
+  active: boolean;
+  serverUrl: string;
+  webUrl: string;
+  workflowId: string;
+  runId: string;
+  supervisorId?: string;
+  triggers: SupervisorTriggerItem[];
+  snapshot?: InspectSnapshot;
+  logsByNode?: Record<string, string>;
+}
+
+function getScopedToolNodes(snapshot: InspectSnapshot): InspectNodeItem[] {
+  const allTools = (snapshot.nodes || []).filter((n) => n.kind === 'tool');
+  const rawScope =
+    Array.isArray(snapshot.run?.scopeNodeIds) && snapshot.run.scopeNodeIds.length > 0
+      ? snapshot.run.scopeNodeIds
+      : Array.isArray(snapshot.run?.includedNodeIds) && snapshot.run.includedNodeIds.length > 0
+        ? snapshot.run.includedNodeIds
+        : null;
+  if (!rawScope) return allTools;
+  const scopeSet = new Set(rawScope);
+  return allTools.filter((n) => scopeSet.has(n.id));
+}
+
+function getUpstreamContextNodes(snapshot: InspectSnapshot): InspectNodeItem[] {
+  const scopedIds = new Set(getScopedToolNodes(snapshot).map((n) => n.id));
+  const rawContext =
+    Array.isArray(snapshot.run?.contextNodeIds) && snapshot.run.contextNodeIds.length > 0
+      ? snapshot.run.contextNodeIds
+      : null;
+  if (rawContext) {
+    const ctxSet = new Set(rawContext);
+    return (snapshot.nodes || []).filter((n) => n.kind === 'tool' && ctxSet.has(n.id) && !scopedIds.has(n.id));
+  }
+  return (snapshot.nodes || []).filter(
+    (n) => n.kind === 'tool' && n.supervisorRole === 'context' && !scopedIds.has(n.id)
+  );
+}
+
+function isPipelineHealthyAndDone(snapshot: InspectSnapshot): boolean {
+  const scoped = getScopedToolNodes(snapshot);
+  if (scoped.length === 0) return true;
+  for (const node of scoped) {
+    if (node.status !== 'success' && node.status !== 'ready') {
+      return false;
+    }
+    const stats = node.treeViewSummary?.stats;
+    if (stats && (stats.failed > 0 || stats.blocked > 0)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export async function waitForSupervisorEvent(options: {
+  serverUrl: string;
+  workflowId: string;
+  runId: string;
+  supervisorId?: string;
+  timeoutSeconds?: number;
+  pollWaitMs?: number;
+  logTailLines?: number;
+}): Promise<SupervisorWaitResult> {
+  const { serverUrl, workflowId, runId, supervisorId } = options;
+  const timeoutMs = Math.max(1, (options.timeoutSeconds ?? 180) * 1000);
+  const pollSliceMs = Math.max(200, Math.min(25_000, options.pollWaitMs ?? 25_000));
+  const logTailLines = Math.max(20, Math.min(500, options.logTailLines ?? 120));
+  const runBase = `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}`;
+  const supQuery = supervisorId ? `supervisorId=${encodeURIComponent(supervisorId)}` : '';
+  const withSup = (p: string) =>
+    supQuery ? `${p}${p.includes('?') ? '&' : '?'}${supQuery}` : p;
+  const webUrl = buildWebRunUrl(serverUrl, workflowId, runId, supervisorId);
+
+  const deadline = Date.now() + timeoutMs;
+
+  while (true) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      const snapshot = await ctlFetchJson<InspectSnapshot>(
+        serverUrl,
+        withSup(`${runBase}/inspect`)
+      ).catch(() => undefined);
+      return {
+        outcome: 'timeout',
+        active: true,
+        serverUrl,
+        webUrl,
+        workflowId,
+        runId,
+        ...(supervisorId ? { supervisorId } : {}),
+        triggers: [],
+        ...(snapshot ? { snapshot } : {}),
+      };
+    }
+
+    const waitMs = Math.max(200, Math.min(pollSliceMs, remaining));
+    const pollRes = await ctlFetchJson<{
+      active: boolean;
+      triggers: SupervisorTriggerItem[];
+    }>(serverUrl, withSup(`${runBase}/supervisor/next-trigger?waitMs=${Math.floor(waitMs)}`));
+
+    if (!pollRes.active) {
+      const snapshot = await ctlFetchJson<InspectSnapshot>(
+        serverUrl,
+        withSup(`${runBase}/inspect`)
+      ).catch(() => undefined);
+      return {
+        outcome: 'stopped',
+        active: false,
+        serverUrl,
+        webUrl,
+        workflowId,
+        runId,
+        ...(supervisorId ? { supervisorId } : {}),
+        triggers: [],
+        ...(snapshot ? { snapshot } : {}),
+      };
+    }
+
+    const triggers = Array.isArray(pollRes.triggers) ? pollRes.triggers : [];
+    if (triggers.length === 0) {
+      continue;
+    }
+
+    const snapshot = await ctlFetchJson<InspectSnapshot>(
+      serverUrl,
+      withSup(`${runBase}/inspect`)
+    );
+    const scopedNodes = getScopedToolNodes(snapshot);
+    const hasUserGuidance = triggers.some((t) => t.kind === 'user_guidance');
+    const isOnlyRunSettled = triggers.every((t) => t.kind === 'run:settled');
+    const hasRunningNodes = scopedNodes.some((n) => n.status === 'running');
+    const hasActionableProblems = scopedNodes.some(
+      (n) =>
+        n.status === 'failed' ||
+        n.status === 'waiting' ||
+        Boolean(n.stalledAt) ||
+        (n.treeViewSummary?.failedItems?.length || 0) > 0
+    );
+
+    // Filter noisy intermediate run:settled events while sibling nodes are still healthy and running
+    if (isOnlyRunSettled && hasRunningNodes && !hasActionableProblems && !hasUserGuidance) {
+      continue;
+    }
+
+    if (isPipelineHealthyAndDone(snapshot) && !hasUserGuidance) {
+      return {
+        outcome: 'settled_healthy',
+        active: true,
+        serverUrl,
+        webUrl,
+        workflowId,
+        runId,
+        ...(supervisorId ? { supervisorId } : {}),
+        triggers,
+        snapshot,
+      };
+    }
+
+    // Collect relevant logs for affected nodes so the external agent has complete evidence in one turn
+    const targetLogIds = new Set<string>();
+    const scopedIdSet = new Set(scopedNodes.map((n) => n.id));
+    for (const t of triggers) {
+      if (t.nodeId && (scopedIdSet.size === 0 || scopedIdSet.has(t.nodeId))) {
+        targetLogIds.add(t.nodeId);
+      }
+    }
+    for (const n of scopedNodes) {
+      if (
+        n.status === 'failed' ||
+        n.status === 'waiting' ||
+        Boolean(n.stalledAt) ||
+        (n.treeViewSummary?.failedItems?.length || 0) > 0 ||
+        (n.mode === 'daemon' && targetLogIds.size > 0)
+      ) {
+        targetLogIds.add(n.id);
+      }
+    }
+
+    const logsByNode: Record<string, string> = {};
+    await Promise.all(
+      Array.from(targetLogIds).map(async (nid) => {
+        try {
+          const data = await ctlFetchJson<{ logs?: string }>(
+            serverUrl,
+            `${runBase}/nodes/${encodeURIComponent(nid)}/logs?tail=${logTailLines}`
+          );
+          if (data?.logs) {
+            logsByNode[nid] = data.logs;
+          }
+        } catch {
+          // ignore individual log fetch errors
+        }
+      })
+    );
+
+    return {
+      outcome: 'action_needed',
+      active: true,
+      serverUrl,
+      webUrl,
+      workflowId,
+      runId,
+      ...(supervisorId ? { supervisorId } : {}),
+      triggers,
+      snapshot,
+      logsByNode,
+    };
+  }
+}
+
+function formatNodeLine(n: InspectNodeItem): string {
+  const parts = [
+    `- \`${n.id}\` (${n.resolvedTitle || n.title})`,
+    `tool=${n.toolId || 'unknown'}`,
+    `status=**${n.status}${n.waitingReason ? `(${n.waitingReason})` : ''}**`,
+    n.mode && n.mode !== 'oneshot' ? `mode=${n.mode}` : null,
+    n.attemptCount ? `attempts=${n.attemptCount}` : null,
+    n.stalledAt ? `STALLED` : null,
+    n.exitCode !== undefined && n.exitCode !== null && n.exitCode !== 0
+      ? `exit=${n.exitCode}`
+      : null,
+    n.supportsFollowUp ? `followUp=${n.canFollowUpNow ? 'READY' : 'unavailable'}` : null,
+    n.allowSupervisorContinue === false ? 'HUMAN_GATE_ONLY' : null,
+    n.capabilities?.length ? `caps=[${n.capabilities.join(',')}]` : null,
+    n.cwd ? `cwd=${n.cwd}` : null,
+    n.error ? `error="${n.error}"` : null,
+  ].filter(Boolean);
+
+  let line = parts.join(' | ');
+  if (n.treeViewSummary?.stats) {
+    const s = n.treeViewSummary.stats;
+    line += `\n  treeView(${n.treeViewSummary.selectable ? 'selectable' : 'readonly'}): passed=${s.passed} failed=${s.failed} blocked=${s.blocked} running=${s.running} pending=${s.pending}`;
+    for (const item of (n.treeViewSummary.failedItems || []).slice(0, 12)) {
+      line += `\n    * [${item.status}] id=\`${item.id}\` "${item.path}"${item.error ? ` — ${item.error.slice(0, 260)}` : ''}${item.screenshotPath ? ` screenshot=${item.screenshotPath}` : ''}${item.reportPath ? ` report=${item.reportPath}` : ''}`;
+    }
+  }
+  return line;
+}
+
+export function formatWaitResultMarkdown(result: SupervisorWaitResult): string {
+  const lines: string[] = [];
+  const wfName = result.snapshot?.workflow?.name || result.workflowId;
+  const runName = result.snapshot?.run?.name || result.runId;
+  const runStatus = result.snapshot?.run?.status || 'unknown';
+  const sup = result.snapshot?.run?.supervisor;
+  const goal = sup?.config?.goal;
+
+  lines.push(`## Supervisor Wait Result: \`${result.outcome}\``);
+  lines.push(`- Workflow: ${wfName} (\`${result.workflowId}\`)`);
+  lines.push(`- Run: ${runName} (\`${result.runId}\`, status=\`${runStatus}\`)`);
+  if (result.supervisorId || sup?.id) {
+    const budget = sup
+      ? ` · interventions=${sup.interventions}/${sup.maxInterventions} · maxNodeRetries=${sup.config?.maxNodeRetries ?? 3}`
+      : '';
+    lines.push(`- Supervisor: \`${result.supervisorId || sup?.id}\` (active=${result.active}${budget})`);
+  }
+  if (result.snapshot?.run?.baseContext?.cwd) {
+    lines.push(`- Working Directory: \`${result.snapshot.run.baseContext.cwd}\``);
+  }
+  if (goal) {
+    lines.push(`- Goal: ${goal}`);
+  }
+  lines.push(`- Web UI: ${result.webUrl}`);
+
+  if (result.triggers.length > 0) {
+    lines.push('');
+    lines.push('### Triggers');
+    for (const t of result.triggers) {
+      lines.push(`- [${t.kind}]${t.nodeId ? ` (\`${t.nodeId}\`)` : ''} ${t.summary}`);
+    }
+  }
+
+  if (result.snapshot) {
+    const scoped = getScopedToolNodes(result.snapshot);
+    lines.push('');
+    lines.push('### Scoped Nodes');
+    if (scoped.length === 0) {
+      lines.push('- (none)');
+    } else {
+      for (const n of scoped) {
+        lines.push(formatNodeLine(n));
+      }
+    }
+
+    const upstream = getUpstreamContextNodes(result.snapshot);
+    if (upstream.length > 0) {
+      lines.push('');
+      lines.push('### Upstream Context Nodes (available for diagnosis / follow-up)');
+      for (const n of upstream) {
+        lines.push(formatNodeLine(n));
+      }
+    }
+  }
+
+  if (result.logsByNode && Object.keys(result.logsByNode).length > 0) {
+    lines.push('');
+    lines.push('### Relevant Node Logs');
+    for (const [nid, logText] of Object.entries(result.logsByNode)) {
+      lines.push(`#### Node \`${nid}\``);
+      lines.push('```');
+      lines.push(logText.slice(-4000));
+      lines.push('```');
+    }
+  }
+
+  return lines.join('\n');
+}
+
+export function buildSupervisorReportPayload(opts: {
+  supervisorId?: string;
+  status?: string;
+  summary?: string;
+  detail?: string;
+  kind?: string;
+  action?: string;
+  nodeId?: string;
+  nodeTitle?: string;
+  ok?: string;
+  incrementInterventions?: boolean;
+  incrementNodeRetry?: string;
+  escalationReason?: string;
+  externalUrl?: string;
+}): Record<string, unknown> {
+  const payload: Record<string, unknown> = {};
+  if (opts.supervisorId) payload.supervisorId = opts.supervisorId;
+  if (opts.status) payload.status = opts.status as SupervisorStatus;
+  if (opts.summary !== undefined) payload.summary = opts.summary;
+  if (opts.incrementInterventions) payload.incrementInterventions = true;
+  if (opts.incrementNodeRetry) payload.incrementNodeRetry = opts.incrementNodeRetry;
+  if (opts.escalationReason !== undefined) payload.escalationReason = opts.escalationReason;
+  if (opts.externalUrl !== undefined) payload.externalUrl = opts.externalUrl;
+  if (opts.nodeId) {
+    payload.activeNodeId = opts.status === 'completed' || opts.status === 'watching' ? null : opts.nodeId;
+  } else if (opts.status === 'completed' || opts.status === 'escalated' || opts.status === 'stopped') {
+    payload.activeNodeId = null;
+  }
+
+  const parsedOk =
+    opts.ok === 'true' || opts.ok === '1'
+      ? true
+      : opts.ok === 'false' || opts.ok === '0'
+        ? false
+        : undefined;
+
+  const inferredKind =
+    opts.kind ||
+    (opts.status === 'completed'
+      ? 'complete'
+      : opts.status === 'escalated'
+        ? 'escalate'
+        : opts.status === 'diagnosing'
+          ? 'diagnosis'
+          : opts.action
+            ? 'action'
+            : undefined);
+
+  if (inferredKind && (opts.summary || opts.detail || opts.escalationReason)) {
+    const event: Record<string, unknown> = {
+      kind: inferredKind as SupervisorEvent['kind'],
+      summary: opts.summary || opts.escalationReason || inferredKind,
+    };
+    if (opts.detail) event.detail = opts.detail;
+    if (opts.action) event.action = opts.action as SupervisorActionType;
+    else if (inferredKind === 'complete') event.action = 'complete';
+    else if (inferredKind === 'escalate') event.action = 'escalate';
+    if (opts.nodeId) event.nodeId = opts.nodeId;
+    if (opts.nodeTitle) event.nodeTitle = opts.nodeTitle;
+    if (parsedOk !== undefined) event.ok = parsedOk;
+    else if (inferredKind === 'complete') event.ok = true;
+    else if (inferredKind === 'escalate') event.ok = false;
+    payload.event = event;
+  }
+
+  return payload;
+}

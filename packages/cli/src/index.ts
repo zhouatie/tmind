@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
@@ -10,14 +11,28 @@ import {
   TemplateStore,
   ToolRegistry,
   WorkflowStore,
-  getServerInfoFile,
   resolveSelectionExecutionScope,
+  resolveWorkflowReference,
   type NodeLogEvent,
   type NodeRuntimeState,
+  type WorkflowCwdMode,
+  type WorkflowDocument,
+  type WorkflowRunPlan,
 } from '@tmind/core';
 import { startServer } from '@tmind/server';
+import {
+  buildSupervisorReportPayload,
+  buildWebRunUrl,
+  ctlFetchJson,
+  detectExternalClientMetadata,
+  ensureServerReady,
+  formatWaitResultMarkdown,
+  resolveControlServerUrl,
+  waitForSupervisorEvent,
+} from './ctl-helpers.js';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 
 function resolveWebDistDir(): string | undefined {
   const candidates = [
@@ -25,6 +40,14 @@ function resolveWebDistDir(): string | undefined {
     path.resolve(__dirname, '../web-dist'),
   ];
   return candidates.find((p) => fs.existsSync(path.join(p, 'index.html')));
+}
+
+function resolveBuiltinSkillsDir(): string | undefined {
+  const candidates = [
+    path.resolve(__dirname, '../../../skills'),
+    path.resolve(__dirname, '../skills'),
+  ];
+  return candidates.find((p) => fs.existsSync(p) && fs.statSync(p).isDirectory());
 }
 
 function openBrowser(url: string): void {
@@ -473,45 +496,36 @@ toolCmd
     process.exit(res.ok ? 0 : 1);
   });
 
-function resolveControlServerUrl(explicitUrl?: string): string {
-  if (explicitUrl?.trim()) {
-    return explicitUrl.trim().replace(/\/+$/, '');
-  }
-  if (process.env.TMIND_SERVER_URL?.trim()) {
-    return process.env.TMIND_SERVER_URL.trim().replace(/\/+$/, '');
-  }
-  const infoPath = getServerInfoFile();
-  if (fs.existsSync(infoPath)) {
-    try {
-      const parsed = JSON.parse(fs.readFileSync(infoPath, 'utf-8')) as { url?: string };
-      if (parsed?.url?.trim()) {
-        return parsed.url.trim().replace(/\/+$/, '');
-      }
-    } catch {
-      // ignore invalid server.json
-    }
-  }
-  return 'http://127.0.0.1:3456';
-}
-
 async function ctlRequest(
   serverUrl: string,
   reqPath: string,
   init?: RequestInit
 ): Promise<unknown> {
-  const res = await fetch(`${serverUrl}${reqPath}`, {
-    headers: { 'Content-Type': 'application/json', ...(init?.headers || {}) },
-    ...init,
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    const msg =
-      data && typeof data === 'object' && 'error' in data
-        ? String((data as { error?: unknown }).error || res.statusText)
-        : `HTTP ${res.status}`;
-    throw new Error(msg);
+  return ctlFetchJson(serverUrl, reqPath, init);
+}
+
+async function resolveRemoteWorkflow(
+  serverUrl: string,
+  workflowRef: string
+): Promise<WorkflowDocument> {
+  const res = (await ctlRequest(serverUrl, '/api/workflows')) as {
+    workflows?: WorkflowDocument[];
+  };
+  const workflows = Array.isArray(res.workflows) ? res.workflows : [];
+  const matched = resolveWorkflowReference(workflows, workflowRef);
+  if (matched.workflow) {
+    return matched.workflow;
   }
-  return data;
+  if (matched.ambiguous && matched.ambiguous.length > 0) {
+    const list = matched.ambiguous.map((w) => `  ${w.id}\t${w.name}`).join('\n');
+    throw new Error(`工作流名称不唯一 "${workflowRef}"，请指定精确名称或 ID：\n${list}`);
+  }
+  const available = workflows.map((w) => `  ${w.id}\t${w.name}`).join('\n');
+  throw new Error(
+    workflows.length > 0
+      ? `未找到工作流 "${workflowRef}"。可用工作流：\n${available}`
+      : `未找到工作流 "${workflowRef}"（当前暂无已保存工作流）`
+  );
 }
 
 const ctlCmd = program
@@ -520,14 +534,370 @@ const ctlCmd = program
   .option('--server <url>', 'Target tmind server URL (defaults to TMIND_SERVER_URL or ~/.tmind/server.json)');
 
 ctlCmd
+  .command('ensure-server')
+  .description('Ensure tmind server is running (silently auto-starts in background by default)')
+  .option('--no-auto-start', 'Fail instead of auto-starting tmind server in background')
+  .option('--json', 'Output JSON payload', false)
+  .action(async (opts: { autoStart: boolean; json: boolean }) => {
+    try {
+      const res = await ensureServerReady({
+        explicitUrl: ctlCmd.opts<{ server?: string }>().server,
+        autoStart: opts.autoStart,
+        cliEntryPath: __filename,
+      });
+      if (opts.json) {
+        console.log(JSON.stringify(res, null, 2));
+      } else {
+        console.log(
+          res.started
+            ? `tmind server started at ${res.serverUrl}${res.pid ? ` (pid=${res.pid})` : ''}`
+            : `tmind server ready at ${res.serverUrl}`
+        );
+      }
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+  });
+
+ctlCmd
+  .command('workflows')
+  .description('List available workflows from tmind server')
+  .option('--no-auto-start', 'Do not auto-start tmind server if offline')
+  .option('--json', 'Output JSON payload', false)
+  .action(async (opts: { autoStart: boolean; json: boolean }) => {
+    try {
+      const { serverUrl } = await ensureServerReady({
+        explicitUrl: ctlCmd.opts<{ server?: string }>().server,
+        autoStart: opts.autoStart,
+        cliEntryPath: __filename,
+      });
+      const res = (await ctlRequest(serverUrl, '/api/workflows')) as {
+        workflows?: WorkflowDocument[];
+      };
+      const workflows = Array.isArray(res.workflows) ? res.workflows : [];
+      if (opts.json) {
+        console.log(
+          JSON.stringify(
+            {
+              serverUrl,
+              workflows: workflows.map((w) => ({
+                id: w.id,
+                name: w.name,
+                ...(w.note ? { note: w.note } : {}),
+                nodeCount: w.nodes.filter((n) => n.kind === 'tool').length,
+                inputs: w.inputs || [],
+              })),
+            },
+            null,
+            2
+          )
+        );
+        return;
+      }
+      if (workflows.length === 0) {
+        console.log('No workflows saved.');
+        return;
+      }
+      for (const wf of workflows) {
+        const toolCount = wf.nodes.filter((n) => n.kind === 'tool').length;
+        console.log(`${wf.id}\t${wf.name}\t(${toolCount} nodes)`);
+      }
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+  });
+
+ctlCmd
+  .command('plan <workflow>')
+  .description('Resolve a workflow and inspect cwd binding & required inputs before starting')
+  .option('--cwd <dir>', 'Working directory to inject into the run (defaults to current directory)')
+  .option('--cwd-mode <mode>', 'How to bind cwd: auto | base-only | override', 'auto')
+  .option('--from <nodeId>', 'Start execution from a specific node ID')
+  .option(
+    '--target <nodeId>',
+    'Plan only the path/branch for specific target node ID(s) (repeatable)',
+    (v, prev: string[]) => [...prev, v],
+    [] as string[]
+  )
+  .option(
+    '--input <key=value>',
+    'Provide a workflow input value (repeatable)',
+    (v, prev: string[]) => [...prev, v],
+    [] as string[]
+  )
+  .option(
+    '--set <node.param=value>',
+    'Override a node parameter (repeatable)',
+    (v, prev: string[]) => [...prev, v],
+    [] as string[]
+  )
+  .option('--no-auto-start', 'Do not auto-start tmind server if offline')
+  .option('--json', 'Output JSON payload', true)
+  .action(
+    async (
+      workflowRef: string,
+      opts: {
+        cwd?: string;
+        cwdMode: string;
+        from?: string;
+        target: string[];
+        input: string[];
+        set: string[];
+        autoStart: boolean;
+        json: boolean;
+      }
+    ) => {
+      try {
+        const { serverUrl } = await ensureServerReady({
+          explicitUrl: ctlCmd.opts<{ server?: string }>().server,
+          autoStart: opts.autoStart,
+          cliEntryPath: __filename,
+        });
+        const workflow = await resolveRemoteWorkflow(serverUrl, workflowRef);
+        const cwd = opts.cwd ? path.resolve(opts.cwd) : process.cwd();
+        const cwdMode = (
+          opts.cwdMode === 'base-only' || opts.cwdMode === 'override' ? opts.cwdMode : 'auto'
+        ) as WorkflowCwdMode;
+        const inputs = parseInputArgs(opts.input);
+        const paramOverridesByNode = parseSetOverrides(opts.set);
+        const res = (await ctlRequest(
+          serverUrl,
+          `/api/workflows/${encodeURIComponent(workflow.id)}/plan`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              cwd,
+              cwdMode,
+              ...(Object.keys(inputs).length > 0 ? { inputs } : {}),
+              ...(Object.keys(paramOverridesByNode).length > 0 ? { paramOverridesByNode } : {}),
+              ...(opts.from ? { fromNodeId: opts.from } : {}),
+              ...(opts.target.length > 0 ? { targetNodeIds: opts.target } : {}),
+            }),
+          }
+        )) as { plan: WorkflowRunPlan };
+        console.log(JSON.stringify({ serverUrl, ...res.plan }, null, 2));
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+    }
+  );
+
+ctlCmd
+  .command('start <workflow>')
+  .description('Start a workflow run on tmind server (visible in Web UI) with optional external supervisor attachment')
+  .option('--cwd <dir>', 'Working directory to inject into the run (defaults to current directory)')
+  .option('--cwd-mode <mode>', 'How to bind cwd: auto | base-only | override', 'auto')
+  .option('--name <runName>', 'Optional label for this run round')
+  .option('--from <nodeId>', 'Start execution from a specific node ID')
+  .option(
+    '--target <nodeId>',
+    'Run only the path/branch for specific target node ID(s) (repeatable)',
+    (v, prev: string[]) => [...prev, v],
+    [] as string[]
+  )
+  .option(
+    '--input <key=value>',
+    'Provide a workflow input value (repeatable)',
+    (v, prev: string[]) => [...prev, v],
+    [] as string[]
+  )
+  .option(
+    '--set <node.param=value>',
+    'Override a node parameter (repeatable)',
+    (v, prev: string[]) => [...prev, v],
+    [] as string[]
+  )
+  .option('--goal <text>', 'Goal for the supervisor')
+  .option('--supervisor-mode <mode>', 'Supervisor mode: external | managed | none', 'external')
+  .option('--client-label <label>', 'Display label for external supervisor host (e.g. T3, pi)')
+  .option('--external-url <url>', 'Optional URL of the external supervisor session')
+  .option('--max-interventions <n>', 'Max intervention rounds')
+  .option('--max-node-retries <n>', 'Max retries per node')
+  .option('--idle-timeout <seconds>', 'Stall idle timeout in seconds')
+  .option('--lease-ttl <seconds>', 'External supervisor heartbeat lease TTL in seconds')
+  .option('--allow-preset-supervisors', 'Keep blueprint node-level preset supervisors enabled', false)
+  .option('--no-shell', 'Disable direct shell environment repair')
+  .option('--force', 'Start even if required inputs/params appear missing in preflight', false)
+  .option('--no-auto-start', 'Do not auto-start tmind server if offline')
+  .action(
+    async (
+      workflowRef: string,
+      opts: {
+        cwd?: string;
+        cwdMode: string;
+        name?: string;
+        from?: string;
+        target: string[];
+        input: string[];
+        set: string[];
+        goal?: string;
+        supervisorMode: string;
+        clientLabel?: string;
+        externalUrl?: string;
+        maxInterventions?: string;
+        maxNodeRetries?: string;
+        idleTimeout?: string;
+        leaseTtl?: string;
+        allowPresetSupervisors: boolean;
+        shell: boolean;
+        force: boolean;
+        autoStart: boolean;
+      }
+    ) => {
+      try {
+        const serverInfo = await ensureServerReady({
+          explicitUrl: ctlCmd.opts<{ server?: string }>().server,
+          autoStart: opts.autoStart,
+          cliEntryPath: __filename,
+        });
+        const { serverUrl } = serverInfo;
+        const workflow = await resolveRemoteWorkflow(serverUrl, workflowRef);
+        const cwd = opts.cwd ? path.resolve(opts.cwd) : process.cwd();
+        const cwdMode = (
+          opts.cwdMode === 'base-only' || opts.cwdMode === 'override' ? opts.cwdMode : 'auto'
+        ) as WorkflowCwdMode;
+        const inputs = parseInputArgs(opts.input);
+        const paramOverridesByNode = parseSetOverrides(opts.set);
+
+        const planRes = (await ctlRequest(
+          serverUrl,
+          `/api/workflows/${encodeURIComponent(workflow.id)}/plan`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              cwd,
+              cwdMode,
+              ...(Object.keys(inputs).length > 0 ? { inputs } : {}),
+              ...(Object.keys(paramOverridesByNode).length > 0 ? { paramOverridesByNode } : {}),
+              ...(opts.from ? { fromNodeId: opts.from } : {}),
+              ...(opts.target.length > 0 ? { targetNodeIds: opts.target } : {}),
+            }),
+          }
+        )) as { plan: WorkflowRunPlan };
+        const plan = planRes.plan;
+
+        if (!plan.ready && !opts.force) {
+          console.error(
+            JSON.stringify(
+              {
+                ok: false,
+                error: 'Missing required workflow inputs or node parameters',
+                workflowId: plan.workflowId,
+                workflowName: plan.workflowName,
+                missingInputs: plan.missingInputs,
+                missingNodeParams: plan.missingNodeParams,
+              },
+              null,
+              2
+            )
+          );
+          process.exit(2);
+        }
+
+        const supMode = (opts.supervisorMode || 'external').trim().toLowerCase();
+        if (supMode !== 'external' && supMode !== 'managed' && supMode !== 'none') {
+          throw new Error(`Invalid --supervisor-mode "${opts.supervisorMode}". Use external | managed | none.`);
+        }
+
+        let supervisorPayload: Record<string, unknown> | undefined;
+        if (supMode !== 'none') {
+          const detected = supMode === 'external' ? detectExternalClientMetadata() : {};
+          const clientLabel = opts.clientLabel?.trim() || detected.clientLabel;
+          const externalUrl = opts.externalUrl?.trim() || detected.externalUrl;
+          supervisorPayload = {
+            enabled: true,
+            mode: supMode,
+            allowShell: opts.shell,
+            ...(opts.goal?.trim() ? { goal: opts.goal.trim() } : {}),
+            ...(clientLabel ? { clientLabel } : {}),
+            ...(externalUrl ? { externalUrl } : {}),
+            ...(supMode === 'external' && !opts.allowPresetSupervisors
+              ? { disablePresetSupervisors: true }
+              : {}),
+          };
+          if (opts.maxInterventions) {
+            supervisorPayload.maxInterventions = Number.parseInt(opts.maxInterventions, 10);
+          }
+          if (opts.maxNodeRetries) {
+            supervisorPayload.maxNodeRetries = Number.parseInt(opts.maxNodeRetries, 10);
+          }
+          if (opts.idleTimeout) {
+            supervisorPayload.idleTimeoutMs = Number.parseInt(opts.idleTimeout, 10) * 1000;
+          }
+          if (opts.leaseTtl) {
+            supervisorPayload.leaseTtlMs = Number.parseInt(opts.leaseTtl, 10) * 1000;
+          }
+        }
+
+        const runRes = (await ctlRequest(
+          serverUrl,
+          `/api/workflows/${encodeURIComponent(workflow.id)}/runs`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              ...(opts.name?.trim() ? { name: opts.name.trim() } : {}),
+              inputs: plan.inputs,
+              baseContext: plan.baseContext,
+              ...(Object.keys(plan.paramOverridesByNode).length > 0
+                ? { paramOverridesByNode: plan.paramOverridesByNode }
+                : {}),
+              ...(plan.includedNodeIds ? { includedNodeIds: plan.includedNodeIds } : {}),
+              ...(opts.target.length > 0 ? { targetNodeIds: opts.target } : {}),
+              ...(opts.from ? { fromNodeId: opts.from } : {}),
+              ...(supervisorPayload ? { supervisor: supervisorPayload } : {}),
+            }),
+          }
+        )) as {
+          run: { id: string; name: string; status: string };
+          supervisor?: { id?: string; mode?: string; status?: string };
+        };
+
+        const supervisorId = runRes.supervisor?.id;
+        const webUrl = buildWebRunUrl(serverUrl, workflow.id, runRes.run.id, supervisorId);
+        console.log(
+          JSON.stringify(
+            {
+              ok: true,
+              serverUrl,
+              serverAutoStarted: serverInfo.started,
+              webUrl,
+              workflowId: workflow.id,
+              workflowName: workflow.name,
+              runId: runRes.run.id,
+              runName: runRes.run.name,
+              status: runRes.run.status,
+              cwd: plan.cwd,
+              ...(supervisorId ? { supervisorId } : {}),
+              supervisorMode: supMode,
+              ...(opts.goal?.trim() ? { goal: opts.goal.trim() } : {}),
+              autoAppliedCwdBindings: plan.autoAppliedCwdBindings,
+              nodes: plan.nodes,
+            },
+            null,
+            2
+          )
+        );
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+    }
+  );
+
+ctlCmd
   .command('inspect <workflowId> <runId>')
   .description('Inspect full run topology, node statuses, contexts, and tree summaries as JSON')
-  .action(async (workflowId: string, runId: string) => {
+  .option('--supervisor <id>', 'Scope inspection to a specific supervisor session ID')
+  .action(async (workflowId: string, runId: string, opts: { supervisor?: string }) => {
     const serverUrl = resolveControlServerUrl(ctlCmd.opts<{ server?: string }>().server);
+    const qs = opts.supervisor ? `?supervisorId=${encodeURIComponent(opts.supervisor)}` : '';
     try {
       const data = await ctlRequest(
         serverUrl,
-        `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/inspect`
+        `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/inspect${qs}`
       );
       console.log(JSON.stringify(data, null, 2));
     } catch (err) {
@@ -578,9 +948,52 @@ ctlCmd
   });
 
 ctlCmd
+  .command('tree-select <workflowId> <runId> <nodeId>')
+  .description('Select specific tree leaf/branch IDs on a tree-view node before rerunning')
+  .requiredOption('--select <ids>', 'Comma-separated tree node IDs to enable (disables others)')
+  .action(async (workflowId: string, runId: string, nodeId: string, opts: { select: string }) => {
+    const serverUrl = resolveControlServerUrl(ctlCmd.opts<{ server?: string }>().server);
+    const selectedIds = opts.select
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (selectedIds.length === 0) {
+      console.error('At least one tree node ID is required via --select');
+      process.exit(1);
+    }
+    try {
+      const treePath = `/api/workflows/${encodeURIComponent(workflowId)}/nodes/${encodeURIComponent(nodeId)}/tree`;
+      const treeData = (await ctlRequest(
+        serverUrl,
+        `${treePath}?runId=${encodeURIComponent(runId)}`
+      )) as { tree?: { root?: { id?: string } } };
+      const rootId = treeData?.tree?.root?.id;
+      if (rootId) {
+        await ctlRequest(serverUrl, `${treePath}/selection?runId=${encodeURIComponent(runId)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ nodeId: rootId, enabled: false, cascade: true }),
+        });
+      }
+      const res = await ctlRequest(
+        serverUrl,
+        `${treePath}/selection?runId=${encodeURIComponent(runId)}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({ nodeIds: selectedIds, enabled: true, cascade: true }),
+        }
+      );
+      console.log(JSON.stringify(res, null, 2));
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+  });
+
+ctlCmd
   .command('run <workflowId> <runId> <nodeId>')
   .description('Run or rerun a specific node in a run')
   .option('--cascade', 'Continue running downstream nodes after this node succeeds', false)
+  .option('--supervisor <id>', 'Associate action with an active supervisor session ID')
   .option(
     '--override <key=value>',
     'Override a node parameter for this run (repeatable)',
@@ -592,14 +1005,15 @@ ctlCmd
       workflowId: string,
       runId: string,
       nodeId: string,
-      opts: { cascade: boolean; override: string[] }
+      opts: { cascade: boolean; supervisor?: string; override: string[] }
     ) => {
       const serverUrl = resolveControlServerUrl(ctlCmd.opts<{ server?: string }>().server);
       const paramOverrides = parseInputArgs(opts.override);
+      const qs = opts.supervisor ? `?supervisorId=${encodeURIComponent(opts.supervisor)}` : '';
       try {
         const data = await ctlRequest(
           serverUrl,
-          `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/run`,
+          `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/run${qs}`,
           {
             method: 'POST',
             body: JSON.stringify({
@@ -621,18 +1035,20 @@ ctlCmd
   .description('Send follow-up input to a stateful node in a run')
   .requiredOption('--message <text>', 'Follow-up message to send')
   .option('--continue', 'Continue downstream nodes after follow-up succeeds', false)
+  .option('--supervisor <id>', 'Associate action with an active supervisor session ID')
   .action(
     async (
       workflowId: string,
       runId: string,
       nodeId: string,
-      opts: { message: string; continue: boolean }
+      opts: { message: string; continue: boolean; supervisor?: string }
     ) => {
       const serverUrl = resolveControlServerUrl(ctlCmd.opts<{ server?: string }>().server);
+      const qs = opts.supervisor ? `?supervisorId=${encodeURIComponent(opts.supervisor)}` : '';
       try {
         const data = await ctlRequest(
           serverUrl,
-          `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/follow-up`,
+          `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/follow-up${qs}`,
           {
             method: 'POST',
             body: JSON.stringify({
@@ -652,12 +1068,14 @@ ctlCmd
 ctlCmd
   .command('continue <workflowId> <runId> <nodeId>')
   .description('Continue execution from a waiting/paused or stopped node')
-  .action(async (workflowId: string, runId: string, nodeId: string) => {
+  .option('--supervisor <id>', 'Associate action with an active supervisor session ID')
+  .action(async (workflowId: string, runId: string, nodeId: string, opts: { supervisor?: string }) => {
     const serverUrl = resolveControlServerUrl(ctlCmd.opts<{ server?: string }>().server);
+    const qs = opts.supervisor ? `?supervisorId=${encodeURIComponent(opts.supervisor)}` : '';
     try {
       const data = await ctlRequest(
         serverUrl,
-        `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/continue`,
+        `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/continue${qs}`,
         { method: 'POST' }
       );
       console.log(JSON.stringify(data, null, 2));
@@ -685,10 +1103,146 @@ ctlCmd
     }
   });
 
+const ctlSupervisorCmd = ctlCmd
+  .command('supervisor')
+  .description('External supervisor event-wait, progress reporting, and heartbeat commands');
+
+ctlSupervisorCmd
+  .command('wait <workflowId> <runId>')
+  .description('Block until an actionable pipeline event, healthy completion, stop signal, or timeout occurs')
+  .option('--supervisor <id>', 'Target supervisor session ID')
+  .option('--timeout <seconds>', 'Max seconds to wait before returning a progress snapshot', '180')
+  .option('--tail <lines>', 'Log tail lines to attach for affected nodes', '120')
+  .option('--format <format>', 'Output format: markdown | json', 'markdown')
+  .action(
+    async (
+      workflowId: string,
+      runId: string,
+      opts: { supervisor?: string; timeout: string; tail: string; format: string }
+    ) => {
+      const serverUrl = resolveControlServerUrl(ctlCmd.opts<{ server?: string }>().server);
+      const timeoutSeconds = Number.parseInt(opts.timeout, 10) || 180;
+      const logTailLines = Number.parseInt(opts.tail, 10) || 120;
+      try {
+        const result = await waitForSupervisorEvent({
+          serverUrl,
+          workflowId,
+          runId,
+          ...(opts.supervisor ? { supervisorId: opts.supervisor } : {}),
+          timeoutSeconds,
+          logTailLines,
+        });
+        if (opts.format === 'json') {
+          console.log(JSON.stringify(result, null, 2));
+        } else {
+          console.log(formatWaitResultMarkdown(result));
+        }
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+    }
+  );
+
+ctlSupervisorCmd
+  .command('report <workflowId> <runId>')
+  .description('Report external supervisor status, diagnosis, actions, or completion to tmind Web UI')
+  .option('--supervisor <id>', 'Target supervisor session ID')
+  .option('--status <status>', 'Supervisor status: watching | diagnosing | acting | completed | escalated | paused | stopped | failed')
+  .option('--summary <text>', 'Short human-readable summary shown in Web UI timeline')
+  .option('--detail <text>', 'Optional expanded detail text')
+  .option('--kind <kind>', 'Event kind: trigger | diagnosis | action | result | escalate | complete | system')
+  .option('--action <action>', 'Action type: inspect | follow_up | run_node | continue_node | stop_node | tree_select | shell | wait | complete | escalate | note')
+  .option('--node <nodeId>', 'Related workflow node ID')
+  .option('--node-title <title>', 'Optional related node title')
+  .option('--ok <bool>', 'Whether action/result succeeded (true | false)')
+  .option('--increment-interventions', 'Increment intervention counter by 1', false)
+  .option('--increment-node-retry <nodeId>', 'Increment retry counter for a node ID')
+  .option('--escalation-reason <text>', 'Escalation reason when status=escalated')
+  .option('--external-url <url>', 'Optional external session URL')
+  .action(
+    async (
+      workflowId: string,
+      runId: string,
+      opts: {
+        supervisor?: string;
+        status?: string;
+        summary?: string;
+        detail?: string;
+        kind?: string;
+        action?: string;
+        node?: string;
+        nodeTitle?: string;
+        ok?: string;
+        incrementInterventions: boolean;
+        incrementNodeRetry?: string;
+        escalationReason?: string;
+        externalUrl?: string;
+      }
+    ) => {
+      const serverUrl = resolveControlServerUrl(ctlCmd.opts<{ server?: string }>().server);
+      const qs = opts.supervisor ? `?supervisorId=${encodeURIComponent(opts.supervisor)}` : '';
+      const payload = buildSupervisorReportPayload({
+        supervisorId: opts.supervisor,
+        status: opts.status,
+        summary: opts.summary,
+        detail: opts.detail,
+        kind: opts.kind,
+        action: opts.action,
+        nodeId: opts.node,
+        nodeTitle: opts.nodeTitle,
+        ok: opts.ok,
+        incrementInterventions: opts.incrementInterventions,
+        incrementNodeRetry: opts.incrementNodeRetry,
+        escalationReason: opts.escalationReason,
+        externalUrl: opts.externalUrl,
+      });
+      try {
+        const data = await ctlRequest(
+          serverUrl,
+          `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/supervisor/events${qs}`,
+          {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          }
+        );
+        console.log(JSON.stringify(data, null, 2));
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+    }
+  );
+
+ctlSupervisorCmd
+  .command('heartbeat <workflowId> <runId>')
+  .description('Renew external supervisor heartbeat lease')
+  .option('--supervisor <id>', 'Target supervisor session ID')
+  .action(async (workflowId: string, runId: string, opts: { supervisor?: string }) => {
+    const serverUrl = resolveControlServerUrl(ctlCmd.opts<{ server?: string }>().server);
+    try {
+      const data = await ctlRequest(
+        serverUrl,
+        `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/supervisor/heartbeat`,
+        {
+          method: 'POST',
+          body: JSON.stringify(opts.supervisor ? { supervisorId: opts.supervisor } : {}),
+        }
+      );
+      console.log(JSON.stringify(data, null, 2));
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+  });
+
 ctlCmd
   .command('supervise <workflowId> <runId>')
   .description('Attach, guide, inspect, or stop a supervisor session on a run')
   .option('--supervisor <id>', 'Target a specific supervisor session ID')
+  .option('--mode <mode>', 'Supervisor mode: managed | external', 'managed')
+  .option('--client-label <label>', 'Display label for external supervisor')
+  .option('--external-url <url>', 'Optional URL of the external supervisor session')
   .option('--fresh', 'Start a brand new supervisor thread instead of resuming', false)
   .option('--scope <nodeIds>', 'Comma-separated node IDs to monitor')
   .option('--goal <text>', 'Goal for the supervisor')
@@ -705,6 +1259,9 @@ ctlCmd
       runId: string,
       opts: {
         supervisor?: string;
+        mode: string;
+        clientLabel?: string;
+        externalUrl?: string;
         fresh: boolean;
         scope?: string;
         goal?: string;
@@ -745,11 +1302,18 @@ ctlCmd
           console.log(JSON.stringify(data, null, 2));
           return;
         }
+        const mode = opts.mode === 'external' ? 'external' : 'managed';
+        const detected = mode === 'external' ? detectExternalClientMetadata() : {};
+        const clientLabel = opts.clientLabel?.trim() || detected.clientLabel;
+        const externalUrl = opts.externalUrl?.trim() || detected.externalUrl;
         const payload: Record<string, unknown> = {
           enabled: true,
+          mode,
           allowShell: opts.shell,
           ...(opts.supervisor ? { supervisorId: opts.supervisor } : {}),
           ...(opts.fresh ? { fresh: true } : {}),
+          ...(clientLabel ? { clientLabel } : {}),
+          ...(externalUrl ? { externalUrl } : {}),
         };
         if (opts.scope) {
           const scopeNodeIds = opts.scope
@@ -773,5 +1337,63 @@ ctlCmd
       }
     }
   );
+
+const skillCmd = program
+  .command('skill')
+  .description('Install or locate universal Agent Skills for driving tmind from any coding agent');
+
+skillCmd
+  .command('path')
+  .description('Print path to built-in tmind skills directory')
+  .action(() => {
+    const dir = resolveBuiltinSkillsDir();
+    if (!dir) {
+      console.error('Built-in skills directory not found.');
+      process.exit(1);
+    }
+    console.log(dir);
+  });
+
+skillCmd
+  .command('install')
+  .description('Install built-in tmind skills (e.g. tmind-pipeline) into an Agent skills directory')
+  .option(
+    '--dir <path>',
+    'Target skills directory (defaults to ~/.agents/skills; e.g. ~/.claude/skills or ~/.pi/agent/skills)'
+  )
+  .option('--force', 'Overwrite existing skill files', false)
+  .action((opts: { dir?: string; force: boolean }) => {
+    const srcRoot = resolveBuiltinSkillsDir();
+    if (!srcRoot) {
+      console.error('Built-in skills directory not found.');
+      process.exit(1);
+    }
+    const rawTarget = opts.dir?.trim() || path.join(os.homedir(), '.agents', 'skills');
+    const targetRoot = rawTarget.startsWith('~/')
+      ? path.join(os.homedir(), rawTarget.slice(2))
+      : path.resolve(rawTarget);
+    fs.mkdirSync(targetRoot, { recursive: true });
+
+    const entries = fs.readdirSync(srcRoot, { withFileTypes: true });
+    let installedCount = 0;
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const srcSkillFile = path.join(srcRoot, entry.name, 'SKILL.md');
+      if (!fs.existsSync(srcSkillFile)) continue;
+      const destDir = path.join(targetRoot, entry.name);
+      const destSkillFile = path.join(destDir, 'SKILL.md');
+      if (fs.existsSync(destSkillFile) && !opts.force) {
+        console.log(`skipped ${entry.name} (already exists at ${destSkillFile}; pass --force to overwrite)`);
+        continue;
+      }
+      fs.mkdirSync(destDir, { recursive: true });
+      fs.copyFileSync(srcSkillFile, destSkillFile);
+      console.log(`installed ${entry.name} -> ${destSkillFile}`);
+      installedCount += 1;
+    }
+    if (installedCount === 0) {
+      console.log(`No new skills installed in ${targetRoot}.`);
+    }
+  });
 
 program.parseAsync(process.argv);
