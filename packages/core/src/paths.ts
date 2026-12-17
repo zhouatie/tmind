@@ -2,6 +2,8 @@ import os from 'node:os';
 import path from 'node:path';
 import fs from 'node:fs';
 
+export const DEFAULT_SERVER_PORT = 5456;
+
 export function getTmindHome(): string {
   const custom = process.env.TMIND_HOME?.trim();
   return custom ? path.resolve(custom) : path.join(os.homedir(), '.tmind');

@@ -28,7 +28,7 @@ pnpm build          # 构建 core / server / web / cli
 # 安装内置插件
 node packages/cli/dist/index.js tool install ./plugins
 
-# 启动工作台（默认 http://127.0.0.1:3456 并自动打开浏览器）
+# 启动工作台（默认 http://127.0.0.1:5456 并自动打开浏览器）
 node packages/cli/dist/index.js
 ```
 
@@ -40,7 +40,7 @@ node packages/cli/dist/index.js
 
 | 命令 | 说明 |
 | :--- | :--- |
-| `tmind` | 启动本地服务并打开 Web 工作台。支持 `--port <port>`（默认 3456）、`--host <host>`（默认 127.0.0.1）、`--no-open` |
+| `tmind` | 启动本地服务并打开 Web 工作台。支持 `--port <port>`（默认 5456）、`--host <host>`（默认 127.0.0.1）、`--no-open` |
 | `tmind run <workflow>` | 终端无头执行工作流。支持 `--from <nodeId>` 指定起始节点、`--set <nodeId>.<param>=<value>` 覆盖参数（可重复）、`--keep-alive` 保持 daemon 进程存活直到 Ctrl+C |
 | `tmind workflows` | 列出已保存的工作流 |
 | `tmind workflow remove <workflow>` | 删除已保存的工作流（支持按 ID 或名称，别名 `rm`） |
@@ -172,10 +172,10 @@ tmind/
 pnpm build        # 全量构建（core → server → web → cli）
 pnpm typecheck    # 全量类型检查
 pnpm tmind        # 用已构建产物启动工作台
-pnpm dev          # 前端 dev server（5173，/api 与 /ws 代理到 3456）
+pnpm dev          # 前端 dev server（5173，/api 与 /ws 代理到 5456）
 ```
 
-前端热更新：一个终端跑 `pnpm tmind` 提供后端与已构建页面，另一个终端跑 `pnpm dev`，在 http://127.0.0.1:3456 调试界面。
+前端热更新：一个终端跑 `pnpm tmind` 提供后端与已构建页面，另一个终端跑 `pnpm dev`，在 http://127.0.0.1:5456 调试界面。
 
 ## 文档
 

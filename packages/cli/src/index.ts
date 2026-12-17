@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { Command } from 'commander';
 import {
+  DEFAULT_SERVER_PORT,
   ExecutionEngine,
   RunStore,
   TemplateStore,
@@ -97,11 +98,11 @@ program
   .name('tmind')
   .description('Mindmap-driven local CLI workflow orchestrator')
   .version('0.1.0')
-  .option('-p, --port <port>', 'Web server port', '3456')
+  .option('-p, --port <port>', 'Web server port', String(DEFAULT_SERVER_PORT))
   .option('--host <host>', 'Web server host', '127.0.0.1')
   .option('--no-open', 'Do not open browser automatically')
   .action(async (opts: { port: string; host: string; open: boolean }) => {
-    const port = Number.parseInt(opts.port, 10) || 3456;
+    const port = Number.parseInt(opts.port, 10) || DEFAULT_SERVER_PORT;
     const webDistDir = resolveWebDistDir();
     let running;
     try {

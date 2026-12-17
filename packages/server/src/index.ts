@@ -8,6 +8,7 @@ import { cors } from 'hono/cors';
 import { createAdaptorServer } from '@hono/node-server';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
+  DEFAULT_SERVER_PORT,
   ExecutionEngine,
   RunStore,
   STANDALONE_GROUP_NAME,
@@ -359,7 +360,7 @@ function sanitizeWorkflowInputs(raw: unknown): ToolParamField[] {
 
 export async function startServer(options: StartServerOptions = {}): Promise<RunningServer> {
   const host = options.host || '127.0.0.1';
-  const port = options.port ?? 3456;
+  const port = options.port ?? DEFAULT_SERVER_PORT;
   const workspaceCwd = options.workspaceCwd || process.cwd();
   const registry = new ToolRegistry(workspaceCwd);
   const store = new WorkflowStore();

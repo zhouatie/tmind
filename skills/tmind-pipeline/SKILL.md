@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 > **Manual invocation only**: Do not trigger or load this workflow proactively. Execute this skill only when explicitly invoked by the user (such as `/tmind-pipeline`).
 
-Run a saved `tmind` workflow against the current working directory (`$PWD`) while **this conversation itself** acts as the live supervisor — fully synchronized with the tmind Web UI (`http://127.0.0.1:3456` or active server).
+Run a saved `tmind` workflow against the current working directory (`$PWD`) while **this conversation itself** acts as the live supervisor — fully synchronized with the tmind Web UI (`http://127.0.0.1:5456` or active server).
 
 ## 1. Parse User Request
 

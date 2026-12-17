@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import {
+  DEFAULT_SERVER_PORT,
   ensureDir,
   getServerInfoFile,
   getTmindHome,
@@ -39,7 +40,7 @@ export function resolveControlServerUrl(explicitUrl?: string): string {
       // ignore invalid server.json
     }
   }
-  return 'http://127.0.0.1:3456';
+  return `http://127.0.0.1:${DEFAULT_SERVER_PORT}`;
 }
 
 function formatOccupiedServerError(
@@ -158,7 +159,7 @@ export async function ensureServerReady(options: {
   }
 
   let host = '127.0.0.1';
-  let port = '3456';
+  let port = String(DEFAULT_SERVER_PORT);
   try {
     const parsed = new URL(candidateUrl);
     if (parsed.hostname && isLocalServerUrl(candidateUrl)) {

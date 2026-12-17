@@ -179,3 +179,29 @@ test('tmind ctl ensure-server detects non-tmind service occupying port instead o
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('tmind CLI and core default port is 5456', async () => {
+  const { DEFAULT_SERVER_PORT } = await import('../../core/dist/index.js');
+  const { resolveControlServerUrl } = await import('../../cli/dist/ctl-helpers.js');
+  assert.equal(DEFAULT_SERVER_PORT, 5456);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmind-default-port-'));
+  const prevHome = process.env.TMIND_HOME;
+  const prevUrl = process.env.TMIND_SERVER_URL;
+  process.env.TMIND_HOME = tmpDir;
+  delete process.env.TMIND_SERVER_URL;
+  try {
+    assert.equal(resolveControlServerUrl(), 'http://127.0.0.1:5456');
+    const helpRes = await runCli(['--help'], {
+      env: { TMIND_HOME: tmpDir, TMIND_SERVER_URL: '' },
+    });
+    assert.equal(helpRes.code, 0);
+    assert.match(helpRes.stdout, /-p, --port <port>.*default: "5456"/);
+  } finally {
+    if (prevHome === undefined) delete process.env.TMIND_HOME;
+    else process.env.TMIND_HOME = prevHome;
+    if (prevUrl === undefined) delete process.env.TMIND_SERVER_URL;
+    else process.env.TMIND_SERVER_URL = prevUrl;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
