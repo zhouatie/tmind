@@ -103,14 +103,24 @@ program
   .action(async (opts: { port: string; host: string; open: boolean }) => {
     const port = Number.parseInt(opts.port, 10) || 3456;
     const webDistDir = resolveWebDistDir();
-    const running = await startServer({
-      port,
-      host: opts.host,
-      webDistDir,
-      workspaceCwd: process.cwd(),
-    });
+    let running;
+    try {
+      running = await startServer({
+        port,
+        host: opts.host,
+        webDistDir,
+        workspaceCwd: process.cwd(),
+      });
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
 
-    console.log(`tmind running at ${running.url}`);
+    const bindHint =
+      opts.host === '0.0.0.0' || opts.host === '::'
+        ? ` (listening on ${opts.host}:${running.port})`
+        : '';
+    console.log(`tmind running at ${running.url}${bindHint}`);
     if (opts.open) {
       openBrowser(running.url);
     }

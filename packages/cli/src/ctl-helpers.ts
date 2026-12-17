@@ -16,6 +16,11 @@ export interface ServerDiscoveryResult {
   pid?: number;
 }
 
+export type ServerHealthProbe =
+  | { status: 'healthy'; pid?: number }
+  | { status: 'offline'; error?: string }
+  | { status: 'occupied'; httpStatus: number; detail?: string };
+
 export function resolveControlServerUrl(explicitUrl?: string): string {
   if (explicitUrl?.trim()) {
     return explicitUrl.trim().replace(/\/+$/, '');
@@ -37,21 +42,73 @@ export function resolveControlServerUrl(explicitUrl?: string): string {
   return 'http://127.0.0.1:3456';
 }
 
-export async function isServerHealthy(serverUrl: string, timeoutMs = 1500): Promise<boolean> {
+function formatOccupiedServerError(
+  serverUrl: string,
+  probe: Extract<ServerHealthProbe, { status: 'occupied' }>
+): string {
+  const detailSuffix = probe.detail ? `（响应：${probe.detail}）` : '';
+  return `目标地址 ${serverUrl} 已被其他非 tmind 服务占用或劫持（GET /api/health 返回 HTTP ${probe.httpStatus}）${detailSuffix}。请停止占用该端口的服务，或通过 --server <url> / TMIND_SERVER_URL 指定运行中的 tmind 地址。`;
+}
+
+function extractOccupiedDetail(rawText: string, parsed: Record<string, unknown> | null): string | undefined {
+  if (parsed) {
+    const candidate = parsed.message ?? parsed.error;
+    if (typeof candidate === 'string' && candidate.trim()) {
+      return candidate.trim().slice(0, 140);
+    }
+  }
+  const compact = rawText.replace(/\s+/g, ' ').trim();
+  return compact ? compact.slice(0, 140) : undefined;
+}
+
+export async function probeServerHealth(
+  serverUrl: string,
+  timeoutMs = 1500
+): Promise<ServerHealthProbe> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(`${serverUrl.replace(/\/+$/, '')}/api/health`, {
       signal: controller.signal,
     });
-    if (!res.ok) return false;
-    const data = (await res.json().catch(() => null)) as { ok?: boolean } | null;
-    return Boolean(data?.ok);
-  } catch {
-    return false;
+    const rawText = await res.text().catch(() => '');
+    let parsed: Record<string, unknown> | null = null;
+    if (rawText.trim()) {
+      try {
+        const json = JSON.parse(rawText);
+        if (json && typeof json === 'object' && !Array.isArray(json)) {
+          parsed = json as Record<string, unknown>;
+        }
+      } catch {
+        // non-JSON response from another service
+      }
+    }
+    const isTmindHealth =
+      res.ok &&
+      parsed?.ok === true &&
+      (parsed.service === undefined || parsed.service === 'tmind');
+    if (isTmindHealth) {
+      const pid = typeof parsed?.pid === 'number' ? parsed.pid : undefined;
+      return pid ? { status: 'healthy', pid } : { status: 'healthy' };
+    }
+    return {
+      status: 'occupied',
+      httpStatus: res.status,
+      detail: extractOccupiedDetail(rawText, parsed),
+    };
+  } catch (err) {
+    return {
+      status: 'offline',
+      error: err instanceof Error ? err.message : String(err),
+    };
   } finally {
     clearTimeout(timer);
   }
+}
+
+export async function isServerHealthy(serverUrl: string, timeoutMs = 1500): Promise<boolean> {
+  const probe = await probeServerHealth(serverUrl, timeoutMs);
+  return probe.status === 'healthy';
 }
 
 function isLocalServerUrl(urlStr: string): boolean {
@@ -75,8 +132,16 @@ export async function ensureServerReady(options: {
   startupTimeoutMs?: number;
 }): Promise<ServerDiscoveryResult> {
   const candidateUrl = resolveControlServerUrl(options.explicitUrl);
-  if (await isServerHealthy(candidateUrl)) {
-    return { serverUrl: candidateUrl, started: false };
+  const initialProbe = await probeServerHealth(candidateUrl);
+  if (initialProbe.status === 'healthy') {
+    return {
+      serverUrl: candidateUrl,
+      started: false,
+      ...(initialProbe.pid ? { pid: initialProbe.pid } : {}),
+    };
+  }
+  if (initialProbe.status === 'occupied') {
+    throw new Error(formatOccupiedServerError(candidateUrl, initialProbe));
   }
 
   const autoStart = options.autoStart !== false;
@@ -111,8 +176,11 @@ export async function ensureServerReady(options: {
   const logPath = path.join(homeDir, 'server.log');
   const logFd = fs.openSync(logPath, 'a');
   let childPid: number | undefined;
+  let childExitCode: number | null = null;
+  let childSpawnError: string | null = null;
+  let child: ReturnType<typeof spawn> | undefined;
   try {
-    const child = spawn(
+    child = spawn(
       process.execPath,
       [options.cliEntryPath, '--no-open', '--host', host, '--port', port],
       {
@@ -123,26 +191,54 @@ export async function ensureServerReady(options: {
       }
     );
     childPid = child.pid;
+    child.once('exit', (code) => {
+      childExitCode = code ?? 1;
+    });
+    child.once('error', (err) => {
+      childSpawnError = err.message;
+      childExitCode = 1;
+    });
     child.unref();
   } finally {
     fs.closeSync(logFd);
   }
 
-  const deadline = Date.now() + (options.startupTimeoutMs ?? 8000);
-  while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 150));
-    const latestUrl = resolveControlServerUrl(options.explicitUrl);
-    if (await isServerHealthy(latestUrl, 1000)) {
-      return { serverUrl: latestUrl, started: true, pid: childPid };
+  try {
+    const deadline = Date.now() + (options.startupTimeoutMs ?? 8000);
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 150));
+      const latestUrl = resolveControlServerUrl(options.explicitUrl);
+      const latestProbe = await probeServerHealth(latestUrl, 1000);
+      if (latestProbe.status === 'healthy') {
+        return { serverUrl: latestUrl, started: true, pid: latestProbe.pid ?? childPid };
+      }
+      if (latestProbe.status === 'occupied') {
+        throw new Error(formatOccupiedServerError(latestUrl, latestProbe));
+      }
+      if (latestUrl !== candidateUrl) {
+        const candidateProbe = await probeServerHealth(candidateUrl, 1000);
+        if (candidateProbe.status === 'healthy') {
+          return { serverUrl: candidateUrl, started: true, pid: candidateProbe.pid ?? childPid };
+        }
+        if (candidateProbe.status === 'occupied') {
+          throw new Error(formatOccupiedServerError(candidateUrl, candidateProbe));
+        }
+      }
+      if (childExitCode !== null) {
+        const reason = childSpawnError ? `（${childSpawnError}）` : `（exit=${childExitCode}）`;
+        throw new Error(
+          `后台拉起 tmind 服务失败${reason}（目标：${candidateUrl}）。可查看日志：${logPath}`
+        );
+      }
     }
-    if (latestUrl !== candidateUrl && (await isServerHealthy(candidateUrl, 1000))) {
-      return { serverUrl: candidateUrl, started: true, pid: childPid };
-    }
-  }
 
-  throw new Error(
-    `尝试后台拉起 tmind 服务超时（目标：${candidateUrl}）。可查看日志：${logPath}`
-  );
+    throw new Error(
+      `尝试后台拉起 tmind 服务超时（目标：${candidateUrl}）。可查看日志：${logPath}`
+    );
+  } finally {
+    child?.removeAllListeners('exit');
+    child?.removeAllListeners('error');
+  }
 }
 
 export function buildWebRunUrl(
@@ -202,6 +298,12 @@ export async function ctlFetchJson<T = unknown>(
   });
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
+    if (res.status === 404) {
+      const health = await probeServerHealth(serverUrl, 800);
+      if (health.status === 'occupied') {
+        throw new Error(formatOccupiedServerError(serverUrl, health));
+      }
+    }
     const msg =
       data && typeof data === 'object' && 'error' in data
         ? String(data.error || res.statusText)

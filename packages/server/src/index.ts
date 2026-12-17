@@ -1,10 +1,11 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net, { type AddressInfo } from 'node:net';
 import path from 'node:path';
 import type { Server } from 'node:http';
 import { Hono } from 'hono';
 import { cors } from 'hono/cors';
-import { serve } from '@hono/node-server';
+import { createAdaptorServer } from '@hono/node-server';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
   ExecutionEngine,
@@ -96,6 +97,84 @@ export interface RunningServer {
   runs: RunStore;
   toolRuns: ToolRunStore;
   supervisors: SupervisorManager;
+}
+
+function createPortInUseError(message: string): NodeJS.ErrnoException {
+  const err = new Error(message) as NodeJS.ErrnoException;
+  err.code = 'EADDRINUSE';
+  return err;
+}
+
+function formatClientUrl(host: string, port: number): string {
+  if (host === '0.0.0.0') return `http://127.0.0.1:${port}`;
+  if (host === '::') return `http://[::1]:${port}`;
+  if (host.includes(':') && !host.startsWith('[')) return `http://[${host}]:${port}`;
+  return `http://${host}:${port}`;
+}
+
+function getLoopbackGuardHost(host: string): string | null {
+  if (process.platform !== 'darwin') return null;
+  if (host === '0.0.0.0') return '127.0.0.1';
+  if (host === '::') return '::1';
+  return null;
+}
+
+function getPreBindProbeHosts(host: string): string[] {
+  if (host === '0.0.0.0' || host === '127.0.0.1') return ['127.0.0.1'];
+  if (host === 'localhost') return ['127.0.0.1', '::1'];
+  if (host === '::') return ['::1', '127.0.0.1'];
+  if (host === '::1') return ['::1'];
+  return [];
+}
+
+function probeTcpPortOpen(hostname: string, port: number, timeoutMs = 200): Promise<boolean> {
+  return new Promise<boolean>((resolve) => {
+    const socket = net.createConnection({ host: hostname, port });
+    let settled = false;
+    const finish = (open: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.destroy();
+      resolve(open);
+    };
+    socket.setTimeout(timeoutMs);
+    socket.once('connect', () => finish(true));
+    socket.once('timeout', () => finish(false));
+    socket.once('error', () => finish(false));
+  });
+}
+
+function listenAdaptorServer(
+  fetch: (request: Request, env?: unknown) => Response | Promise<Response>,
+  hostname: string,
+  port: number
+): Promise<{ server: Server; info: AddressInfo }> {
+  const server = createAdaptorServer({ fetch, hostname }) as unknown as Server;
+  return new Promise((resolve, reject) => {
+    const onError = (err: NodeJS.ErrnoException) => {
+      reject(err);
+    };
+    server.once('error', onError);
+    server.listen(port, hostname, () => {
+      server.off('error', onError);
+      const addr = server.address();
+      if (!addr || typeof addr === 'string') {
+        void closeHttpServer(server).finally(() => {
+          reject(new Error(`Unexpected server address for ${hostname}:${port}`));
+        });
+        return;
+      }
+      resolve({ server, info: addr });
+    });
+  });
+}
+
+function closeHttpServer(server: Server): Promise<void> {
+  return new Promise<void>((res) => {
+    server.close(() => res());
+    server.closeIdleConnections?.();
+    server.closeAllConnections?.();
+  });
 }
 
 function collectFailedTreeLeaves(
@@ -305,7 +384,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   const activeRuns = new Map<string, WorkflowRun>();
   const activeToolRuns = new Map<string, ToolRun>();
   const runCacheKey = (workflowId: string, runId: string) => `${workflowId}:${runId}`;
-  let boundServerUrl = `http://${host}:${port}`;
+  let boundServerUrl = formatClientUrl(host, port);
 
   const getOrLoadToolRun = (runId: string): ToolRun | undefined => {
     const cached = activeToolRuns.get(runId);
@@ -1263,7 +1342,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   });
 
   // Health
-  app.get('/api/health', (c) => c.json({ ok: true }));
+  app.get('/api/health', (c) =>
+    c.json({
+      ok: true,
+      service: 'tmind',
+      pid: process.pid,
+    })
+  );
 
   // Tools API
   app.get('/api/tools', async (c) => {
@@ -5330,86 +5415,122 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     });
   }
 
-  return new Promise<RunningServer>((resolve) => {
-    const httpServer = serve(
-      {
-        fetch: app.fetch,
-        hostname: host,
-        port,
-      },
-      (info) => {
-        const wss = new WebSocketServer({
-          server: httpServer as unknown as Server,
-          path: '/ws',
-        });
-
-        wss.on('connection', (ws) => {
-          sockets.add(ws);
-          ws.on('close', () => sockets.delete(ws));
-        });
-
-        const url = `http://${host}:${info.port}`;
-        boundServerUrl = url;
-        const serverInfoPath = getServerInfoFile();
-        try {
-          ensureDir(path.dirname(serverInfoPath));
-          fs.writeFileSync(
-            serverInfoPath,
-            `${JSON.stringify({ url, host, port: info.port, pid: process.pid, startedAt: new Date().toISOString() }, null, 2)}\n`,
-            'utf-8'
-          );
-        } catch {
-          // ignore server info write failure
-        }
-        let closingPromise: Promise<void> | null = null;
-        resolve({
-          url,
-          port: info.port,
-          engine,
-          registry,
-          store,
-          templates,
-          runs,
-          toolRuns,
-          supervisors,
-          close: () => {
-            if (closingPromise) return closingPromise;
-            closingPromise = (async () => {
-              closeAllTreeWatchers();
-              await supervisors.stopAll();
-              await engine.stopAll();
-              try {
-                if (fs.existsSync(serverInfoPath)) {
-                  const raw = JSON.parse(fs.readFileSync(serverInfoPath, 'utf-8')) as {
-                    pid?: number;
-                    url?: string;
-                  };
-                  if (raw.pid === process.pid && raw.url === url) {
-                    fs.unlinkSync(serverInfoPath);
-                  }
-                }
-              } catch {
-                // ignore server info cleanup failure
-              }
-              for (const ws of sockets) {
-                ws.terminate();
-              }
-              sockets.clear();
-              for (const client of wss.clients) {
-                client.terminate();
-              }
-              wss.close();
-              const rawServer = httpServer as unknown as Server;
-              await new Promise<void>((res) => {
-                rawServer.close(() => res());
-                rawServer.closeIdleConnections?.();
-                rawServer.closeAllConnections?.();
-              });
-            })();
-            return closingPromise;
-          },
-        });
+  if (port > 0) {
+    for (const probeHost of getPreBindProbeHosts(host)) {
+      if (await probeTcpPortOpen(probeHost, port)) {
+        throw createPortInUseError(
+          `端口 ${port} 已被 ${probeHost}:${port} 上的现有服务占用（即使改绑 ${host} 也会导致本地请求冲突或被劫持）。请先停止占用该端口的服务，或通过 --port 指定其他端口。`
+        );
       }
-    );
+    }
+  }
+
+  let primary: { server: Server; info: AddressInfo };
+  try {
+    primary = await listenAdaptorServer(app.fetch, host, port);
+  } catch (err) {
+    const e = err as NodeJS.ErrnoException;
+    if (e?.code === 'EADDRINUSE') {
+      throw createPortInUseError(
+        `端口 ${port} 已被占用（${host}:${port}）。请检查是否已有 tmind 或其他服务正在运行，或通过 --port 指定其他端口。`
+      );
+    }
+    throw err;
+  }
+
+  const httpServers: Server[] = [primary.server];
+  const actualPort = primary.info.port;
+  const loopbackGuardHost = getLoopbackGuardHost(host);
+  if (loopbackGuardHost) {
+    try {
+      const companion = await listenAdaptorServer(app.fetch, loopbackGuardHost, actualPort);
+      httpServers.push(companion.server);
+    } catch (err) {
+      await closeHttpServer(primary.server);
+      const e = err as NodeJS.ErrnoException;
+      if (e?.code === 'EADDRINUSE') {
+        throw createPortInUseError(
+          `端口 ${actualPort} 已被 ${loopbackGuardHost}:${actualPort} 上的其他服务占用（在 macOS 上即使绑定 ${host}，localhost 请求也会被该服务劫持）。请先停止占用进程，或通过 --port 指定其他端口。`
+        );
+      }
+      throw err;
+    }
+  }
+
+  const wss = new WebSocketServer({ noServer: true });
+  wss.on('connection', (ws) => {
+    sockets.add(ws);
+    ws.on('close', () => sockets.delete(ws));
   });
+
+  for (const srv of httpServers) {
+    srv.on('upgrade', (req, socket, head) => {
+      const reqPath = (req.url || '').split('?')[0];
+      if (reqPath !== '/ws') {
+        socket.destroy();
+        return;
+      }
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        wss.emit('connection', ws, req);
+      });
+    });
+  }
+
+  const url = formatClientUrl(host, actualPort);
+  boundServerUrl = url;
+  const serverInfoPath = getServerInfoFile();
+  try {
+    ensureDir(path.dirname(serverInfoPath));
+    fs.writeFileSync(
+      serverInfoPath,
+      `${JSON.stringify({ url, host, port: actualPort, pid: process.pid, startedAt: new Date().toISOString() }, null, 2)}\n`,
+      'utf-8'
+    );
+  } catch {
+    // ignore server info write failure
+  }
+
+  let closingPromise: Promise<void> | null = null;
+  return {
+    url,
+    port: actualPort,
+    engine,
+    registry,
+    store,
+    templates,
+    runs,
+    toolRuns,
+    supervisors,
+    close: () => {
+      if (closingPromise) return closingPromise;
+      closingPromise = (async () => {
+        closeAllTreeWatchers();
+        await supervisors.stopAll();
+        await engine.stopAll();
+        try {
+          if (fs.existsSync(serverInfoPath)) {
+            const raw = JSON.parse(fs.readFileSync(serverInfoPath, 'utf-8')) as {
+              pid?: number;
+              url?: string;
+            };
+            if (raw.pid === process.pid && raw.url === url) {
+              fs.unlinkSync(serverInfoPath);
+            }
+          }
+        } catch {
+          // ignore server info cleanup failure
+        }
+        for (const ws of sockets) {
+          ws.terminate();
+        }
+        sockets.clear();
+        for (const client of wss.clients) {
+          client.terminate();
+        }
+        wss.close();
+        await Promise.all(httpServers.map((srv) => closeHttpServer(srv)));
+      })();
+      return closingPromise;
+    },
+  };
 }
