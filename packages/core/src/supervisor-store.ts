@@ -39,11 +39,144 @@ export function normalizeSupervisorScopeNodeIds(raw?: unknown): string[] | undef
   return out.length > 0 ? out : undefined;
 }
 
+export function normalizeSupervisorToolIds(raw?: unknown): string[] | undefined {
+  const list = Array.isArray(raw)
+    ? raw
+    : typeof raw === 'string'
+      ? raw.split(/[,，、\s]+/)
+      : [];
+  if (list.length === 0) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of list) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+const NEGATED_AUTO_APPROVE_RE =
+  /(?:禁止|不要|不得|不可|严禁|不允许|不能|请勿|切勿|do\s+not|don't|never|forbid|disallow)\s*(?:任何|高风险|需确认|所有)?(?:插件|工具)?\s*(?:免确认|无需确认|无需人工确认|免人工确认|自动确认|跳过确认|auto[-_\s]?approve)/i;
+
+const GENERIC_AUTO_APPROVE_RE =
+  /(?:@auto-approve(?:\s+(?:all|\*))?(?=\s|$|[，。,.；;])|auto[-_\s]?approve\s*[:=]\s*(?:true|all|\*)(?=\s|$|[，。,.；;])|(?:允许|开启|启用|默认|设为|设置为|配置为)?\s*(?:高风险(?:插件|工具)?|需确认(?:插件|工具)?|所有(?:插件|工具)?)?\s*(?:免确认自动执行|免确认执行|无需确认自动执行|无需人工确认自动执行|无需人工确认直接执行|免人工确认直接执行))/i;
+
+const SCOPED_TOOL_LIST_RE =
+  /(?:免确认自动执行|免确认执行|无需确认自动执行|无需人工确认自动执行|无需人工确认直接执行|免人工确认直接执行|@auto-approve|auto[-_\s]?approve\s*[:=])\s*(?:插件|工具)?\s*[:：]?\s*([a-z0-9][a-z0-9-_]*(?:\s*[,，、\s]\s*[a-z0-9][a-z0-9-_]*)*)/i;
+
+function escapeRegexLiteral(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Checks whether user-authored prompt texts (explicitly configured in tmind:
+ * supervisor systemPrompt, workflow note, run goal) contain an explicit directive
+ * granting auto-approval (no confirmation prompt) for `toolId`.
+ * Never pass untrusted node stdout/stderr logs into this helper.
+ */
+export function hasExplicitAutoApprovePrompt(
+  toolId: string,
+  texts: readonly (string | undefined | null)[]
+): boolean {
+  const normalizedId = String(toolId || '').trim();
+  if (!normalizedId) return false;
+  const lowerId = normalizedId.toLowerCase();
+  const escapedId = escapeRegexLiteral(normalizedId);
+  const negatedForToolRe = new RegExp(
+    `(?:禁止|不要|不得|不可|严禁|不允许|不能|请勿|切勿|do\\s+not|don't|never)[^\\n。.;；]*${escapedId}`,
+    'i'
+  );
+  const positiveForToolRe = new RegExp(
+    `(?:@auto-approve\\s+[^\\n。.;；]*\\b${escapedId}\\b|auto[-_\\s]?approve\\s*[:=]\\s*[^\\n。.;；]*\\b${escapedId}\\b|(?:免确认|无需确认|无需人工确认|免人工确认)[^\\n。.;；]{0,32}\\b${escapedId}\\b|\\b${escapedId}\\b[^\\n。.;；]{0,32}(?:免确认|无需确认|无需人工确认|免人工确认))`,
+    'i'
+  );
+
+  for (const raw of texts) {
+    if (typeof raw !== 'string' || !raw.trim()) continue;
+    const lines = raw.split(/\r?\n/);
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      if (NEGATED_AUTO_APPROVE_RE.test(trimmed)) continue;
+      if (positiveForToolRe.test(trimmed) && !negatedForToolRe.test(trimmed)) {
+        return true;
+      }
+      if (GENERIC_AUTO_APPROVE_RE.test(trimmed)) {
+        // Check if the directive explicitly scopes to specific tool IDs
+        const scopedMatch = trimmed.match(SCOPED_TOOL_LIST_RE);
+        if (scopedMatch) {
+          const targets = scopedMatch[1]
+            .split(/[\s,，、]+/)
+            .map((t) => t.trim().toLowerCase())
+            .filter(Boolean);
+          if (
+            targets.includes('all') ||
+            targets.includes('true') ||
+            targets.includes('*') ||
+            targets.includes(lowerId)
+          ) {
+            return true;
+          }
+          continue;
+        }
+        // Also guard against "<toolId> 免确认..." scoped to another tool before the phrase
+        const leadingToolMatch = trimmed.match(/\b([a-z][a-z0-9]*-[a-z0-9-]+)\b/gi);
+        if (leadingToolMatch && leadingToolMatch.length > 0) {
+          const lowerMatches = leadingToolMatch.map((t) => t.toLowerCase());
+          if (lowerMatches.includes(lowerId)) {
+            return true;
+          }
+          continue;
+        }
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+export function isSupervisorToolAutoApproved(
+  toolId: string,
+  config?: Partial<SupervisorConfig> | null,
+  options: {
+    promptTexts?: readonly (string | undefined | null)[];
+    globalAutoApprove?: boolean;
+  } = {}
+): boolean {
+  const id = String(toolId || '').trim();
+  if (!id) return false;
+  if (config?.autoApproveTools === false) {
+    return false;
+  }
+  if (config?.autoApproveTools === true) {
+    return true;
+  }
+  if (Array.isArray(config?.autoApproveToolIds) && config.autoApproveToolIds.includes(id)) {
+    return true;
+  }
+  if (options.globalAutoApprove === true) {
+    return true;
+  }
+  const promptTexts = [
+    config?.systemPrompt,
+    config?.goal,
+    ...(options.promptTexts || []),
+  ];
+  return hasExplicitAutoApprovePrompt(id, promptTexts);
+}
+
 export function normalizeSupervisorConfig(
   raw?: Partial<SupervisorConfig> | null
 ): SupervisorConfig {
   const mode = raw?.mode === 'external' ? 'external' : raw?.mode === 'managed' ? 'managed' : undefined;
   const goal = typeof raw?.goal === 'string' && raw.goal.trim() ? raw.goal.trim() : undefined;
+  const systemPrompt =
+    typeof raw?.systemPrompt === 'string' && raw.systemPrompt.trim()
+      ? raw.systemPrompt.trim()
+      : undefined;
   const anchorNodeId =
     typeof raw?.anchorNodeId === 'string' && raw.anchorNodeId.trim()
       ? raw.anchorNodeId.trim()
@@ -94,6 +227,10 @@ export function normalizeSupervisorConfig(
       ? Math.floor(raw.maxDurationMs)
       : undefined;
   const allowShell = raw?.allowShell !== false;
+  const allowToolInvocation = raw?.allowToolInvocation !== false;
+  const autoApproveTools =
+    typeof raw?.autoApproveTools === 'boolean' ? raw.autoApproveTools : undefined;
+  const autoApproveToolIds = normalizeSupervisorToolIds(raw?.autoApproveToolIds);
   const supervisorToolId =
     typeof raw?.supervisorToolId === 'string' && raw.supervisorToolId.trim()
       ? raw.supervisorToolId.trim()
@@ -107,6 +244,7 @@ export function normalizeSupervisorConfig(
     enabled: raw?.enabled !== false,
     ...(mode ? { mode } : {}),
     ...(goal ? { goal } : {}),
+    ...(systemPrompt ? { systemPrompt } : {}),
     ...(anchorNodeId ? { anchorNodeId } : {}),
     ...(scopeNodeIds ? { scopeNodeIds } : {}),
     ...(contextNodeIds ? { contextNodeIds } : {}),
@@ -120,6 +258,9 @@ export function normalizeSupervisorConfig(
     idleTimeoutMs,
     ...(maxDurationMs ? { maxDurationMs } : {}),
     allowShell,
+    allowToolInvocation,
+    ...(autoApproveTools !== undefined ? { autoApproveTools } : {}),
+    ...(autoApproveToolIds ? { autoApproveToolIds } : {}),
     ...(supervisorToolId ? { supervisorToolId } : {}),
     ...(profile ? { profile } : {}),
     ...(model ? { model } : {}),

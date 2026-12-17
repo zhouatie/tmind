@@ -730,6 +730,9 @@ ctlCmd
   .option('--idle-timeout <seconds>', 'Stall idle timeout in seconds')
   .option('--lease-ttl <seconds>', 'External supervisor heartbeat lease TTL in seconds')
   .option('--allow-preset-supervisors', 'Keep blueprint node-level preset supervisors enabled', false)
+  .option('--system-prompt <text>', 'Explicit supervisor rules/system prompt for this run')
+  .option('--auto-approve-tools', 'Allow confirm-policy tools to execute without manual confirmation', false)
+  .option('--no-tool-invocation', 'Disable on-demand plugin tool invocation by supervisor')
   .option('--no-shell', 'Disable direct shell environment repair')
   .option('--force', 'Start even if required inputs/params appear missing in preflight', false)
   .option('--no-auto-start', 'Do not auto-start tmind server if offline')
@@ -745,6 +748,7 @@ ctlCmd
         input: string[];
         set: string[];
         goal?: string;
+        systemPrompt?: string;
         supervisorMode: string;
         clientLabel?: string;
         externalUrl?: string;
@@ -753,6 +757,8 @@ ctlCmd
         idleTimeout?: string;
         leaseTtl?: string;
         allowPresetSupervisors: boolean;
+        autoApproveTools: boolean;
+        toolInvocation: boolean;
         shell: boolean;
         force: boolean;
         autoStart: boolean;
@@ -822,7 +828,10 @@ ctlCmd
             enabled: true,
             mode: supMode,
             allowShell: opts.shell,
+            allowToolInvocation: opts.toolInvocation,
+            ...(opts.autoApproveTools ? { autoApproveTools: true } : {}),
             ...(opts.goal?.trim() ? { goal: opts.goal.trim() } : {}),
+            ...(opts.systemPrompt?.trim() ? { systemPrompt: opts.systemPrompt.trim() } : {}),
             ...(clientLabel ? { clientLabel } : {}),
             ...(externalUrl ? { externalUrl } : {}),
             ...(supMode === 'external' && !opts.allowPresetSupervisors
@@ -1247,6 +1256,126 @@ ctlSupervisorCmd
     }
   });
 
+ctlSupervisorCmd
+  .command('tools <workflowId> <runId>')
+  .description('List installed CLI plugins available for on-demand supervisor invocation')
+  .option('--supervisor <id>', 'Target supervisor session ID')
+  .option('--tool <toolId>', 'Filter to a single tool ID')
+  .action(
+    async (
+      workflowId: string,
+      runId: string,
+      opts: { supervisor?: string; tool?: string }
+    ) => {
+      const serverUrl = resolveControlServerUrl(ctlCmd.opts<{ server?: string }>().server);
+      const params = new URLSearchParams();
+      if (opts.supervisor) params.set('supervisorId', opts.supervisor);
+      if (opts.tool) params.set('toolId', opts.tool);
+      const qs = params.toString() ? `?${params.toString()}` : '';
+      try {
+        const data = await ctlRequest(
+          serverUrl,
+          `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/supervisor/tools${qs}`
+        );
+        console.log(JSON.stringify(data, null, 2));
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+    }
+  );
+
+ctlCmd
+  .command('invoke-tool <workflowId> <runId> <toolId>')
+  .description('Invoke an installed CLI plugin on demand without attaching it to the canvas')
+  .option('--supervisor <id>', 'Target supervisor session ID')
+  .option('--cwd <dir>', 'Working directory passed as context.cwd')
+  .option('--params <json>', 'JSON object of tool parameters')
+  .option('--reason <text>', 'Short reason shown in supervisor timeline / confirmation prompt')
+  .option('--auto-approve', 'Request auto-approval if allowed by workflow/global policy', false)
+  .option('--no-wait', 'Return immediately after starting the ToolRun without waiting for completion')
+  .option('--timeout <seconds>', 'Max seconds to wait for tool completion', '300')
+  .action(
+    async (
+      workflowId: string,
+      runId: string,
+      toolId: string,
+      opts: {
+        supervisor?: string;
+        cwd?: string;
+        params?: string;
+        reason?: string;
+        autoApprove: boolean;
+        wait: boolean;
+        timeout: string;
+      }
+    ) => {
+      const serverUrl = resolveControlServerUrl(ctlCmd.opts<{ server?: string }>().server);
+      let parsedParams: Record<string, unknown> = {};
+      if (opts.params?.trim()) {
+        try {
+          const obj = JSON.parse(opts.params);
+          if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+            throw new Error('--params must be a JSON object');
+          }
+          parsedParams = obj as Record<string, unknown>;
+        } catch (err) {
+          console.error(err instanceof Error ? err.message : String(err));
+          process.exit(1);
+        }
+      }
+
+      const qs = opts.supervisor ? `?supervisorId=${encodeURIComponent(opts.supervisor)}` : '';
+      try {
+        const res = (await ctlRequest(
+          serverUrl,
+          `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/supervisor/invoke-tool${qs}`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              ...(opts.supervisor ? { supervisorId: opts.supervisor } : {}),
+              toolId,
+              ...(opts.cwd ? { cwd: path.resolve(opts.cwd) } : {}),
+              params: parsedParams,
+              ...(opts.reason ? { reason: opts.reason } : {}),
+              ...(opts.autoApprove ? { autoApprove: true } : {}),
+            }),
+          }
+        )) as {
+          ok: boolean;
+          status: string;
+          toolRun?: { id: string; status: string; state?: { status?: string } };
+          approval?: unknown;
+        };
+
+        if (res.status !== 'started' || !opts.wait || !res.toolRun?.id) {
+          console.log(JSON.stringify(res, null, 2));
+          return;
+        }
+
+        const timeoutMs = Math.max(1, (Number.parseInt(opts.timeout, 10) || 300) * 1000);
+        const deadline = Date.now() + timeoutMs;
+        let latest = res.toolRun;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 300));
+          const poll = (await ctlRequest(
+            serverUrl,
+            `/api/tool-runs/${encodeURIComponent(res.toolRun.id)}`
+          )) as { toolRun: { id: string; status: string; state?: { status?: string } } };
+          latest = poll.toolRun;
+          const st = latest?.state?.status || latest?.status;
+          if (st && st !== 'running' && st !== 'idle') {
+            break;
+          }
+        }
+        console.log(JSON.stringify({ ok: true, status: latest.status, toolRun: latest }, null, 2));
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+    }
+  );
+
 ctlCmd
   .command('supervise <workflowId> <runId>')
   .description('Attach, guide, inspect, or stop a supervisor session on a run')
@@ -1257,9 +1386,12 @@ ctlCmd
   .option('--fresh', 'Start a brand new supervisor thread instead of resuming', false)
   .option('--scope <nodeIds>', 'Comma-separated node IDs to monitor')
   .option('--goal <text>', 'Goal for the supervisor')
+  .option('--system-prompt <text>', 'Explicit supervisor rules/system prompt')
   .option('--max-interventions <n>', 'Max intervention rounds')
   .option('--max-node-retries <n>', 'Max retries per node')
   .option('--idle-timeout <seconds>', 'Stall idle timeout in seconds')
+  .option('--auto-approve-tools', 'Allow confirm-policy tools to execute without manual confirmation', false)
+  .option('--no-tool-invocation', 'Disable on-demand plugin tool invocation')
   .option('--no-shell', 'Disable direct shell environment repair')
   .option('--guidance <text>', 'Send live guidance to the supervisor')
   .option('--stop', 'Pause/stop the supervisor', false)
@@ -1276,9 +1408,12 @@ ctlCmd
         fresh: boolean;
         scope?: string;
         goal?: string;
+        systemPrompt?: string;
         maxInterventions?: string;
         maxNodeRetries?: string;
         idleTimeout?: string;
+        autoApproveTools: boolean;
+        toolInvocation: boolean;
         shell: boolean;
         guidance?: string;
         stop: boolean;
@@ -1321,6 +1456,8 @@ ctlCmd
           enabled: true,
           mode,
           allowShell: opts.shell,
+          allowToolInvocation: opts.toolInvocation,
+          ...(opts.autoApproveTools ? { autoApproveTools: true } : {}),
           ...(opts.supervisor ? { supervisorId: opts.supervisor } : {}),
           ...(opts.fresh ? { fresh: true } : {}),
           ...(clientLabel ? { clientLabel } : {}),
@@ -1334,6 +1471,7 @@ ctlCmd
           if (scopeNodeIds.length > 0) payload.scopeNodeIds = scopeNodeIds;
         }
         if (opts.goal) payload.goal = opts.goal;
+        if (opts.systemPrompt) payload.systemPrompt = opts.systemPrompt;
         if (opts.maxInterventions) payload.maxInterventions = Number.parseInt(opts.maxInterventions, 10);
         if (opts.maxNodeRetries) payload.maxNodeRetries = Number.parseInt(opts.maxNodeRetries, 10);
         if (opts.idleTimeout) payload.idleTimeoutMs = Number.parseInt(opts.idleTimeout, 10) * 1000;

@@ -15,6 +15,7 @@ import {
   type SupervisorConfig,
   type SupervisorEvent,
   type SupervisorMode,
+  type SupervisorPendingToolApproval,
   type SupervisorRuntimeState,
   type SupervisorStatus,
   type SupervisorTriggerKind,
@@ -542,6 +543,7 @@ export class SupervisorManager {
 
     const sid = existing.id || supervisorId;
     const prevGoal = (existing.config.goal || '').trim();
+    const prevSystemPrompt = (existing.config.systemPrompt || '').trim();
     const mergedRaw: Partial<SupervisorConfig> = {
       ...existing.config,
       ...patch,
@@ -553,8 +555,12 @@ export class SupervisorManager {
     if (patch.goal !== undefined && !patch.goal.trim()) {
       delete mergedRaw.goal;
     }
+    if (patch.systemPrompt !== undefined && !patch.systemPrompt.trim()) {
+      delete mergedRaw.systemPrompt;
+    }
     const nextConfig = normalizeSupervisorConfig(mergedRaw);
     const nextGoal = (nextConfig.goal || '').trim();
+    const nextSystemPrompt = (nextConfig.systemPrompt || '').trim();
     const nextScope =
       normalizeSupervisorScopeNodeIds(options.scopeNodeIds) ?? existing.scopeNodeIds;
     const nextContext =
@@ -599,6 +605,9 @@ export class SupervisorManager {
     if (nextGoal !== prevGoal) {
       changes.push(nextGoal ? `目标：${nextGoal}` : '目标已重置为默认');
     }
+    if (nextSystemPrompt !== prevSystemPrompt) {
+      changes.push(nextSystemPrompt ? '系统提示词已更新' : '系统提示词已清空');
+    }
     if (nextConfig.maxInterventions !== existing.config.maxInterventions) {
       changes.push(`最大介入 ${nextConfig.maxInterventions}`);
     }
@@ -610,6 +619,18 @@ export class SupervisorManager {
     }
     if (nextConfig.allowShell !== existing.config.allowShell) {
       changes.push(nextConfig.allowShell ? '允许 Shell' : '禁用 Shell');
+    }
+    if (nextConfig.allowToolInvocation !== existing.config.allowToolInvocation) {
+      changes.push(nextConfig.allowToolInvocation !== false ? '允许按需调插件' : '禁用按需调插件');
+    }
+    if (nextConfig.autoApproveTools !== existing.config.autoApproveTools) {
+      changes.push(
+        nextConfig.autoApproveTools === true
+          ? '高风险插件免确认'
+          : nextConfig.autoApproveTools === false
+            ? '高风险插件需确认'
+            : '高风险插件遵循全局策略'
+      );
     }
 
     if (changes.length > 0) {
@@ -624,13 +645,20 @@ export class SupervisorManager {
       );
     }
 
-    if (entry && !entry.stopping && nextGoal !== prevGoal) {
+    if (entry && !entry.stopping && (nextGoal !== prevGoal || nextSystemPrompt !== prevSystemPrompt)) {
       this.deliverTriggerToEntry(entry, {
         kind: 'user_guidance',
-        summary: nextGoal
-          ? `监工目标已更新为：${nextGoal}`
-          : '监工目标已恢复为默认验收准则',
-        detail: { goalUpdated: true, goal: nextGoal },
+        summary:
+          nextGoal !== prevGoal
+            ? nextGoal
+              ? `监工目标已更新为：${nextGoal}`
+              : '监工目标已恢复为默认验收准则'
+            : '监工系统提示词已更新，请按最新规则继续',
+        detail: {
+          goalUpdated: nextGoal !== prevGoal,
+          goal: nextGoal,
+          systemPromptUpdated: nextSystemPrompt !== prevSystemPrompt,
+        },
       });
     }
 
@@ -801,6 +829,10 @@ export class SupervisorManager {
       ...(input.trigger ? { trigger: input.trigger } : {}),
       ...(input.nodeId ? { nodeId: input.nodeId } : {}),
       ...(input.nodeTitle ? { nodeTitle: input.nodeTitle } : {}),
+      ...(input.toolId ? { toolId: input.toolId } : {}),
+      ...(input.toolName ? { toolName: input.toolName } : {}),
+      ...(input.toolRunId ? { toolRunId: input.toolRunId } : {}),
+      ...(input.externalUrl ? { externalUrl: input.externalUrl } : {}),
       ...(input.action ? { action: input.action } : {}),
       summary: input.summary,
       ...(input.detail ? { detail: input.detail } : {}),
@@ -964,6 +996,7 @@ export class SupervisorManager {
       state.pid = undefined;
       state.endedAt = undefined;
       state.escalationReason = undefined;
+      state.pendingToolApproval = undefined;
       state.lastHeartbeatAt = new Date().toISOString();
       state.summary =
         options.initialTrigger?.summary || `外部监工${clientTag}已附着，持续巡检流水线`;
@@ -1017,6 +1050,7 @@ export class SupervisorManager {
     state.status = 'watching';
     state.endedAt = undefined;
     state.escalationReason = undefined;
+    state.pendingToolApproval = undefined;
     state.summary = options.initialTrigger?.summary || '监工已启动，持续巡检流水线';
 
     const serverUrl = this.deps.getServerUrl();
@@ -1055,10 +1089,21 @@ export class SupervisorManager {
           ? { TMIND_SUPERVISOR_SCOPE_NODES: resolvedScopeNodeIds.join(',') }
           : {}),
         TMIND_SUPERVISOR_GOAL: mergedConfig.goal || '',
+        ...(mergedConfig.systemPrompt
+          ? { TMIND_SUPERVISOR_SYSTEM_PROMPT: mergedConfig.systemPrompt }
+          : {}),
         TMIND_SUPERVISOR_MAX_INTERVENTIONS: String(mergedConfig.maxInterventions ?? 10),
         TMIND_SUPERVISOR_MAX_NODE_RETRIES: String(mergedConfig.maxNodeRetries ?? 3),
         TMIND_SUPERVISOR_IDLE_TIMEOUT_MS: String(mergedConfig.idleTimeoutMs ?? 120_000),
         TMIND_SUPERVISOR_ALLOW_SHELL: mergedConfig.allowShell !== false ? '1' : '0',
+        TMIND_SUPERVISOR_ALLOW_TOOL_INVOCATION:
+          mergedConfig.allowToolInvocation !== false ? '1' : '0',
+        ...(typeof mergedConfig.autoApproveTools === 'boolean'
+          ? { TMIND_SUPERVISOR_AUTO_APPROVE_TOOLS: mergedConfig.autoApproveTools ? '1' : '0' }
+          : {}),
+        ...(mergedConfig.autoApproveToolIds?.length
+          ? { TMIND_SUPERVISOR_AUTO_APPROVE_TOOL_IDS: mergedConfig.autoApproveToolIds.join(',') }
+          : {}),
         ...(mergedConfig.profile ? { TMIND_SUPERVISOR_PROFILE: mergedConfig.profile } : {}),
         ...(mergedConfig.model ? { TMIND_SUPERVISOR_MODEL: mergedConfig.model } : {}),
       },
@@ -1364,6 +1409,7 @@ export class SupervisorManager {
       activeNodeId?: string | null;
       summary?: string;
       escalationReason?: string | null;
+      pendingToolApproval?: SupervisorPendingToolApproval | null;
       context?: Record<string, string | null>;
       externalUrl?: string | null;
       event?: Omit<SupervisorEvent, 'id' | 'timestamp' | 'round'> & {
@@ -1467,6 +1513,12 @@ export class SupervisorManager {
           : payload.escalationReason !== undefined
             ? payload.escalationReason
             : base.escalationReason,
+      pendingToolApproval:
+        payload.pendingToolApproval === null
+          ? undefined
+          : payload.pendingToolApproval !== undefined
+            ? payload.pendingToolApproval
+            : base.pendingToolApproval,
       context: nextContext,
       externalUrl: nextExternalUrl,
       ...(base.mode === 'external' ? { lastHeartbeatAt: now } : {}),
@@ -1490,6 +1542,62 @@ export class SupervisorManager {
     }
 
     return { state: nextState, event: appendedEvent };
+  }
+
+  setPendingToolApproval(
+    workflowId: string,
+    runId: string,
+    approval: SupervisorPendingToolApproval,
+    supervisorId?: string
+  ): { state?: SupervisorRuntimeState; event?: SupervisorEvent } {
+    const paramLines = Object.entries(approval.params || {})
+      .filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== '')
+      .map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`);
+    const detailLines = [
+      `插件: ${approval.toolName} (${approval.toolId})`,
+      ...(approval.cwd ? [`工作目录: ${approval.cwd}`] : []),
+      ...(approval.reason ? [`说明: ${approval.reason}`] : []),
+      ...(paramLines.length > 0 ? ['参数:', ...paramLines.map((l) => `  ${l}`)] : []),
+    ];
+    const headline = `待人工确认执行插件「${approval.toolName}」${approval.cwd ? ` (${approval.cwd})` : ''}`;
+    return this.applyReport(
+      workflowId,
+      runId,
+      {
+        status: 'escalated',
+        activeNodeId: null,
+        summary: headline,
+        escalationReason: approval.reason || headline,
+        pendingToolApproval: approval,
+        event: {
+          kind: 'escalate',
+          action: 'tool_approval',
+          toolId: approval.toolId,
+          toolName: approval.toolName,
+          summary: headline,
+          detail: detailLines.join('\n'),
+          ok: false,
+        },
+      },
+      supervisorId
+    );
+  }
+
+  clearPendingToolApproval(
+    workflowId: string,
+    runId: string,
+    supervisorId?: string
+  ): SupervisorRuntimeState | undefined {
+    const res = this.applyReport(
+      workflowId,
+      runId,
+      {
+        pendingToolApproval: null,
+        escalationReason: null,
+      },
+      supervisorId
+    );
+    return res.state;
   }
 
   async sendGuidance(

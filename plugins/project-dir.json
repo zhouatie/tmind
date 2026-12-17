@@ -5,6 +5,7 @@
   "category": "工作区",
   "icon": "folder",
   "mode": "oneshot",
+  "supervisorInvocation": "disabled",
   "applicableParents": ["root", "*"],
   "provides": {
     "cwd": "{{output.json.cwd || params.path || context.cwd}}"

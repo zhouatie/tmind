@@ -13,12 +13,31 @@ import type {
   ToolManifest,
   ToolParamField,
   ToolParamOption,
+  ToolSupervisorInvocationPolicy,
   WorkflowNode,
 } from './types.js';
 
 const execAsync = promisify(exec);
 
 const VALID_ID = /^[a-z0-9][a-z0-9-_]*$/i;
+
+export function resolveToolSupervisorInvocation(
+  manifest: Pick<ToolManifest, 'mode' | 'allowSupervisorContinue' | 'supervisorInvocation'>
+): ToolSupervisorInvocationPolicy {
+  if (manifest.mode === 'config' || manifest.mode === 'supervisor') {
+    return 'disabled';
+  }
+  if (manifest.supervisorInvocation) {
+    return manifest.supervisorInvocation;
+  }
+  if (manifest.mode === 'daemon') {
+    return 'disabled';
+  }
+  if (manifest.allowSupervisorContinue === false) {
+    return 'confirm';
+  }
+  return 'auto';
+}
 
 export function validateToolManifest(raw: unknown): ToolManifest {
   if (!raw || typeof raw !== 'object') {
@@ -191,6 +210,23 @@ export function validateToolManifest(raw: unknown): ToolManifest {
   const allowSupervisorContinue =
     typeof obj.allowSupervisorContinue === 'boolean' ? obj.allowSupervisorContinue : undefined;
 
+  const rawSupervisorInvocation =
+    typeof obj.supervisorInvocation === 'string' ? obj.supervisorInvocation.trim() : '';
+  let supervisorInvocation: ToolSupervisorInvocationPolicy | undefined;
+  if (rawSupervisorInvocation) {
+    if (
+      rawSupervisorInvocation === 'auto' ||
+      rawSupervisorInvocation === 'confirm' ||
+      rawSupervisorInvocation === 'disabled'
+    ) {
+      supervisorInvocation = rawSupervisorInvocation;
+    } else {
+      throw new Error(
+        `Tool "${obj.id}" "supervisorInvocation" must be "auto", "confirm", or "disabled"`
+      );
+    }
+  }
+
   return {
     id: obj.id.trim(),
     name: obj.name.trim(),
@@ -252,6 +288,7 @@ export function validateToolManifest(raw: unknown): ToolManifest {
     ...(timeouts ? { timeouts } : {}),
     ...(capabilities && capabilities.length > 0 ? { capabilities } : {}),
     ...(allowSupervisorContinue !== undefined ? { allowSupervisorContinue } : {}),
+    ...(supervisorInvocation ? { supervisorInvocation } : {}),
     checkCommand: typeof obj.checkCommand === 'string' ? obj.checkCommand : undefined,
     installCommand: typeof obj.installCommand === 'string' ? obj.installCommand : undefined,
     configure,

@@ -69,6 +69,8 @@ export interface ToolParamField {
 
 export type ToolExecutionMode = 'oneshot' | 'daemon' | 'config' | 'supervisor';
 
+export type ToolSupervisorInvocationPolicy = 'auto' | 'confirm' | 'disabled';
+
 export interface ToolTimeoutsConfig {
   idleMs?: number;
   maxDurationMs?: number;
@@ -137,6 +139,7 @@ export interface ToolManifest {
   timeouts?: ToolTimeoutsConfig;
   capabilities?: string[];
   allowSupervisorContinue?: boolean;
+  supervisorInvocation?: ToolSupervisorInvocationPolicy;
   checkCommand?: string;
   installCommand?: string;
   configure?: ToolConfigureConfig;
@@ -315,6 +318,7 @@ export type SupervisorTriggerKind =
   | 'node:waiting'
   | 'node:added'
   | 'run:settled'
+  | 'tool_run:completed'
   | 'manual_attach'
   | 'user_guidance';
 
@@ -325,6 +329,8 @@ export type SupervisorActionType =
   | 'continue_node'
   | 'stop_node'
   | 'tree_select'
+  | 'invoke_tool'
+  | 'tool_approval'
   | 'shell'
   | 'wait'
   | 'complete'
@@ -332,10 +338,22 @@ export type SupervisorActionType =
   | 'note'
   | 'user_guidance';
 
+export interface SupervisorPendingToolApproval {
+  id: string;
+  toolId: string;
+  toolName: string;
+  toolIcon?: string;
+  cwd?: string;
+  params: Record<string, unknown>;
+  reason?: string;
+  createdAt: string;
+}
+
 export interface SupervisorConfig {
   enabled: boolean;
   mode?: SupervisorMode;
   goal?: string;
+  systemPrompt?: string;
   anchorNodeId?: string;
   scopeNodeIds?: string[];
   contextNodeIds?: string[];
@@ -349,6 +367,9 @@ export interface SupervisorConfig {
   idleTimeoutMs?: number;
   maxDurationMs?: number;
   allowShell?: boolean;
+  allowToolInvocation?: boolean;
+  autoApproveTools?: boolean;
+  autoApproveToolIds?: string[];
   supervisorToolId?: string;
   profile?: string;
   model?: string;
@@ -370,6 +391,10 @@ export interface SupervisorEvent {
   trigger?: SupervisorTriggerKind | string;
   nodeId?: string;
   nodeTitle?: string;
+  toolId?: string;
+  toolName?: string;
+  toolRunId?: string;
+  externalUrl?: string;
   action?: SupervisorActionType;
   summary: string;
   detail?: string;
@@ -393,6 +418,7 @@ export interface SupervisorRuntimeState {
   lastTrigger?: string;
   summary?: string;
   escalationReason?: string;
+  pendingToolApproval?: SupervisorPendingToolApproval;
   /** Generic plugin-owned runtime key-value context persisted per run (e.g., session/thread IDs) */
   context?: Record<string, string>;
   /** Optional external URL reported by the supervisor plugin for opening its session */
@@ -498,6 +524,8 @@ export interface ToolRunOrigin {
   runId?: string;
   parentNodeId: string;
   parentNodeTitle?: string;
+  supervisorId?: string;
+  supervisorLabel?: string;
 }
 
 export interface ToolRun {

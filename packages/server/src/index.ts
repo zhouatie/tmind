@@ -37,6 +37,7 @@ import {
   hasAncestorUsingInputs,
   hasDynamicTemplatePlaceholder,
   instantiatePastedSubtrees,
+  isSupervisorToolAutoApproved,
   mutateTreeViewNode,
   normalizeIncludedNodeIds,
   normalizeSupervisorConfig,
@@ -49,6 +50,7 @@ import {
   resolveNodeAnchoredSupervisorScope,
   resolveNodeContext,
   resolveRunWorkflowDocument,
+  resolveToolSupervisorInvocation,
   resolveWorkflowInputs,
   sanitizeParameterizedBlueprintNodes,
   settleRunningTreeViewNodes,
@@ -65,6 +67,7 @@ import {
   type RunWorkflowResult,
   type SupervisorConfig,
   type SupervisorEvent,
+  type SupervisorPendingToolApproval,
   type SupervisorStatus,
   type TemplateOutputScope,
   type ToolManifest,
@@ -4923,6 +4926,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       activeNodeId?: string | null;
       summary?: string;
       escalationReason?: string | null;
+      pendingToolApproval?: SupervisorPendingToolApproval | null;
       context?: Record<string, string | null>;
       externalUrl?: string | null;
       event?: Omit<SupervisorEvent, 'id' | 'timestamp' | 'round'> & {
@@ -4940,6 +4944,511 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         404
       );
     }
+  });
+
+  const resolveSupervisorDefaultCwd = (
+    doc: WorkflowDocument,
+    run: WorkflowRun,
+    liveStates: Record<string, NodeRuntimeState>,
+    anchorNodeId?: string
+  ): string => {
+    if (anchorNodeId) {
+      const anchorSt = liveStates[anchorNodeId];
+      if (anchorSt?.cwd?.trim()) return anchorSt.cwd.trim();
+      if (anchorSt?.resolvedContext?.cwd?.trim()) return anchorSt.resolvedContext.cwd.trim();
+    }
+    for (const node of doc.nodes) {
+      if (node.kind !== 'tool') continue;
+      const st = liveStates[node.id];
+      if (st?.cwd?.trim()) return st.cwd.trim();
+      if (st?.resolvedContext?.cwd?.trim()) return st.resolvedContext.cwd.trim();
+    }
+    if (run.baseContext?.cwd?.trim()) {
+      return run.baseContext.cwd.trim();
+    }
+    return workspaceCwd;
+  };
+
+  const launchSupervisorToolRun = async (options: {
+    workflowId: string;
+    run: WorkflowRun;
+    doc: WorkflowDocument;
+    supervisorId: string;
+    supervisorLabel?: string;
+    anchorNodeId?: string;
+    manifest: ToolManifest;
+    cwd?: string;
+    params?: Record<string, unknown>;
+    name?: string;
+    onSettled?: (toolRun: ToolRun) => Promise<void> | void;
+  }): Promise<ToolRun> => {
+    const liveStates = {
+      ...options.run.states,
+      ...engine.getWorkflowStates(options.workflowId, options.run.id),
+    };
+    const effectiveInputs = resolveWorkflowInputs(options.doc, options.run.inputs);
+    const resolvedCwd =
+      options.cwd?.trim() ||
+      resolveSupervisorDefaultCwd(options.doc, options.run, liveStates, options.anchorNodeId);
+    const baseContext: Record<string, string> = {
+      ...(options.run.baseContext || {}),
+      ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
+    };
+    const params =
+      options.params && typeof options.params === 'object' && !Array.isArray(options.params)
+        ? options.params
+        : {};
+    const parentNodeId = options.anchorNodeId || 'root';
+    const parentNode = options.doc.nodes.find((n) => n.id === parentNodeId);
+    const parentNodeTitle =
+      liveStates[parentNodeId]?.resolvedTitle || parentNode?.resolvedTitle || parentNode?.title;
+
+    const toolRun = toolRuns.create(options.manifest, {
+      params,
+      cwd: resolvedCwd,
+      name: options.name,
+      baseContext,
+      inputs: effectiveInputs,
+      origin: {
+        workflowId: options.workflowId,
+        workflowName: options.doc.name,
+        runId: options.run.id,
+        parentNodeId,
+        ...(parentNodeTitle ? { parentNodeTitle } : {}),
+        supervisorId: options.supervisorId,
+        ...(options.supervisorLabel ? { supervisorLabel: options.supervisorLabel } : {}),
+      },
+    });
+    activeToolRuns.set(toolRun.id, toolRun);
+    broadcast({
+      type: 'tool-run:updated',
+      payload: { toolRun: toToolRunSummary(toolRun) },
+    });
+
+    const standaloneDoc = buildStandaloneWorkflowDoc(toolRun);
+    const runPromise = engine.runNode(standaloneDoc, STANDALONE_NODE_ID, {
+      runId: toolRun.id,
+      inputs: effectiveInputs,
+      baseContext,
+    });
+
+    if (options.onSettled) {
+      void runPromise
+        .catch(() => {})
+        .finally(() => {
+          const latest = getOrLoadToolRun(toolRun.id) || toolRun;
+          const liveState = engine.getNodeState(STANDALONE_WORKFLOW_ID, STANDALONE_NODE_ID, toolRun.id);
+          const settledRun = liveState ? { ...latest, state: liveState } : latest;
+          void Promise.resolve(options.onSettled!(settledRun)).catch(() => {});
+        });
+    } else {
+      void runPromise.catch(() => {});
+    }
+
+    return toolRun;
+  };
+
+  app.get('/api/workflows/:id/runs/:runId/supervisor/tools', async (c) => {
+    const workflowId = c.req.param('id');
+    const runId = c.req.param('runId');
+    const supervisorId = c.req.query('supervisorId')?.trim() || undefined;
+    const requestedToolId = c.req.query('toolId')?.trim() || undefined;
+    const run = getOrLoadRun(workflowId, runId);
+    if (!run) {
+      return c.json({ error: `Run not found: ${runId}` }, 404);
+    }
+    const doc = getRunDoc(run);
+    const session = supervisors.getSession(workflowId, runId, supervisorId);
+    const installed = await registry.listTools({ checkAvailability: true });
+    const promptTexts = [doc?.note, session?.config?.systemPrompt, session?.config?.goal];
+
+    const catalog = installed
+      .filter((item) => {
+        if (item.available === false) return false;
+        if (requestedToolId && item.manifest.id !== requestedToolId) return false;
+        return resolveToolSupervisorInvocation(item.manifest) !== 'disabled';
+      })
+      .map((item) => {
+        const m = item.manifest;
+        const policy = resolveToolSupervisorInvocation(m) as 'auto' | 'confirm';
+        const autoApproved =
+          policy === 'auto'
+            ? true
+            : isSupervisorToolAutoApproved(m.id, session?.config, { promptTexts });
+        return {
+          id: m.id,
+          name: m.name,
+          ...(m.description ? { description: m.description } : {}),
+          category: m.category,
+          ...(m.icon ? { icon: m.icon } : {}),
+          capabilities: m.capabilities || [],
+          policy,
+          autoApproved,
+          params: (m.params || [])
+            .filter((p) => p.type !== 'table')
+            .map((p) => ({
+              key: p.key,
+              label: p.label,
+              type: p.type,
+              ...(p.required ? { required: true } : {}),
+              ...(p.default !== undefined ? { default: p.default } : {}),
+              ...(p.advanced ? { advanced: true } : {}),
+              ...(Array.isArray(p.options) && p.options.length > 0
+                ? { options: p.options.map((o) => o.value) }
+                : {}),
+              ...(p.placeholder ? { placeholder: p.placeholder } : {}),
+            })),
+        };
+      });
+
+    return c.json({
+      allowToolInvocation: session?.config?.allowToolInvocation !== false,
+      tools: catalog,
+    });
+  });
+
+  app.post('/api/workflows/:id/runs/:runId/supervisor/invoke-tool', async (c) => {
+    const workflowId = c.req.param('id');
+    const runId = c.req.param('runId');
+    const run = getOrLoadRun(workflowId, runId);
+    if (!run) {
+      return c.json({ error: `Run not found: ${runId}` }, 404);
+    }
+    const doc = getRunDoc(run);
+    if (!doc) {
+      return c.json({ error: `Workflow not found: ${workflowId}` }, 404);
+    }
+
+    const body = (await c.req.json().catch(() => ({}))) as {
+      supervisorId?: string;
+      toolId?: string;
+      cwd?: string;
+      params?: Record<string, unknown>;
+      name?: string;
+      reason?: string;
+      autoApprove?: boolean;
+    };
+    const supervisorId =
+      body.supervisorId?.trim() ||
+      c.req.query('supervisorId')?.trim() ||
+      supervisors.getSession(workflowId, runId)?.id ||
+      'default';
+    const session = supervisors.getSession(workflowId, runId, supervisorId);
+    if (session?.config?.allowToolInvocation === false) {
+      return c.json({ error: '当前监工配置已禁用按需调用插件' }, 403);
+    }
+
+    const toolId = typeof body.toolId === 'string' ? body.toolId.trim() : '';
+    if (!toolId) {
+      return c.json({ error: 'toolId is required' }, 400);
+    }
+    const tool = await registry.getTool(toolId);
+    if (!tool) {
+      return c.json({ error: `Tool not found: ${toolId}` }, 404);
+    }
+    const policy = resolveToolSupervisorInvocation(tool.manifest);
+    if (policy === 'disabled') {
+      return c.json(
+        { error: `Tool "${tool.manifest.id}" (${tool.manifest.mode}) cannot be invoked by supervisor` },
+        400
+      );
+    }
+
+    const params =
+      body.params && typeof body.params === 'object' && !Array.isArray(body.params)
+        ? body.params
+        : {};
+    const liveStates = {
+      ...run.states,
+      ...engine.getWorkflowStates(workflowId, run.id),
+    };
+    const resolvedCwd =
+      typeof body.cwd === 'string' && body.cwd.trim()
+        ? body.cwd.trim()
+        : resolveSupervisorDefaultCwd(doc, run, liveStates, session?.anchorNodeId);
+    const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : undefined;
+
+    if (policy === 'confirm') {
+      const autoApproved = isSupervisorToolAutoApproved(tool.manifest.id, session?.config, {
+        promptTexts: [doc.note, session?.config?.systemPrompt, session?.config?.goal],
+        globalAutoApprove: body.autoApprove === true,
+      });
+      if (!autoApproved) {
+        const approval: SupervisorPendingToolApproval = {
+          id: createId('apr'),
+          toolId: tool.manifest.id,
+          toolName: tool.manifest.name,
+          ...(tool.manifest.icon ? { toolIcon: tool.manifest.icon } : {}),
+          cwd: resolvedCwd,
+          params,
+          ...(reason ? { reason } : {}),
+          createdAt: new Date().toISOString(),
+        };
+        const reported = supervisors.setPendingToolApproval(workflowId, runId, approval, supervisorId);
+        return c.json(
+          {
+            ok: true,
+            status: 'approval_required',
+            approval,
+            state: reported.state,
+            sessions: supervisors.listSessions(workflowId, runId),
+            activeSupervisorIds: supervisors.getActiveSupervisorIds(workflowId, runId),
+          },
+          202
+        );
+      }
+    }
+
+    const toolRun = await launchSupervisorToolRun({
+      workflowId,
+      run,
+      doc,
+      supervisorId,
+      supervisorLabel: session?.label,
+      anchorNodeId: session?.anchorNodeId,
+      manifest: tool.manifest,
+      cwd: resolvedCwd,
+      params,
+      name: typeof body.name === 'string' ? body.name : undefined,
+    });
+
+    const paramSummary = Object.entries(params)
+      .filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== '')
+      .map(([k, v]) => `${k}: ${typeof v === 'string' ? v : JSON.stringify(v)}`);
+    const detailLines = [
+      `插件: ${tool.manifest.name} (${tool.manifest.id})`,
+      `工作目录: ${resolvedCwd}`,
+      ...(reason ? [`原因: ${reason}`] : []),
+      ...(paramSummary.length > 0 ? ['参数:', ...paramSummary.map((l) => `  ${l}`)] : []),
+    ];
+
+    const reported = supervisors.applyReport(
+      workflowId,
+      runId,
+      {
+        status: 'acting',
+        incrementInterventions: true,
+        activeNodeId: null,
+        pendingToolApproval: null,
+        summary: `调用插件「${tool.manifest.name}」`,
+        event: {
+          kind: 'action',
+          action: 'invoke_tool',
+          toolId: tool.manifest.id,
+          toolName: tool.manifest.name,
+          toolRunId: toolRun.id,
+          summary: `按需调用插件「${tool.manifest.name}」`,
+          detail: detailLines.join('\n'),
+        },
+      },
+      supervisorId
+    );
+
+    return c.json(
+      {
+        ok: true,
+        status: 'started',
+        toolRun,
+        state: reported.state,
+      },
+      201
+    );
+  });
+
+  app.post('/api/workflows/:id/runs/:runId/supervisor/tool-approval', async (c) => {
+    const workflowId = c.req.param('id');
+    const runId = c.req.param('runId');
+    const run = getOrLoadRun(workflowId, runId);
+    if (!run) {
+      return c.json({ error: `Run not found: ${runId}` }, 404);
+    }
+    const doc = getRunDoc(run);
+    if (!doc) {
+      return c.json({ error: `Workflow not found: ${workflowId}` }, 404);
+    }
+    const body = (await c.req.json().catch(() => ({}))) as {
+      supervisorId?: string;
+      approvalId?: string;
+      decision?: 'approve' | 'reject';
+      note?: string;
+    };
+    const supervisorId =
+      body.supervisorId?.trim() ||
+      c.req.query('supervisorId')?.trim() ||
+      supervisors.getSession(workflowId, runId)?.id;
+    if (!supervisorId) {
+      return c.json({ error: 'Supervisor session not found' }, 404);
+    }
+    const session = supervisors.getSession(workflowId, runId, supervisorId);
+    const approval = session?.pendingToolApproval;
+    if (!session || !approval) {
+      return c.json({ error: '当前没有待确认的插件调用请求' }, 400);
+    }
+    if (body.approvalId && body.approvalId !== approval.id) {
+      return c.json({ error: '待确认请求已过期或已处理' }, 409);
+    }
+    if (body.decision !== 'approve' && body.decision !== 'reject') {
+      return c.json({ error: 'decision must be "approve" or "reject"' }, 400);
+    }
+
+    const note = typeof body.note === 'string' && body.note.trim() ? body.note.trim() : undefined;
+
+    if (body.decision === 'reject') {
+      const summary = `已拒绝执行插件「${approval.toolName}」${note ? `：${note}` : ''}`;
+      const reported = supervisors.applyReport(
+        workflowId,
+        runId,
+        {
+          status: 'paused',
+          pendingToolApproval: null,
+          escalationReason: null,
+          summary,
+          event: {
+            kind: 'user',
+            action: 'tool_approval',
+            toolId: approval.toolId,
+            toolName: approval.toolName,
+            summary,
+            ok: false,
+          },
+        },
+        supervisorId
+      );
+      return c.json({
+        ok: true,
+        status: 'rejected',
+        state: reported.state,
+        sessions: supervisors.listSessions(workflowId, runId),
+        activeSupervisorIds: supervisors.getActiveSupervisorIds(workflowId, runId),
+      });
+    }
+
+    const tool = await registry.getTool(approval.toolId);
+    if (!tool) {
+      supervisors.clearPendingToolApproval(workflowId, runId, supervisorId);
+      return c.json({ error: `Tool not installed: ${approval.toolId}` }, 404);
+    }
+
+    const toolRun = await launchSupervisorToolRun({
+      workflowId,
+      run,
+      doc,
+      supervisorId,
+      supervisorLabel: session.label,
+      anchorNodeId: session.anchorNodeId,
+      manifest: tool.manifest,
+      cwd: approval.cwd,
+      params: approval.params,
+      onSettled: async (settledRun) => {
+        const st = settledRun.state;
+        const ok = st.status === 'success' || st.status === 'ready';
+        const outputTail = readTailLines(st.output || '', 50).slice(-2500);
+        const resultSummary = ok
+          ? `插件「${approval.toolName}」执行成功`
+          : `插件「${approval.toolName}」执行失败 (exit=${st.exitCode ?? 1})${st.error ? `：${st.error}` : ''}`;
+        const detailParts = [
+          ...(approval.cwd ? [`cwd: ${approval.cwd}`] : []),
+          ...(st.resolvedContext && Object.keys(st.resolvedContext).length > 0
+            ? [`context: ${JSON.stringify(st.resolvedContext)}`]
+            : []),
+          ...(st.externalUrl ? [`url: ${st.externalUrl}`] : []),
+          ...(outputTail ? [outputTail] : []),
+        ];
+
+        supervisors.applyReport(
+          workflowId,
+          runId,
+          {
+            status: ok ? 'watching' : 'watching',
+            summary: resultSummary,
+            event: {
+              kind: 'result',
+              action: 'invoke_tool',
+              toolId: approval.toolId,
+              toolName: approval.toolName,
+              toolRunId: settledRun.id,
+              ...(st.externalUrl ? { externalUrl: st.externalUrl } : {}),
+              summary: resultSummary,
+              ...(detailParts.length > 0 ? { detail: detailParts.join('\n') } : {}),
+              ok,
+            },
+          },
+          supervisorId
+        );
+
+        const completionTrigger = {
+          id: createId('trg'),
+          kind: 'tool_run:completed' as const,
+          timestamp: new Date().toISOString(),
+          summary: `人工确认的插件「${approval.toolName}」(${approval.toolId}) 已${ok ? '成功完成' : '执行失败'}`,
+          detail: {
+            toolId: approval.toolId,
+            toolName: approval.toolName,
+            toolRunId: settledRun.id,
+            cwd: approval.cwd,
+            status: st.status,
+            ok,
+            ...(st.exitCode !== undefined ? { exitCode: st.exitCode } : {}),
+            ...(st.error ? { error: st.error } : {}),
+            ...(st.externalUrl ? { externalUrl: st.externalUrl } : {}),
+            ...(st.resolvedContext ? { resolvedContext: st.resolvedContext } : {}),
+            ...(outputTail ? { outputTail } : {}),
+          },
+        };
+
+        if (supervisors.isRunning(workflowId, runId, supervisorId)) {
+          supervisors.enqueueTrigger(workflowId, runId, completionTrigger, { supervisorId });
+        } else {
+          const latestSession = supervisors.getSession(workflowId, runId, supervisorId);
+          if (latestSession && latestSession.mode !== 'external') {
+            await supervisors
+              .start(
+                workflowId,
+                runId,
+                { ...latestSession.config, mode: 'managed' },
+                {
+                  supervisorId,
+                  initialTrigger: completionTrigger,
+                }
+              )
+              .catch(() => {});
+          }
+        }
+      },
+    });
+
+    const approvedSummary = `已确认执行插件「${approval.toolName}」`;
+    const reported = supervisors.applyReport(
+      workflowId,
+      runId,
+      {
+        status: 'acting',
+        incrementInterventions: true,
+        pendingToolApproval: null,
+        escalationReason: null,
+        summary: `已确认，正在执行「${approval.toolName}」`,
+        event: {
+          kind: 'user',
+          action: 'tool_approval',
+          toolId: approval.toolId,
+          toolName: approval.toolName,
+          toolRunId: toolRun.id,
+          summary: approvedSummary,
+          ...(note ? { detail: note } : {}),
+          ok: true,
+        },
+      },
+      supervisorId
+    );
+
+    return c.json({
+      ok: true,
+      status: 'approved',
+      toolRun,
+      state: reported.state,
+      sessions: supervisors.listSessions(workflowId, runId),
+      activeSupervisorIds: supervisors.getActiveSupervisorIds(workflowId, runId),
+    });
   });
 
   // System utilities (native folder picker & fs browse)

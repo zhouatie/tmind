@@ -608,6 +608,31 @@ export const api = {
       }
     );
   },
+  resolveRunSupervisorToolApproval(
+    workflowId: string,
+    runId: string,
+    payload: {
+      supervisorId?: string;
+      approvalId: string;
+      decision: 'approve' | 'reject';
+      note?: string;
+    }
+  ): Promise<{
+    ok: boolean;
+    status: 'approved' | 'rejected';
+    toolRun?: ToolRun;
+    state?: SupervisorRuntimeState;
+    sessions?: SupervisorRuntimeState[];
+    activeSupervisorIds?: string[];
+  }> {
+    return request(
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/supervisor/tool-approval`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
   getRun(workflowId: string, runId: string): Promise<{ run: WorkflowRun }> {
     return request(
       `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}`

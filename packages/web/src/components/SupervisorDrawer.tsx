@@ -29,6 +29,12 @@ export interface SupervisorDrawerProps {
     config: Partial<SupervisorConfig> & { supervisorId?: string }
   ) => Promise<void>;
   onSendGuidance: (message: string, supervisorId?: string) => Promise<void>;
+  onResolveToolApproval?: (payload: {
+    supervisorId?: string;
+    approvalId: string;
+    decision: 'approve' | 'reject';
+  }) => Promise<void>;
+  onOpenToolRun?: (toolRunId: string) => void;
   onFocusNode?: (nodeId: string) => void;
   onOpenExternal?: (url: string) => void;
   onClose: () => void;
@@ -107,6 +113,10 @@ function formatEventTag(event: SupervisorEvent): string {
       return '终止节点';
     case 'tree_select':
       return '定向重跑';
+    case 'invoke_tool':
+      return '调用插件';
+    case 'tool_approval':
+      return '工具审批';
     case 'shell':
       return '环境修复';
     case 'wait':
@@ -129,6 +139,8 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
   onStop,
   onUpdateConfig,
   onSendGuidance,
+  onResolveToolApproval,
+  onOpenToolRun,
   onFocusNode,
   onOpenExternal,
   onClose,
@@ -152,11 +164,14 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
   const [composingNew, setComposingNew] = useState(false);
   const [editingConfig, setEditingConfig] = useState(false);
   const [goalDraft, setGoalDraft] = useState('');
+  const [systemPromptDraft, setSystemPromptDraft] = useState('');
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [maxInterventionsDraft, setMaxInterventionsDraft] = useState('10');
   const [maxNodeRetriesDraft, setMaxNodeRetriesDraft] = useState('3');
   const [idleSecondsDraft, setIdleSecondsDraft] = useState('120');
   const [allowShell, setAllowShell] = useState(true);
+  const [allowToolInvocation, setAllowToolInvocation] = useState(true);
+  const [autoApproveTools, setAutoApproveTools] = useState(false);
   const [useSelectedScope, setUseSelectedScope] = useState(true);
   const [guidanceDraft, setGuidanceDraft] = useState('');
   const [busy, setBusy] = useState(false);
@@ -251,10 +266,13 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
     setError(null);
     setEditingConfig(false);
     setGoalDraft('');
+    setSystemPromptDraft('');
     setMaxInterventionsDraft('10');
     setMaxNodeRetriesDraft('3');
     setIdleSecondsDraft('120');
     setAllowShell(true);
+    setAllowToolInvocation(true);
+    setAutoApproveTools(false);
     setShowAdvanced(false);
     setComposingNew(true);
   };
@@ -264,15 +282,24 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
     setError(null);
     setComposingNew(false);
     setGoalDraft(state.config.goal || '');
+    setSystemPromptDraft(state.config.systemPrompt || '');
     setMaxInterventionsDraft(String(state.config.maxInterventions ?? state.maxInterventions ?? 10));
     setMaxNodeRetriesDraft(String(state.config.maxNodeRetries ?? 3));
     setIdleSecondsDraft(String(Math.round((state.config.idleTimeoutMs ?? 120_000) / 1000)));
     setAllowShell(state.config.allowShell !== false);
-    setShowAdvanced(false);
+    setAllowToolInvocation(state.config.allowToolInvocation !== false);
+    setAutoApproveTools(state.config.autoApproveTools === true);
+    setShowAdvanced(
+      Boolean(
+        state.config.systemPrompt ||
+          state.config.autoApproveTools === true ||
+          state.config.allowToolInvocation === false
+      )
+    );
     setEditingConfig(true);
   };
 
-  const parseAdvancedConfig = (): Partial<SupervisorConfig> => {
+  const parseAdvancedConfig = (prevAutoApprove?: boolean): Partial<SupervisorConfig> => {
     const parsedMaxInterventions = Number.parseInt(maxInterventionsDraft, 10);
     const parsedMaxRetries = Number.parseInt(maxNodeRetriesDraft, 10);
     const parsedIdleSec = Number.parseInt(idleSecondsDraft, 10);
@@ -287,6 +314,12 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
         ? { idleTimeoutMs: parsedIdleSec * 1000 }
         : {}),
       allowShell,
+      allowToolInvocation,
+      ...(autoApproveTools
+        ? { autoApproveTools: true }
+        : prevAutoApprove === true
+          ? { autoApproveTools: false }
+          : {}),
     };
   };
 
@@ -305,6 +338,7 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
         fresh: true,
         ...(singleAnchorId ? { anchorNodeId: singleAnchorId } : {}),
         ...(goalDraft.trim() ? { goal: goalDraft.trim() } : {}),
+        ...(systemPromptDraft.trim() ? { systemPrompt: systemPromptDraft.trim() } : {}),
         ...parseAdvancedConfig(),
         ...(scoped && !singleAnchorId && selectedScopeNodeIds
           ? { scopeNodeIds: selectedScopeNodeIds }
@@ -312,6 +346,7 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
         ...(scoped && selectedScopeTargetIds ? { targetNodeIds: selectedScopeTargetIds } : {}),
       });
       setGoalDraft('');
+      setSystemPromptDraft('');
       setShowAdvanced(false);
       setComposingNew(false);
     } catch (err) {
@@ -329,7 +364,8 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
       await onUpdateConfig({
         supervisorId: currentId,
         goal: goalDraft.trim(),
-        ...parseAdvancedConfig(),
+        systemPrompt: systemPromptDraft.trim(),
+        ...parseAdvancedConfig(state.config.autoApproveTools),
       });
       setEditingConfig(false);
     } catch (err) {
@@ -378,6 +414,23 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
     try {
       await onSendGuidance(text, currentId);
       setGuidanceDraft('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleResolveApproval = async (decision: 'approve' | 'reject') => {
+    if (busy || !state?.pendingToolApproval || !onResolveToolApproval) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await onResolveToolApproval({
+        supervisorId: currentId,
+        approvalId: state.pendingToolApproval.id,
+        decision,
+      });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -657,6 +710,40 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
                   <span>允许 Shell 修环境</span>
                 </label>
               </div>
+              <div className="field-group supervisor-advanced-check">
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={allowToolInvocation}
+                    onChange={(e) => setAllowToolInvocation(e.target.checked)}
+                  />
+                  <span>允许按需调用插件</span>
+                </label>
+              </div>
+              <div className="field-group supervisor-advanced-check">
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={autoApproveTools}
+                    disabled={!allowToolInvocation}
+                    onChange={(e) => setAutoApproveTools(e.target.checked)}
+                  />
+                  <span>高风险插件免确认</span>
+                </label>
+              </div>
+              <div className="field-group supervisor-advanced-full">
+                <label className="field-label" htmlFor="drawer-sup-system-prompt">
+                  系统提示词
+                </label>
+                <textarea
+                  id="drawer-sup-system-prompt"
+                  className="textarea-input supervisor-goal-input"
+                  rows={2}
+                  value={systemPromptDraft}
+                  placeholder="可选，当前监工规则或子仓库约定"
+                  onChange={(e) => setSystemPromptDraft(e.target.value)}
+                />
+              </div>
             </div>
           )}
 
@@ -749,33 +836,75 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
                 {state.config.goal}
               </div>
             )}
-            {status === 'escalated' && (
+            {state.pendingToolApproval && onResolveToolApproval ? (
               <div className="supervisor-escalation-block">
-                {state.escalationReason && (
-                  <div className="supervisor-escalation-note">{state.escalationReason}</div>
+                <div className="supervisor-approval-title">
+                  待确认 · {state.pendingToolApproval.toolName}
+                </div>
+                {(state.pendingToolApproval.cwd ||
+                  Object.keys(state.pendingToolApproval.params || {}).length > 0) && (
+                  <div className="supervisor-approval-meta">
+                    {state.pendingToolApproval.cwd && <div>{state.pendingToolApproval.cwd}</div>}
+                    {Object.entries(state.pendingToolApproval.params || {})
+                      .filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== '')
+                      .slice(0, 6)
+                      .map(([k, v]) => (
+                        <div key={k}>
+                          {k}: {typeof v === 'string' ? v : JSON.stringify(v)}
+                        </div>
+                      ))}
+                  </div>
                 )}
                 <div className="supervisor-escalation-actions">
                   <button
                     type="button"
                     className="supervisor-quick-btn is-primary"
                     disabled={busy}
-                    onClick={() => void handleResumeCurrent(true)}
+                    onClick={() => void handleResolveApproval('approve')}
                   >
-                    <Icon name="play" color="#0071E3" />
-                    <span>重置额度并继续</span>
+                    <Icon name="check" color="#0071E3" />
+                    <span>确认执行</span>
                   </button>
-                  {state.activeNodeId && onFocusNode && (
-                    <button
-                      type="button"
-                      className="supervisor-quick-btn"
-                      onClick={() => onFocusNode(state.activeNodeId!)}
-                    >
-                      <Icon name="focus-target" />
-                      <span>定位节点</span>
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    className="supervisor-quick-btn"
+                    disabled={busy}
+                    onClick={() => void handleResolveApproval('reject')}
+                  >
+                    <Icon name="close" />
+                    <span>拒绝</span>
+                  </button>
                 </div>
               </div>
+            ) : (
+              status === 'escalated' && (
+                <div className="supervisor-escalation-block">
+                  {state.escalationReason && (
+                    <div className="supervisor-escalation-note">{state.escalationReason}</div>
+                  )}
+                  <div className="supervisor-escalation-actions">
+                    <button
+                      type="button"
+                      className="supervisor-quick-btn is-primary"
+                      disabled={busy}
+                      onClick={() => void handleResumeCurrent(true)}
+                    >
+                      <Icon name="play" color="#0071E3" />
+                      <span>重置额度并继续</span>
+                    </button>
+                    {state.activeNodeId && onFocusNode && (
+                      <button
+                        type="button"
+                        className="supervisor-quick-btn"
+                        onClick={() => onFocusNode(state.activeNodeId!)}
+                      >
+                        <Icon name="focus-target" />
+                        <span>定位节点</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )
             )}
           </div>
         )
@@ -800,7 +929,7 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
                     <div className="supervisor-event-head">
                       <span className="supervisor-event-time">{formatEventTime(ev.timestamp)}</span>
                       <span className="supervisor-event-tag">{formatEventTag(ev)}</span>
-                      {ev.nodeId && onFocusNode && (
+                      {ev.nodeId && onFocusNode ? (
                         <button
                           type="button"
                           className="supervisor-node-link"
@@ -809,25 +938,45 @@ export const SupervisorDrawer: React.FC<SupervisorDrawerProps> = ({
                         >
                           {ev.nodeTitle || ev.nodeId}
                         </button>
-                      )}
-                    </div>
-                    <div className="supervisor-event-summary">{ev.summary}</div>
-                    {hasDetail && (
-                      <div className="supervisor-detail-bar">
+                      ) : ev.toolRunId && onOpenToolRun ? (
                         <button
                           type="button"
-                          className="supervisor-detail-toggle"
-                          onClick={() => toggleExpand(ev.id)}
+                          className="supervisor-node-link"
+                          title={`查看插件执行 · ${ev.toolName || ev.toolId || ev.toolRunId}`}
+                          onClick={() => onOpenToolRun(ev.toolRunId!)}
                         >
-                          {expanded ? '收起详情' : '查看详情'}
+                          {ev.toolName || ev.toolId || '查看执行'}
                         </button>
-                        {expanded && (
+                      ) : null}
+                    </div>
+                    <div className="supervisor-event-summary">{ev.summary}</div>
+                    {(hasDetail || (ev.externalUrl && onOpenExternal)) && (
+                      <div className="supervisor-detail-bar">
+                        {hasDetail && (
+                          <button
+                            type="button"
+                            className="supervisor-detail-toggle"
+                            onClick={() => toggleExpand(ev.id)}
+                          >
+                            {expanded ? '收起详情' : '查看详情'}
+                          </button>
+                        )}
+                        {hasDetail && expanded && (
                           <button
                             type="button"
                             className="supervisor-detail-copy"
                             onClick={() => void handleCopyDetail(ev.id, ev.detail!)}
                           >
                             {copiedId === ev.id ? '已复制' : '复制'}
+                          </button>
+                        )}
+                        {ev.externalUrl && onOpenExternal && (
+                          <button
+                            type="button"
+                            className="supervisor-detail-toggle"
+                            onClick={() => onOpenExternal(ev.externalUrl!)}
+                          >
+                            外部打开
                           </button>
                         )}
                       </div>

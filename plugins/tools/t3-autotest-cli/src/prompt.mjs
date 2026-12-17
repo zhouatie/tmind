@@ -1,0 +1,289 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { expandHome } from './config.mjs';
+
+function readTextFileSafe(filePath, { cwd = '', fs: fsImpl = fs, maxChars = 40000 } = {}) {
+  if (!filePath || typeof filePath !== 'string') return '';
+  const expanded = expandHome(filePath);
+  const resolved = path.isAbsolute(expanded)
+    ? expanded
+    : cwd
+      ? path.resolve(cwd, expanded)
+      : path.resolve(expanded);
+  if (!fsImpl.existsSync(resolved)) return '';
+  try {
+    const raw = fsImpl.readFileSync(resolved, 'utf-8').replace(/\r\n/g, '\n').trim();
+    if (!raw) return '';
+    return raw.length > maxChars ? `${raw.slice(0, maxChars)}\n\n...(truncated)` : raw;
+  } catch {
+    return '';
+  }
+}
+
+export function buildCoreCapabilityGuide({ platform = 'auto', device = '', target = '' } = {}) {
+  if (platform === 'web') {
+    return `## T3 Code 自动化执行规范（Web 浏览器）
+1. **优先使用 T3 Code 内置浏览器工具**（\`preview_status\` → \`preview_open\`），让用户可在共享预览面板实时观察操作过程。
+2. 优先使用结构化定位器（snapshot locators）而非盲点坐标；关键状态变化后截图/验证 DOM 与视觉结果。
+3. ${target ? `目标页面 URL：\`${target}\`` : '如未显式指定 URL，请结合测试上下文与环境说明确认访问地址。'}
+4. 仅在完成本轮验收且不再需要人工复查时关闭自己新开的标签页；如发现缺陷，保留清晰证据（复现步骤、错误信息、截图路径）。`;
+  }
+
+  const deviceHint = device
+    ? `目标设备优先选用 \`${device}\`（如在 \`device_list\` 中存在请直接传入对应 \`hostId\` 与 \`deviceId\`）。`
+    : '先调用 `device_list` 查看可用设备，优先选用已启动（Booted）的目标平台模拟器。';
+
+  const targetHint = target
+    ? `目标应用 / 入口：\`${target}\`（调用 \`open\` 启动或深链直达）。`
+    : '如环境说明或领域知识包已给出包名/Bundle ID/深链，按该约定打开目标应用。';
+
+  return `## T3 Code 自动化执行规范（Device / agent-device）
+1. **必须通过 T3 Code 内置 Device 工具驱动模拟器**，让用户可在 T3 Code 右侧 Device 面板实时观看整个测试过程：
+   - 第一步：调用 \`device_list\` 获取设备 \`hostId\` 与 \`deviceId\`（${deviceHint}）。
+   - 第二步：调用 \`device_open\` 绑定设备，获取返回的专属 \`agent-device\` 命令路径。
+   - 第三步：使用该 \`agent-device\` 命令执行全部 UI 交互（如 \`open\`、\`snapshot\`、\`press\`、\`fill\`、\`scroll\`、\`metro reload\` 等；先 \`open <app>\` 再操作）。
+   - 第四步：每次关键操作前后调用 \`device_screenshot\` 查看屏幕，基于真实画面与 UI 树共同判定断言，禁止仅凭猜测下结论。
+2. **禁止绕过 Device 工具**直接用 \`xcrun simctl\` / \`adb\` / \`idb\` 模拟点击、输入或截屏（但可用于构建、安装、日志查看、端口转发等 \`agent-device\` 不覆盖的辅助操作）。
+3. **禁止多会话抢占**：同一台设备只保持当前 T3 Code \`device_open\` 建立的会话，不要同时拉起其他自动化框架的独占设备会话。
+4. ${targetHint}`;
+}
+
+export function buildTreeMarkGuide(treeFile, activeCase = null) {
+  if (!treeFile) return '';
+  const caseIdHint = activeCase?.id || '<caseId>';
+  const leafHint = activeCase?.leafIds?.[0] || '<nodeId>';
+  return `## 实时进度导图回写（必须实时执行，禁止拖到最后统一补写）
+本轮测试已关联实时导图文件 \`${treeFile}\`（tmind 会实时监听并点亮对应节点）：
+- **开始每个步骤/断言前标记进行中**：
+  \`t3-autotest-cli tree mark --file "${treeFile}" --node "${leafHint}" --status running\`
+- **验证通过后立刻标记通过**：
+  \`t3-autotest-cli tree mark --file "${treeFile}" --node "${leafHint}" --status passed --note "<简短证据>"\`
+- **失败或阻塞时立刻标记并附原因/截图**：
+  \`t3-autotest-cli tree mark --file "${treeFile}" --node "${leafHint}" --status failed --error "<失败原因>" --screenshot "<截图绝对路径>"\`（阻塞用 \`--status blocked\`）
+- **批量回写**：
+  \`t3-autotest-cli tree mark-batch --file "${treeFile}" --nodes "id1,id2" --status passed\`
+- **回复末尾必须附一行结构化兜底标签**（供外层精确校验与补齐）：
+  \`<!-- T3_AUTOTEST_CASE_RESULT {"caseId":"${caseIdHint}","status":"passed|failed|blocked","nodes":{"${leafHint}":"passed"}} -->\``;
+}
+
+export function buildDomainKnowledgeSection(
+  {
+    playbook = null,
+    globalSystemPrompt = '',
+    globalPromptFiles = [],
+    extraPrompt = '',
+    promptFile = '',
+    cwd = '',
+  } = {},
+  deps = {}
+) {
+  const fsImpl = deps.fs || fs;
+  const parts = [];
+
+  if (playbook) {
+    const header = `### 领域提示词包：${playbook.name} (${playbook.id})`;
+    const bodyParts = [];
+    if (playbook.description) {
+      bodyParts.push(`> ${playbook.description}`);
+    }
+    if (playbook.prompt) {
+      bodyParts.push(playbook.prompt);
+    }
+    for (const file of playbook.promptFiles || []) {
+      const content = readTextFileSafe(file, { cwd, fs: fsImpl });
+      if (content) {
+        bodyParts.push(`#### 附加文档 (${file})\n${content}`);
+      }
+    }
+    if (bodyParts.length > 0) {
+      parts.push(`${header}\n\n${bodyParts.join('\n\n')}`);
+    }
+  }
+
+  if (globalSystemPrompt && globalSystemPrompt.trim()) {
+    parts.push(`### 全局底层提示词\n${globalSystemPrompt.trim()}`);
+  }
+
+  for (const file of globalPromptFiles || []) {
+    const content = readTextFileSafe(file, { cwd, fs: fsImpl });
+    if (content) {
+      parts.push(`### 全局附加提示词文件 (${file})\n${content}`);
+    }
+  }
+
+  if (promptFile && promptFile.trim()) {
+    const content = readTextFileSafe(promptFile, { cwd, fs: fsImpl });
+    if (content) {
+      parts.push(`### 本次运行附加提示词文件 (${promptFile})\n${content}`);
+    }
+  }
+
+  if (extraPrompt && extraPrompt.trim()) {
+    parts.push(`### 本次运行附加指令\n${extraPrompt.trim()}`);
+  }
+
+  if (parts.length === 0) return '';
+  return `## 领域底层知识与操作约定（请严格遵循）\n\n${parts.join('\n\n')}`;
+}
+
+export function buildInitialTestPrompt(ctx, deps = {}) {
+  const sections = [];
+
+  sections.push(
+    '你是负责端到端 UI 自动化测试的工程师，请在当前 T3 Code 会话中使用 T3 Code 内置设备/浏览器能力完成本轮测试验证，并用真实可复核证据给出结论。'
+  );
+
+  // 1. Core T3 Code capability instructions
+  sections.push(
+    buildCoreCapabilityGuide({
+      platform: ctx.platform,
+      device: ctx.device,
+      target: ctx.target,
+    })
+  );
+
+  // 2. Pluggable domain knowledge / playbooks / system prompt
+  const domainSection = buildDomainKnowledgeSection(
+    {
+      playbook: ctx.playbook,
+      globalSystemPrompt: ctx.globalSystemPrompt,
+      globalPromptFiles: ctx.globalPromptFiles,
+      extraPrompt: ctx.extraPrompt,
+      promptFile: ctx.promptFile,
+      cwd: ctx.cwd,
+    },
+    deps
+  );
+  if (domainSection) {
+    sections.push(domainSection);
+  }
+
+  // 3. Runtime context
+  const metaLines = [
+    ctx.cwd ? `- 工作目录: \`${ctx.cwd}\`` : '',
+    `- 目标平台: \`${ctx.platform || 'auto'}\``,
+    ctx.device ? `- 目标设备 / 模拟器: \`${ctx.device}\`` : '',
+    ctx.target ? `- 目标应用 / URL: \`${ctx.target}\`` : '',
+    ctx.metroPort ? `- 本地 Metro 端口: \`${ctx.metroPort}\`` : '',
+    ctx.h5Url ? `- 本地 H5 地址: \`${ctx.h5Url}\`` : '',
+    ctx.runDir ? `- 本轮报告与产物目录: \`${ctx.runDir}\`` : '',
+  ].filter(Boolean);
+  sections.push(`## 测试上下文\n${metaLines.join('\n')}`);
+
+  if (ctx.envNotes && ctx.envNotes.trim()) {
+    sections.push(`## 已准备的环境与前置说明（请直接复用，无需盲猜）\n${ctx.envNotes.trim()}`);
+  }
+
+  // 4. Test scope
+  const scopeParts = [];
+  const treeSummary = ctx.treeSummary;
+  const hasTree = Boolean(treeSummary?.found && treeSummary.enabledLeafCount > 0);
+  const activeCase = ctx.activeCase || null;
+  const totalCases = Number(ctx.totalCases || 0);
+  const caseIndex = Number(ctx.caseIndex || 0);
+  const isOrchestratedTurn = Boolean(activeCase && totalCases > 1);
+
+  if (isOrchestratedTurn) {
+    const overview =
+      Array.isArray(ctx.allCaseTitles) && ctx.allCaseTitles.length > 0
+        ? `\n\n全部已勾选场景总览（共 ${totalCases} 个，外层将在同一 T3 会话内逐场景推进）：\n${ctx.allCaseTitles
+            .map((t, idx) => `${idx + 1}. ${t}${idx === caseIndex ? '  ← 【本轮执行】' : ''}`)
+            .join('\n')}`
+        : '';
+    scopeParts.push(
+      `### 本轮唯一执行场景（第 ${caseIndex + 1}/${totalCases} 个）：${activeCase.title}（共 ${activeCase.leafIds.length} 项）\n**硬性约束**：\n1. 本轮**仅执行下方这 1 个场景**，完成验证并回写导图后立即结束本轮回复，**不要提前执行后续场景**。\n2. 严禁扩测未勾选场景。\n${activeCase.lines.join('\n')}${overview}`
+    );
+  } else if (hasTree) {
+    scopeParts.push(
+      `### 本轮唯一执行范围：导图已勾选的测试用例（共 ${treeSummary.enabledCaseCount || 1} 个场景 / ${treeSummary.enabledLeafCount} 项）\n**硬性约束**：严格按节点顺序仅执行已勾选分支，严禁自行扩测未勾选场景。\n${treeSummary.lines.join('\n')}`
+    );
+  }
+
+  if (ctx.casesText && ctx.casesText.trim()) {
+    scopeParts.push(`### 用例与验收条件\n${ctx.casesText.trim()}`);
+  }
+  if (ctx.casesFileContent && ctx.casesFileContent.trim()) {
+    scopeParts.push(`### 用例文件内容 (${ctx.casesFile})\n${ctx.casesFileContent.trim()}`);
+  }
+  if (!hasTree && ctx.parentOutputText && ctx.parentOutputText.trim()) {
+    scopeParts.push(`### 上游节点输出参考\n${ctx.parentOutputText.trim()}`);
+  }
+
+  if (scopeParts.length > 0) {
+    sections.push(`## 待验证用例与验收范围\n${scopeParts.join('\n\n')}`);
+  } else {
+    sections.push(
+      '## 待验证用例与验收范围\n当前未提供显式用例清单，请结合当前工作区代码改动（`git status` / `git diff`）与目标应用页面，梳理核心验收点并逐项在设备上实测取证。'
+    );
+  }
+
+  // 5. Tree mark instructions
+  if (hasTree && ctx.treeViewFile) {
+    sections.push(buildTreeMarkGuide(ctx.treeViewFile, activeCase));
+  }
+
+  // 6. Deliverables
+  if (isOrchestratedTurn) {
+    sections.push(`## 本场景交付要求
+1. 在目标设备上逐条执行本场景的步骤与断言，每次关键判定必须以真实截图 / UI 树为准。
+2. 每开始/完成一个节点立刻执行 \`t3-autotest-cli tree mark\` 更新实时导图。
+3. **不要提前关闭跨场景复用的设备会话或清理跨场景登录态**（全部场景完成后统一收尾）。
+4. 本轮回复结尾给出简短中文结论，并附 \`<!-- T3_AUTOTEST_CASE_RESULT {"caseId":"${activeCase.id}","status":"passed|failed|blocked","nodes":{...}} -->\`。`);
+  } else {
+    sections.push(`## 执行与交付要求
+1. 逐项执行验证，每条结论必须有当次真实证据（截图 / UI 树状态 / 观测现象）。
+2. 如发现缺陷，清晰说明：复现路径、预期结果、实际现象与证据截图路径；若仅做验证未获授权改代码，不要擅自修改业务源码。
+3. 如本轮临时改写了 mock / 开关 / 业务数据，测试完成后尽量恢复原状。
+4. 最终输出简洁清晰的中文测试总结：通过/失败/阻塞统计、缺陷明细与验证结论。`);
+  }
+
+  return sections.join('\n\n');
+}
+
+export function buildCaseContinuePrompt({
+  activeCase,
+  caseIndex,
+  totalCases,
+  treeViewFile,
+  platform,
+  device,
+}) {
+  return `继续执行下一个导图场景（第 ${caseIndex + 1}/${totalCases} 个）：**${activeCase.title}**（共 ${activeCase.leafIds.length} 项）
+
+请直接复用本会话已经建立的 \`device_open\` / \`agent-device\` 会话、App 状态与账号登录态，无需重新初始化。
+
+## 本轮唯一执行范围
+${activeCase.lines.join('\n')}
+
+${buildTreeMarkGuide(treeViewFile, activeCase)}
+
+## 本场景要求
+1. 严格仅执行本场景的 ${activeCase.leafIds.length} 个步骤与断言（勿提前执行后续场景）。
+2. 目标平台/设备：\`${platform || 'auto'}\`${device ? ` / \`${device}\`` : ''}；每次关键判定以真实截图或 UI 树为准。
+3. 每开始/完成一个节点立即调用 \`t3-autotest-cli tree mark\` 更新导图。
+4. 完成后输出简短中文结论，并在末尾附上：
+   \`<!-- T3_AUTOTEST_CASE_RESULT {"caseId":"${activeCase.id}","status":"passed|failed|blocked","nodes":{...}} -->\``;
+}
+
+export function buildFinalizePrompt({ treeViewFile, progressStats }) {
+  const statsLine = progressStats?.found
+    ? `当前导图实时统计：${progressStats.passed}/${progressStats.total} 通过，${progressStats.failed} 失败，${progressStats.blocked} 阻塞，${progressStats.pending} 未执行。`
+    : '';
+  return `全部已勾选场景已推进完成，现在进入统一收尾阶段。
+${statsLine}
+
+请快速完成以下收尾：
+1. 核对导图 \`${treeViewFile}\` 中各节点状态是否完整准确，如有遗漏补调用 \`t3-autotest-cli tree mark\`。
+2. 如本轮有临时注入的 mock / 开关 / 状态改写，请恢复原状。
+3. 输出简洁的中文最终验收总结：总通过/失败/阻塞数、真实缺陷清单（含证据路径）与整体结论。`;
+}
+
+export function buildFollowUpPrompt({ message, treeViewFile = '' }) {
+  const parts = [String(message || '').trim()];
+  if (treeViewFile) {
+    parts.push(
+      `（如本轮操作影响了用例结论，请同步执行 \`t3-autotest-cli tree mark --file "${treeViewFile}" --node "<nodeId>" --status <passed|failed|blocked>\` 更新导图。）`
+    );
+  }
+  return parts.filter(Boolean).join('\n\n');
+}

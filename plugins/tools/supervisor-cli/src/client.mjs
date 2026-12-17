@@ -116,6 +116,24 @@ export class TmindControlClient {
     return this.request(this.withSupervisorQuery(`${this.runBase}/supervisor`));
   }
 
+  listTools() {
+    return this.request(this.withSupervisorQuery(`${this.runBase}/supervisor/tools`));
+  }
+
+  invokeTool(payload) {
+    return this.request(this.withSupervisorQuery(`${this.runBase}/supervisor/invoke-tool`), {
+      method: 'POST',
+      body: JSON.stringify({
+        ...(this.supervisorId ? { supervisorId: this.supervisorId } : {}),
+        ...payload,
+      }),
+    });
+  }
+
+  getToolRun(toolRunId) {
+    return this.request(`/api/tool-runs/${encodeURIComponent(toolRunId)}`);
+  }
+
   report(payload) {
     return this.request(this.withSupervisorQuery(`${this.runBase}/supervisor/events`), {
       method: 'POST',

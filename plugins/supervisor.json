@@ -5,11 +5,18 @@
   "category": "AI",
   "icon": "sparkles",
   "mode": "supervisor",
+  "supervisorInvocation": "disabled",
   "consumes": ["agent-cli"],
   "configMeta": {
     "agent-cli": {
       "defaultProfile": "balanced"
     }
+  },
+  "configure": {
+    "title": "流水线监工",
+    "readCommand": "supervisor-cli config read-form --schema",
+    "saveCommand": "supervisor-cli config write-form --stdin",
+    "saveInput": "json-stdin"
   },
   "command": "supervisor-cli watch --server {{shell:context.serverUrl}} --workflow {{shell:context.workflowId}} --run {{shell:context.runId}} --supervisor {{shell:context.supervisorId}}",
   "checkCommand": "which supervisor-cli",

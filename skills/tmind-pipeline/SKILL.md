@@ -141,6 +141,16 @@ An actionable trigger arrived (`node:failed`, `node:stalled`, `node:issues`, `no
    - **Waiting nodes**:
      - If marked `HUMAN_GATE_ONLY`: **never** call `tmind ctl continue` automatically. Escalate to the user instead.
      - Otherwise, advance with `tmind ctl continue <wf> <run> <nodeId> --supervisor <supId>` or send follow-up input as appropriate.
+   - **On-demand CLI plugin invocation (without adding canvas nodes)**: For edge/closing steps (such as committing or pushing a specific sub-repo inside a multi-repo workspace), query available installed plugins and invoke them directly with `--cwd` and `--params`:
+     ```bash
+     tmind ctl supervisor tools <workflowId> <runId> --supervisor <supervisorId>
+     tmind ctl invoke-tool <workflowId> <runId> <toolId> \
+       --supervisor <supervisorId> \
+       --cwd "<targetDir>" \
+       --params '{"key":"value"}' \
+       --reason "<brief reason>"
+     ```
+     *(If a plugin has `policy: "confirm"` and is not auto-approved, tmind automatically presents an approval prompt in the Web UI.)*
    - **Web UI `user_guidance`**: Prioritize the user's live instruction from the Web UI immediately.
 
 3. **Guardrails & Escalation**:

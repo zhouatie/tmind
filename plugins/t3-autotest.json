@@ -1,0 +1,274 @@
+{
+  "id": "t3-autotest",
+  "name": "T3 自动化测试",
+  "description": "基于 T3 Code 内置 Device（agent-device）与 Browser（preview）能力的通用 UI 自动化测试插件，支持可插拔领域提示词包（Playbooks）、实时进度导图回写与同会话多轮纠偏",
+  "category": "测试",
+  "icon": "checklist",
+  "mode": "oneshot",
+  "capabilities": [
+    "ui-test",
+    "automated-test",
+    "agent-session"
+  ],
+  "applicableParents": [
+    "root",
+    "*"
+  ],
+  "consumes": [
+    "agent-cli"
+  ],
+  "configMeta": {
+    "agent-cli": {
+      "defaultProfile": "coding"
+    }
+  },
+  "provides": {
+    "cwd": "{{output.json.cwd || output.context.cwd}}",
+    "platform": "{{output.json.platform || output.context.platform}}",
+    "device": "{{output.json.device || output.context.device}}",
+    "t3ThreadId": "{{output.json.t3ThreadId || output.context.t3ThreadId}}",
+    "t3ThreadLink": "{{output.json.t3ThreadLink || output.context.t3ThreadLink}}",
+    "t3ThreadTitle": "{{output.json.t3ThreadTitle || output.context.t3ThreadTitle}}",
+    "treeViewFile": "{{output.json.treeViewFile || output.context.treeViewFile}}",
+    "t3AutotestStatus": "{{output.json.status || output.context.t3AutotestStatus}}",
+    "t3AutotestPlaybook": "{{output.json.playbook || output.context.t3AutotestPlaybook}}",
+    "t3AutotestReportPath": "{{output.json.reportPath || output.context.t3AutotestReportPath}}"
+  },
+  "externalUrl": "{{output.json.t3ThreadLink || output.context.t3ThreadLink || context.t3ThreadLink}}",
+  "treeViewFile": "{{output.json.treeViewFile || output.context.treeViewFile || context.treeViewFile}}",
+  "treeViewSelectable": true,
+  "titleTemplate": "{{output.json.summary || params.title || context.issueKey || 'T3 自动化测试'}}",
+  "params": [
+    {
+      "key": "platform",
+      "label": "测试平台",
+      "type": "select",
+      "required": false,
+      "default": "auto",
+      "options": [
+        {
+          "label": "自动识别 / 继承上游（auto）",
+          "value": "auto"
+        },
+        {
+          "label": "iOS 模拟器（T3 Device）",
+          "value": "ios"
+        },
+        {
+          "label": "Android 模拟器 / 设备（T3 Device）",
+          "value": "android"
+        },
+        {
+          "label": "Web 浏览器（T3 Preview）",
+          "value": "web"
+        }
+      ]
+    },
+    {
+      "key": "device",
+      "label": "目标设备 / 模拟器",
+      "type": "select",
+      "required": false,
+      "default": "",
+      "visibleWhen": {
+        "field": "platform",
+        "notEquals": "web"
+      },
+      "optionsCommand": "t3-autotest-cli devices --format options --include-auto",
+      "options": [
+        {
+          "label": "自动选择（优先已启动设备 / 由 T3 device_list 选取）",
+          "value": ""
+        }
+      ]
+    },
+    {
+      "key": "playbook",
+      "label": "领域提示词包",
+      "type": "select",
+      "required": false,
+      "default": "",
+      "optionsCommand": "t3-autotest-cli playbooks list --format options --include-default",
+      "options": [
+        {
+          "label": "跟随全局默认",
+          "value": ""
+        },
+        {
+          "label": "不使用领域提示词包（纯通用模式）",
+          "value": "none"
+        }
+      ]
+    },
+    {
+      "key": "target",
+      "label": "目标应用 / URL（可选）",
+      "type": "text",
+      "required": false,
+      "placeholder": "App 包名 / Bundle ID / 深链或 Web URL（留空继承领域包默认值或上游环境）"
+    },
+    {
+      "key": "cases",
+      "label": "用例与验收条件",
+      "type": "textarea",
+      "required": false,
+      "placeholder": "可选：填写验收要点或步骤；留空自动继承上游导图（treeViewFile）或上游节点输出"
+    },
+    {
+      "key": "envNotes",
+      "label": "环境与账号前置说明",
+      "type": "textarea",
+      "required": false,
+      "placeholder": "可选：说明已就绪的测试账号、本地服务端口、开关或路由配置（自动合并上游测试环境说明）"
+    },
+    {
+      "key": "extraPrompt",
+      "label": "本次附加底层提示词",
+      "type": "textarea",
+      "required": false,
+      "placeholder": "可选：追加到本次 T3 会话的额外操作指引或约束",
+      "advanced": true
+    },
+    {
+      "key": "promptFile",
+      "label": "附加提示词文件",
+      "type": "file",
+      "required": false,
+      "placeholder": "可选：选择本地 .md/.txt 提示词或操作手册文件",
+      "advanced": true
+    },
+    {
+      "key": "casesFile",
+      "label": "用例文件",
+      "type": "file",
+      "required": false,
+      "placeholder": "可选：指定本地用例文档",
+      "advanced": true
+    },
+    {
+      "key": "title",
+      "label": "T3 会话标题",
+      "type": "text",
+      "required": false,
+      "placeholder": "留空自动生成",
+      "advanced": true
+    },
+    {
+      "key": "threadId",
+      "label": "复用已有 T3 Thread ID",
+      "type": "text",
+      "required": false,
+      "placeholder": "留空新建会话；填已有 Thread ID 则在原会话继续测试",
+      "advanced": true
+    },
+    {
+      "key": "pauseForChat",
+      "label": "创建 T3 会话后暂停等待人工对话",
+      "type": "boolean",
+      "required": false,
+      "default": false,
+      "advanced": true
+    },
+    {
+      "key": "autoOpen",
+      "label": "创建后自动打开 T3 会话",
+      "type": "boolean",
+      "required": false,
+      "default": false,
+      "advanced": true
+    },
+    {
+      "key": "orchestrateCases",
+      "label": "导图多场景逐条推进（同会话复用）",
+      "type": "boolean",
+      "required": false,
+      "default": true,
+      "advanced": true
+    },
+    {
+      "key": "aiProfile",
+      "label": "T3 模型档位",
+      "type": "select",
+      "required": false,
+      "default": "",
+      "advanced": true,
+      "optionsCommand": "agent-cli profiles --format options --caller t3-autotest",
+      "options": [
+        {
+          "label": "默认（coding）",
+          "value": ""
+        },
+        {
+          "label": "强推理（coding）",
+          "value": "coding"
+        },
+        {
+          "label": "均衡（balanced）",
+          "value": "balanced"
+        },
+        {
+          "label": "轻量快速（fast）",
+          "value": "fast"
+        }
+      ]
+    },
+    {
+      "key": "aiModel",
+      "label": "指定 T3 模型",
+      "type": "select",
+      "required": false,
+      "default": "",
+      "advanced": true,
+      "optionsCommand": "agent-cli models --format options --include-empty",
+      "options": [
+        {
+          "label": "跟随档位默认",
+          "value": ""
+        }
+      ]
+    },
+    {
+      "key": "timeoutMinutes",
+      "label": "单次超时（分钟）",
+      "type": "number",
+      "required": false,
+      "default": 60,
+      "advanced": true
+    },
+    {
+      "key": "cwd",
+      "label": "工作目录",
+      "type": "directory",
+      "required": false,
+      "placeholder": "留空继承上游 cwd",
+      "advanced": true
+    },
+    {
+      "key": "dryRun",
+      "label": "仅预演提示词与执行计划（不启动 T3）",
+      "type": "boolean",
+      "required": false,
+      "default": false,
+      "advanced": true
+    }
+  ],
+  "command": "WORK_DIR={{shell:params.cwd || shell:context.cwd}}; [ -n \"$WORK_DIR\" ] || WORK_DIR=\"$PWD\"; set -- run --cwd \"$WORK_DIR\"; PLAT={{shell:params.platform}}; DEV={{shell:params.device || shell:context.device}}; if [ -z \"$PLAT\" ] || [ \"$PLAT\" = \"auto\" ]; then if [ -n {{shell:context.platform}} ]; then PLAT={{shell:context.platform}}; fi; fi; if [ -n \"$PLAT\" ]; then set -- \"$@\" --platform \"$PLAT\"; fi; if [ -n \"$DEV\" ]; then set -- \"$@\" --device \"$DEV\"; fi; if [ -n {{shell:params.playbook}} ]; then set -- \"$@\" --playbook {{shell:params.playbook}}; fi; if [ -n {{shell:params.target}} ]; then set -- \"$@\" --target {{shell:params.target}}; fi; if [ -n {{shell:context.metroPort}} ]; then set -- \"$@\" --metro-port {{shell:context.metroPort}}; fi; if [ -n {{shell:context.h5Url}} ]; then set -- \"$@\" --h5-url {{shell:context.h5Url}}; fi; if [ -n {{shell:context.treeViewFile}} ]; then set -- \"$@\" --tree-file {{shell:context.treeViewFile}}; fi; if [ -n {{shell:params.cases}} ]; then set -- \"$@\" --cases {{shell:params.cases}}; fi; if [ -n {{shell:params.casesFile}} ]; then set -- \"$@\" --cases-file {{shell:params.casesFile}}; fi; ENV_NOTES={{shell:params.envNotes}}; UPSTREAM_NOTES={{shell:context.testEnvNotes || shell:context.rnDebugEnvNotes}}; if [ -n \"$UPSTREAM_NOTES\" ] && [ -n \"$ENV_NOTES\" ]; then ENV_NOTES=$(printf '%s\\n%s' \"$UPSTREAM_NOTES\" \"$ENV_NOTES\"); elif [ -n \"$UPSTREAM_NOTES\" ]; then ENV_NOTES=\"$UPSTREAM_NOTES\"; fi; if [ -n \"$ENV_NOTES\" ]; then set -- \"$@\" --env-notes \"$ENV_NOTES\"; fi; if [ -n {{shell:params.extraPrompt}} ]; then set -- \"$@\" --extra-prompt {{shell:params.extraPrompt}}; fi; if [ -n {{shell:params.promptFile}} ]; then set -- \"$@\" --prompt-file {{shell:params.promptFile}}; fi; if [ -s {{shell:parent.outputFile}} ]; then set -- \"$@\" --parent-output-file {{shell:parent.outputFile}}; fi; if [ -n {{shell:params.title}} ]; then set -- \"$@\" --title {{shell:params.title}}; fi; if [ -n {{shell:params.threadId}} ]; then set -- \"$@\" --thread {{shell:params.threadId}}; fi; if [ {{shell:params.pauseForChat}} = \"true\" ]; then set -- \"$@\" --pause-for-chat; fi; if [ {{shell:params.autoOpen}} = \"true\" ]; then set -- \"$@\" --auto-open; fi; if [ {{shell:params.orchestrateCases}} = \"false\" ]; then set -- \"$@\" --no-orchestrate-cases; fi; if [ -n {{shell:params.aiProfile}} ]; then set -- \"$@\" --ai-profile {{shell:params.aiProfile}}; fi; if [ -n {{shell:params.aiModel}} ]; then set -- \"$@\" --ai-model {{shell:params.aiModel}}; fi; if [ -n {{shell:params.timeoutMinutes}} ]; then set -- \"$@\" --timeout-minutes {{shell:params.timeoutMinutes}}; fi; if [ {{shell:params.dryRun}} = \"true\" ]; then set -- \"$@\" --dry-run; fi; t3-autotest-cli \"$@\"",
+  "awaitInputExitCodes": [
+    2
+  ],
+  "followUp": {
+    "placeholder": "继续指导 T3 自动化测试会话（补操作、切状态、追加验证或纠偏）…",
+    "requiresContext": [
+      "t3ThreadId"
+    ],
+    "command": "WORK_DIR={{shell:params.cwd || shell:context.cwd}}; [ -n \"$WORK_DIR\" ] || WORK_DIR=\"$PWD\"; set -- follow-up --cwd \"$WORK_DIR\" --thread {{shell:context.t3ThreadId}} --message {{shell:input}}; if [ -n {{shell:context.treeViewFile}} ]; then set -- \"$@\" --tree-file {{shell:context.treeViewFile}}; fi; t3-autotest-cli \"$@\""
+  },
+  "configure": {
+    "title": "T3 自动化测试与领域提示词包",
+    "readCommand": "t3-autotest-cli config read-form --schema",
+    "saveCommand": "t3-autotest-cli config write-form --stdin",
+    "saveInput": "json-stdin"
+  },
+  "checkCommand": "which t3-autotest-cli && which agent-cli && which t3",
+  "installCommand": "if [ -d ./plugins/tools/t3-autotest-cli ]; then npm install -g ./plugins/tools/t3-autotest-cli && (which agent-cli >/dev/null 2>&1 || [ ! -d ./plugins/tools/agent-cli ] || npm install -g ./plugins/tools/agent-cli); else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/t3-autotest-cli ./plugins/tools/agent-cli' >&2; exit 1; fi"
+}

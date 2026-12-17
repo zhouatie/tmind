@@ -385,9 +385,13 @@ export interface InspectSnapshot {
       summary?: string;
       config?: {
         goal?: string;
+        systemPrompt?: string;
         maxInterventions?: number;
         maxNodeRetries?: number;
         allowShell?: boolean;
+        allowToolInvocation?: boolean;
+        autoApproveTools?: boolean;
+        autoApproveToolIds?: string[];
       };
     } | null;
   };
@@ -671,11 +675,32 @@ export function formatWaitResultMarkdown(result: SupervisorWaitResult): string {
   }
   lines.push(`- Web UI: ${result.webUrl}`);
 
+  const workflowNote = result.snapshot?.workflow?.note?.trim();
+  const systemPrompt = sup?.config?.systemPrompt?.trim();
+  if (systemPrompt) {
+    lines.push('');
+    lines.push('### Supervisor System Prompt');
+    lines.push(systemPrompt);
+  }
+  if (workflowNote) {
+    lines.push('');
+    lines.push('### Workflow Note');
+    lines.push(workflowNote);
+  }
+
   if (result.triggers.length > 0) {
     lines.push('');
     lines.push('### Triggers');
     for (const t of result.triggers) {
       lines.push(`- [${t.kind}]${t.nodeId ? ` (\`${t.nodeId}\`)` : ''} ${t.summary}`);
+      if (t.detail && typeof t.detail === 'object') {
+        const outputTail = typeof t.detail.outputTail === 'string' ? t.detail.outputTail.trim() : '';
+        if (outputTail) {
+          lines.push('  ```');
+          lines.push(`  ${outputTail.slice(-1500).replace(/\n/g, '\n  ')}`);
+          lines.push('  ```');
+        }
+      }
     }
   }
 

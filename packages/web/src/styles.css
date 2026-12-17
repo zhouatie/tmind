@@ -5548,6 +5548,28 @@ button {
   word-break: break-word;
 }
 
+.supervisor-approval-title {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-primary, #181818);
+  word-break: break-word;
+}
+
+.supervisor-approval-meta {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary, #6a6a6a);
+  word-break: break-all;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.supervisor-advanced-full {
+  grid-column: 1 / -1;
+}
+
 .supervisor-escalation-actions {
   display: flex;
   align-items: center;

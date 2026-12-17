@@ -52,11 +52,14 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
   const [runName, setRunName] = useState('');
   const [superviseEnabled, setSuperviseEnabled] = useState(initialSuperviseEnabled);
   const [supervisorGoal, setSupervisorGoal] = useState('');
+  const [supervisorSystemPrompt, setSupervisorSystemPrompt] = useState('');
   const [showSupervisorAdvanced, setShowSupervisorAdvanced] = useState(false);
   const [supervisorMaxInterventions, setSupervisorMaxInterventions] = useState('10');
   const [supervisorMaxNodeRetries, setSupervisorMaxNodeRetries] = useState('3');
   const [supervisorIdleSeconds, setSupervisorIdleSeconds] = useState('120');
   const [supervisorAllowShell, setSupervisorAllowShell] = useState(true);
+  const [supervisorAllowTools, setSupervisorAllowTools] = useState(true);
+  const [supervisorAutoApproveTools, setSupervisorAutoApproveTools] = useState(false);
   const [values, setValues] = useState<Record<string, unknown>>(() => {
     const initial: Record<string, unknown> = {};
     for (const f of inputs) {
@@ -164,6 +167,9 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
               supervisor: {
                 enabled: true,
                 ...(supervisorGoal.trim() ? { goal: supervisorGoal.trim() } : {}),
+                ...(supervisorSystemPrompt.trim()
+                  ? { systemPrompt: supervisorSystemPrompt.trim() }
+                  : {}),
                 ...(Number.isFinite(parsedMaxInterventions) && parsedMaxInterventions > 0
                   ? { maxInterventions: parsedMaxInterventions }
                   : {}),
@@ -174,6 +180,8 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
                   ? { idleTimeoutMs: parsedIdleSec * 1000 }
                   : {}),
                 allowShell: supervisorAllowShell,
+                allowToolInvocation: supervisorAllowTools,
+                ...(supervisorAutoApproveTools ? { autoApproveTools: true } : {}),
               },
             }
           : {}),
@@ -483,6 +491,40 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
                       />
                       <span>允许 Shell 修环境</span>
                     </label>
+                  </div>
+                  <div className="field-group supervisor-advanced-check">
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={supervisorAllowTools}
+                        onChange={(e) => setSupervisorAllowTools(e.target.checked)}
+                      />
+                      <span>允许按需调用插件</span>
+                    </label>
+                  </div>
+                  <div className="field-group supervisor-advanced-check">
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={supervisorAutoApproveTools}
+                        disabled={!supervisorAllowTools}
+                        onChange={(e) => setSupervisorAutoApproveTools(e.target.checked)}
+                      />
+                      <span>高风险插件免确认</span>
+                    </label>
+                  </div>
+                  <div className="field-group supervisor-advanced-full">
+                    <label className="field-label" htmlFor="sup-system-prompt">
+                      系统提示词
+                    </label>
+                    <textarea
+                      id="sup-system-prompt"
+                      className="textarea-input supervisor-goal-input"
+                      rows={2}
+                      value={supervisorSystemPrompt}
+                      placeholder="可选，本轮专用监工规则"
+                      onChange={(e) => setSupervisorSystemPrompt(e.target.value)}
+                    />
                   </div>
                 </div>
               )}

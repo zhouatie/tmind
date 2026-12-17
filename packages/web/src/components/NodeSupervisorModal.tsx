@@ -25,7 +25,14 @@ export const NodeSupervisorModal: React.FC<NodeSupervisorModalProps> = ({
 }) => {
   const existing = node.supervisor?.enabled ? node.supervisor : undefined;
   const [goal, setGoal] = useState(existing?.goal || '');
-  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [systemPrompt, setSystemPrompt] = useState(existing?.systemPrompt || '');
+  const [showAdvanced, setShowAdvanced] = useState(
+    Boolean(
+      existing?.systemPrompt ||
+        existing?.autoApproveTools === true ||
+        existing?.allowToolInvocation === false
+    )
+  );
   const [maxInterventions, setMaxInterventions] = useState(
     String(existing?.maxInterventions ?? 10)
   );
@@ -36,6 +43,10 @@ export const NodeSupervisorModal: React.FC<NodeSupervisorModalProps> = ({
     String(Math.round((existing?.idleTimeoutMs ?? 120_000) / 1000))
   );
   const [allowShell, setAllowShell] = useState(existing?.allowShell !== false);
+  const [allowToolInvocation, setAllowToolInvocation] = useState(
+    existing?.allowToolInvocation !== false
+  );
+  const [autoApproveTools, setAutoApproveTools] = useState(existing?.autoApproveTools === true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const executeShortcutLabel = useMemo(() => getExecuteShortcutLabel(), []);
@@ -53,6 +64,7 @@ export const NodeSupervisorModal: React.FC<NodeSupervisorModalProps> = ({
         enabled: true,
         anchorNodeId: node.id,
         ...(goal.trim() ? { goal: goal.trim() } : {}),
+        ...(systemPrompt.trim() ? { systemPrompt: systemPrompt.trim() } : {}),
         ...(Number.isFinite(parsedMaxInterventions) && parsedMaxInterventions > 0
           ? { maxInterventions: parsedMaxInterventions }
           : {}),
@@ -63,6 +75,12 @@ export const NodeSupervisorModal: React.FC<NodeSupervisorModalProps> = ({
           ? { idleTimeoutMs: parsedIdleSec * 1000 }
           : {}),
         allowShell,
+        allowToolInvocation,
+        ...(autoApproveTools
+          ? { autoApproveTools: true }
+          : existing?.autoApproveTools === true
+            ? { autoApproveTools: false }
+            : {}),
       });
       onCancel();
     } catch (err) {
@@ -206,6 +224,40 @@ export const NodeSupervisorModal: React.FC<NodeSupervisorModalProps> = ({
                   />
                   <span>允许 Shell 修环境</span>
                 </label>
+              </div>
+              <div className="field-group supervisor-advanced-check">
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={allowToolInvocation}
+                    onChange={(e) => setAllowToolInvocation(e.target.checked)}
+                  />
+                  <span>允许按需调用插件</span>
+                </label>
+              </div>
+              <div className="field-group supervisor-advanced-check">
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={autoApproveTools}
+                    disabled={!allowToolInvocation}
+                    onChange={(e) => setAutoApproveTools(e.target.checked)}
+                  />
+                  <span>高风险插件免确认</span>
+                </label>
+              </div>
+              <div className="field-group supervisor-advanced-full">
+                <label className="field-label" htmlFor="node-sup-system-prompt">
+                  系统提示词
+                </label>
+                <textarea
+                  id="node-sup-system-prompt"
+                  className="textarea-input supervisor-goal-input"
+                  rows={3}
+                  value={systemPrompt}
+                  placeholder="可选，工作流或分支专用监工规则"
+                  onChange={(e) => setSystemPrompt(e.target.value)}
+                />
               </div>
             </div>
           )}

@@ -105,6 +105,7 @@ export interface ToolManifest {
   mode: 'oneshot' | 'daemon' | 'config' | 'supervisor';
   capabilities?: string[];
   allowSupervisorContinue?: boolean;
+  supervisorInvocation?: 'auto' | 'confirm' | 'disabled';
   applicableParents?: string[];
   provides?: Record<string, string>;
   consumes?: string[];
@@ -290,6 +291,8 @@ export type SupervisorActionType =
   | 'continue_node'
   | 'stop_node'
   | 'tree_select'
+  | 'invoke_tool'
+  | 'tool_approval'
   | 'shell'
   | 'wait'
   | 'complete'
@@ -297,10 +300,22 @@ export type SupervisorActionType =
   | 'note'
   | 'user_guidance';
 
+export interface SupervisorPendingToolApproval {
+  id: string;
+  toolId: string;
+  toolName: string;
+  toolIcon?: string;
+  cwd?: string;
+  params: Record<string, unknown>;
+  reason?: string;
+  createdAt: string;
+}
+
 export interface SupervisorConfig {
   enabled: boolean;
   mode?: SupervisorMode;
   goal?: string;
+  systemPrompt?: string;
   anchorNodeId?: string;
   scopeNodeIds?: string[];
   contextNodeIds?: string[];
@@ -314,6 +329,9 @@ export interface SupervisorConfig {
   idleTimeoutMs?: number;
   maxDurationMs?: number;
   allowShell?: boolean;
+  allowToolInvocation?: boolean;
+  autoApproveTools?: boolean;
+  autoApproveToolIds?: string[];
   supervisorToolId?: string;
   profile?: string;
   model?: string;
@@ -335,6 +353,10 @@ export interface SupervisorEvent {
   trigger?: string;
   nodeId?: string;
   nodeTitle?: string;
+  toolId?: string;
+  toolName?: string;
+  toolRunId?: string;
+  externalUrl?: string;
   action?: SupervisorActionType;
   summary: string;
   detail?: string;
@@ -358,6 +380,7 @@ export interface SupervisorRuntimeState {
   lastTrigger?: string;
   summary?: string;
   escalationReason?: string;
+  pendingToolApproval?: SupervisorPendingToolApproval;
   context?: Record<string, string>;
   externalUrl?: string;
   lastHeartbeatAt?: string;
@@ -442,6 +465,8 @@ export interface ToolRunOrigin {
   runId?: string;
   parentNodeId: string;
   parentNodeTitle?: string;
+  supervisorId?: string;
+  supervisorLabel?: string;
 }
 
 export interface ToolRun {

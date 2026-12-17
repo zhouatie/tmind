@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import {
   buildDecisionPrompt,
   buildSupervisorThreadTitle,
@@ -7,6 +10,7 @@ import {
   extractJsonObject,
   getScopedToolNodes,
   getUpstreamContextToolNodes,
+  hasGlobalAutoApproveForTool,
   isDangerousShellCommand,
   isPipelineHealthyAndDone,
   parseAgentEnvelope,
@@ -15,6 +19,11 @@ import {
   parseMarkdownDecision,
   resolveDecisionNodeIds,
 } from '../src/core.mjs';
+import {
+  loadSupervisorGlobalConfig,
+  readSupervisorConfigForm,
+  writeSupervisorConfigForm,
+} from '../src/config.mjs';
 
 test('isDangerousShellCommand blocks destructive commands and allows lightweight repairs', () => {
   assert.ok(isDangerousShellCommand('rm -rf /'));
@@ -453,4 +462,155 @@ test('buildDecisionPrompt includes waiting(issues) and node:added decision rules
   assert.match(prompt, /status=waiting\(issues\)/);
   assert.match(prompt, /严禁调用 `continue_node` 跳过失败用例/);
   assert.match(prompt, /node:added/);
+});
+
+test('parseDecision parses Markdown invoke_tool with JSON or key-value params', () => {
+  const replyJson = `### 诊断
+测试已通过，发现 backend 子仓库有改动，直接调用 git-commit 提交。
+
+### 决策
+- 动作：\`invoke_tool\`
+- 插件：\`git-commit\`
+- 工作目录：/tmp/raven-workspace/backend
+- 原因：提交 backend 子仓库改动
+
+### 插件参数
+\`\`\`json
+{
+  "aiProvider": "agent",
+  "stage": "all"
+}
+\`\`\``;
+
+  assert.deepEqual(parseDecision(replyJson), {
+    diagnosis: '测试已通过，发现 backend 子仓库有改动，直接调用 git-commit 提交。',
+    action: 'invoke_tool',
+    toolId: 'git-commit',
+    cwd: '/tmp/raven-workspace/backend',
+    reason: '提交 backend 子仓库改动',
+    params: { aiProvider: 'agent', stage: 'all' },
+  });
+
+  const replyKv = `### 诊断
+推送已提交分支。
+
+### 决策
+- 动作：invoke_tool
+- 工具：git-push
+- 工作目录：/tmp/raven-workspace/backend
+
+### 参数
+- remote: origin
+- setUpstream: true`;
+
+  const parsedKv = parseMarkdownDecision(replyKv);
+  assert.equal(parsedKv.action, 'invoke_tool');
+  assert.equal(parsedKv.toolId, 'git-push');
+  assert.equal(parsedKv.cwd, '/tmp/raven-workspace/backend');
+  assert.deepEqual(parsedKv.params, { remote: 'origin', setUpstream: true });
+});
+
+test('buildDecisionPrompt injects explicit prompts, workflow note, tool catalog, and trigger output without reading AGENTS.md', () => {
+  const prompt = buildDecisionPrompt({
+    snapshot: {
+      workflow: {
+        id: 'wf_raven',
+        name: 'Raven 多仓流水线',
+        note: '根目录非 git 仓库，子仓库位于 backend/ 和 frontend/',
+      },
+      run: { id: 'run_1', name: '#1', status: 'success', supervisor: { interventions: 1 } },
+      nodes: [
+        { id: 'root', parentId: null, kind: 'root', title: 'Root', status: 'success' },
+        { id: 'n_dev', parentId: 'root', kind: 'tool', title: '开发', toolId: 't3-session', status: 'success' },
+      ],
+    },
+    triggers: [
+      {
+        kind: 'tool_run:completed',
+        summary: '插件「Git 自动提交」已完成',
+        detail: {
+          toolId: 'git-commit',
+          cwd: '/tmp/raven/backend',
+          status: 'success',
+          resolvedContext: { commit: 'abc1234' },
+          outputTail: 'committed abc1234',
+        },
+      },
+    ],
+    logsByNode: {},
+    history: [],
+    config: {
+      goal: '提交并推送改动',
+      systemPrompt: '仅对有 diff 的子仓库提交',
+      maxInterventions: 10,
+      maxNodeRetries: 3,
+      allowShell: true,
+      allowToolInvocation: true,
+    },
+    globalConfig: {
+      systemPrompt: '禁止推送 worktree 分支',
+      autoApproveTools: false,
+      autoApproveToolIds: [],
+    },
+    availableTools: [
+      {
+        id: 'git-commit',
+        name: 'Git 自动提交',
+        description: '自动生成提交信息并提交',
+        policy: 'auto',
+        autoApproved: true,
+        capabilities: [],
+        params: [{ key: 'stage', label: '暂存范围', type: 'select', options: ['all', 'tracked'] }],
+      },
+      {
+        id: 'git-push',
+        name: 'Git 推送远程',
+        description: '推送到远程',
+        policy: 'confirm',
+        autoApproved: false,
+        capabilities: ['git-push'],
+        params: [{ key: 'remote', label: '远程仓库', type: 'text' }],
+      },
+    ],
+  });
+
+  assert.match(prompt, /全局系统提示词/);
+  assert.match(prompt, /禁止推送 worktree 分支/);
+  assert.match(prompt, /工作流\/监工系统提示词/);
+  assert.match(prompt, /仅对有 diff 的子仓库提交/);
+  assert.match(prompt, /工作流备注与上下文/);
+  assert.match(prompt, /backend\/ 和 frontend\//);
+  assert.match(prompt, /可按需调用的已安装插件/);
+  assert.match(prompt, /id=git-commit \| name="Git 自动提交" \| policy=auto/);
+  assert.match(prompt, /id=git-push \| name="Git 推送远程" \| policy=confirm\(执行前需人工确认\)/);
+  assert.match(prompt, /committed abc1234/);
+});
+
+test('supervisor-cli global config form round-trips and evaluates global auto-approve rules', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmind-sup-cfg-'));
+  const cfgPath = path.join(tmpDir, 'supervisor-config.json');
+  try {
+    const initial = readSupervisorConfigForm(cfgPath, true);
+    assert.equal(initial.values.systemPrompt, '');
+    assert.equal(initial.values.autoApproveTools, false);
+    assert.ok(Array.isArray(initial.params) && initial.params.length === 3);
+
+    writeSupervisorConfigForm(
+      {
+        systemPrompt: '统一规则：允许免确认自动执行 git-push',
+        autoApproveTools: false,
+        autoApproveToolIds: 'git-merge',
+      },
+      cfgPath
+    );
+
+    const loaded = loadSupervisorGlobalConfig(cfgPath);
+    assert.equal(loaded.systemPrompt, '统一规则：允许免确认自动执行 git-push');
+    assert.deepEqual(loaded.autoApproveToolIds, ['git-merge']);
+    assert.equal(hasGlobalAutoApproveForTool('git-push', loaded), true);
+    assert.equal(hasGlobalAutoApproveForTool('git-merge', loaded), true);
+    assert.equal(hasGlobalAutoApproveForTool('deploy-prod', loaded), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

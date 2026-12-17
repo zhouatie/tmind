@@ -1,0 +1,15 @@
+{
+  "name": "t3-autotest-cli",
+  "version": "0.1.0",
+  "description": "Standalone CLI for running T3 Code built-in Device (agent-device) and Browser (preview) automated UI tests with pluggable domain playbooks and live tree progress tracking.",
+  "type": "module",
+  "bin": {
+    "t3-autotest-cli": "./bin/t3-autotest-cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

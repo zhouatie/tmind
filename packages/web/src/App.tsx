@@ -5445,6 +5445,36 @@ const WorkspaceCanvas: React.FC = () => {
                 return { ...prev, [sid]: [...existing, res.event] };
               });
             }}
+            onResolveToolApproval={async (payload) => {
+              const res = await api.resolveRunSupervisorToolApproval(
+                activeWorkflow.id,
+                activeRunId,
+                payload
+              );
+              const sid = res.state?.id || payload.supervisorId || 'default';
+              if (res.sessions) {
+                setSupervisorSessions(res.sessions);
+              } else if (res.state) {
+                setSupervisorSessions((prev) =>
+                  prev.map((s) => ((s.id || 'default') === sid ? res.state! : s))
+                );
+              }
+              if (res.activeSupervisorIds) {
+                setActiveSupervisorIds(res.activeSupervisorIds);
+              }
+              const loaded = await api.getRunSupervisor(activeWorkflow.id, activeRunId, sid);
+              setSupervisorEventsById((prev) => ({ ...prev, [sid]: loaded.events }));
+            }}
+            onOpenToolRun={(toolRunId) => {
+              void api
+                .getToolRun(toolRunId)
+                .then((res) => {
+                  handleOpenStandaloneToolRun(res.toolRun);
+                })
+                .catch((err) => {
+                  showToast(err instanceof Error ? err.message : String(err));
+                });
+            }}
             onFocusNode={(nodeId) => {
               handleFocusNode(nodeId);
             }}

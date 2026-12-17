@@ -4,6 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { TmindControlClient } from './client.mjs';
+import {
+  getSupervisorConfigPath,
+  loadSupervisorGlobalConfig,
+  parseToolIdList,
+  readSupervisorConfigForm,
+  writeSupervisorConfigForm,
+} from './config.mjs';
 
 const VALID_ACTIONS = new Set([
   'follow_up',
@@ -11,6 +18,7 @@ const VALID_ACTIONS = new Set([
   'continue_node',
   'stop_node',
   'tree_select_and_run',
+  'invoke_tool',
   'shell',
   'wait',
   'complete',
@@ -175,7 +183,7 @@ function parseActionToken(raw, allowedSet) {
     return backtickMatch[1].toLowerCase();
   }
   const tokenMatch = cleaned.match(
-    /\b(follow_up|run_node|continue_node|stop_node|tree_select_and_run|shell|wait|complete|escalate)\b/
+    /\b(follow_up|run_node|continue_node|stop_node|tree_select_and_run|invoke_tool|shell|wait|complete|escalate)\b/
   );
   if (tokenMatch && allowedSet.has(tokenMatch[1])) {
     return tokenMatch[1];
@@ -276,6 +284,16 @@ function mapSectionHeading(rawHeading) {
     return 'command';
   }
   if (
+    normalized === '插件参数' ||
+    normalized === '工具参数' ||
+    normalized === '参数' ||
+    normalized === 'tool params' ||
+    normalized === 'tool_params' ||
+    normalized === 'params'
+  ) {
+    return 'toolParams';
+  }
+  if (
     normalized === '结论' ||
     normalized === '原因' ||
     normalized === '说明' ||
@@ -355,6 +373,18 @@ function parseDecisionKeyValues(text) {
     ) {
       const ids = parseIdListValue(val);
       if (ids.length > 0) result.selectedTreeNodeIds = ids;
+    } else if (
+      rawKey === '插件' ||
+      rawKey === '工具' ||
+      rawKey === '插件id' ||
+      rawKey === '工具id' ||
+      rawKey === '目标插件' ||
+      rawKey === '目标工具' ||
+      rawKey === 'toolid' ||
+      rawKey === 'tool'
+    ) {
+      const tid = parseNodeIdValue(val);
+      if (tid) result.toolId = tid;
     } else if (rawKey === '原因' || rawKey === '结论' || rawKey === '说明' || rawKey === 'reason') {
       const reason = stripInlineWrappers(val);
       if (reason && !/^(无|none|null|-)$/i.test(reason)) result.reason = reason;
@@ -414,6 +444,35 @@ function parseDecisionKeyValues(text) {
   return { fields: result, nextStep };
 }
 
+function parseToolParamsSection(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) return undefined;
+  const jsonObj = extractJsonObject(text);
+  if (jsonObj && typeof jsonObj === 'object' && !Array.isArray(jsonObj)) {
+    return jsonObj;
+  }
+  const parsed = {};
+  for (const rawLine of text.split('\n')) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('```')) continue;
+    const cleaned = trimmed.replace(/^(?:[-*+]\s+|\d+[.)]\s+)/, '').trim();
+    const sepMatch = cleaned.match(/^([^:：]+?)\s*[:：]\s*(.*)$/);
+    if (!sepMatch) continue;
+    const key = stripInlineWrappers(sepMatch[1]);
+    const valRaw = sepMatch[2].trim();
+    if (!key) continue;
+    const b = parseBoolValue(valRaw);
+    if (typeof b === 'boolean') {
+      parsed[key] = b;
+    } else if (/^-?\d+(?:\.\d+)?$/.test(stripInlineWrappers(valRaw))) {
+      parsed[key] = Number(stripInlineWrappers(valRaw));
+    } else {
+      parsed[key] = stripInlineWrappers(valRaw);
+    }
+  }
+  return Object.keys(parsed).length > 0 ? parsed : undefined;
+}
+
 export function parseMarkdownDecision(rawText) {
   const text = String(rawText || '').replace(/\r\n/g, '\n').trim();
   if (!text) return null;
@@ -424,6 +483,7 @@ export function parseMarkdownDecision(rawText) {
     message: [],
     nextMessage: [],
     command: [],
+    toolParams: [],
     reason: [],
   };
   const preamble = [];
@@ -450,7 +510,10 @@ export function parseMarkdownDecision(rawText) {
       }
 
       const allowBoldSectionSwitch =
-        current !== 'message' && current !== 'nextMessage' && current !== 'command';
+        current !== 'message' &&
+        current !== 'nextMessage' &&
+        current !== 'command' &&
+        current !== 'toolParams';
       if (allowBoldSectionSwitch) {
         const boldMatch = trimmed.match(/^\*\*([^*]+?)\*\*\s*[:：]?\s*(.*)$/);
         if (boldMatch) {
@@ -484,6 +547,7 @@ export function parseMarkdownDecision(rawText) {
   const messageText = sections.message.join('\n').trim();
   const nextMessageText = sections.nextMessage.join('\n').trim();
   const commandText = unwrapCodeFence(sections.command.join('\n'));
+  const toolParams = parseToolParamsSection(sections.toolParams.join('\n'));
   const reasonText = sections.reason.join('\n').trim();
 
   const decision = {
@@ -492,6 +556,8 @@ export function parseMarkdownDecision(rawText) {
   };
 
   if (fields.nodeId) decision.nodeId = fields.nodeId;
+  if (fields.toolId) decision.toolId = fields.toolId;
+  if (toolParams) decision.params = toolParams;
   if (messageText) decision.message = messageText;
   if (typeof fields.continueOnSuccess === 'boolean') {
     decision.continueOnSuccess = fields.continueOnSuccess;
@@ -744,12 +810,144 @@ function formatNodeSnapshotLine(n) {
   return block;
 }
 
+const NEGATED_AUTO_APPROVE_RE =
+  /(?:禁止|不要|不得|不可|严禁|不允许|不能|请勿|切勿|do\s+not|don't|never|forbid|disallow)\s*(?:任何|高风险|需确认|所有)?(?:插件|工具)?\s*(?:免确认|无需确认|无需人工确认|免人工确认|自动确认|跳过确认|auto[-_\s]?approve)/i;
+
+const GENERIC_AUTO_APPROVE_RE =
+  /(?:@auto-approve(?:\s+(?:all|\*))?(?=\s|$|[，。,.；;])|auto[-_\s]?approve\s*[:=]\s*(?:true|all|\*)(?=\s|$|[，。,.；;])|(?:允许|开启|启用|默认|设为|设置为|配置为)?\s*(?:高风险(?:插件|工具)?|需确认(?:插件|工具)?|所有(?:插件|工具)?)?\s*(?:免确认自动执行|免确认执行|无需确认自动执行|无需人工确认自动执行|无需人工确认直接执行|免人工确认直接执行))/i;
+
+const SCOPED_TOOL_LIST_RE =
+  /(?:免确认自动执行|免确认执行|无需确认自动执行|无需人工确认自动执行|无需人工确认直接执行|免人工确认直接执行|@auto-approve|auto[-_\s]?approve\s*[:=])\s*(?:插件|工具)?\s*[:：]?\s*([a-z0-9][a-z0-9-_]*(?:\s*[,，、\s]\s*[a-z0-9][a-z0-9-_]*)*)/i;
+
+function escapeRegexLiteral(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function hasGlobalAutoApproveForTool(toolId, globalConfig) {
+  const normalizedId = String(toolId || '').trim();
+  if (!normalizedId || !globalConfig) return false;
+  if (globalConfig.autoApproveTools === true) return true;
+  if (Array.isArray(globalConfig.autoApproveToolIds) && globalConfig.autoApproveToolIds.includes(normalizedId)) {
+    return true;
+  }
+  const prompt = typeof globalConfig.systemPrompt === 'string' ? globalConfig.systemPrompt.trim() : '';
+  if (!prompt) return false;
+  const lowerId = normalizedId.toLowerCase();
+  const escapedId = escapeRegexLiteral(normalizedId);
+  const negatedForToolRe = new RegExp(
+    `(?:禁止|不要|不得|不可|严禁|不允许|不能|请勿|切勿|do\\s+not|don't|never)[^\\n。.;；]*${escapedId}`,
+    'i'
+  );
+  const positiveForToolRe = new RegExp(
+    `(?:@auto-approve\\s+[^\\n。.;；]*\\b${escapedId}\\b|auto[-_\\s]?approve\\s*[:=]\\s*[^\\n。.;；]*\\b${escapedId}\\b|(?:免确认|无需确认|无需人工确认|免人工确认)[^\\n。.;；]{0,32}\\b${escapedId}\\b|\\b${escapedId}\\b[^\\n。.;；]{0,32}(?:免确认|无需确认|无需人工确认|免人工确认))`,
+    'i'
+  );
+
+  for (const line of prompt.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (NEGATED_AUTO_APPROVE_RE.test(trimmed)) continue;
+    if (positiveForToolRe.test(trimmed) && !negatedForToolRe.test(trimmed)) {
+      return true;
+    }
+    if (GENERIC_AUTO_APPROVE_RE.test(trimmed)) {
+      const scopedMatch = trimmed.match(SCOPED_TOOL_LIST_RE);
+      if (scopedMatch) {
+        const targets = scopedMatch[1]
+          .split(/[\s,，、]+/)
+          .map((t) => t.trim().toLowerCase())
+          .filter(Boolean);
+        if (
+          targets.includes('all') ||
+          targets.includes('true') ||
+          targets.includes('*') ||
+          targets.includes(lowerId)
+        ) {
+          return true;
+        }
+        continue;
+      }
+      const leadingToolMatch = trimmed.match(/\b([a-z][a-z0-9]*-[a-z0-9-]+)\b/gi);
+      if (leadingToolMatch && leadingToolMatch.length > 0) {
+        if (leadingToolMatch.some((t) => t.toLowerCase() === lowerId)) {
+          return true;
+        }
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+function formatTriggerBlock(triggers) {
+  return (triggers || [])
+    .map((t) => {
+      let line = `- [${t.kind}] ${t.nodeId ? `(node=${t.nodeId}) ` : ''}${t.summary}`;
+      const detail = t.detail;
+      if (detail && typeof detail === 'object') {
+        const extras = [];
+        if (detail.toolId) extras.push(`tool=${detail.toolId}`);
+        if (detail.cwd) extras.push(`cwd="${detail.cwd}"`);
+        if (detail.status) extras.push(`status=${detail.status}`);
+        if (detail.externalUrl) extras.push(`url="${detail.externalUrl}"`);
+        if (detail.resolvedContext && Object.keys(detail.resolvedContext).length > 0) {
+          extras.push(`context=${JSON.stringify(detail.resolvedContext)}`);
+        }
+        if (extras.length > 0) {
+          line += `\n  meta: ${extras.join(' | ')}`;
+        }
+        if (typeof detail.outputTail === 'string' && detail.outputTail.trim()) {
+          line += `\n  output:\n\`\`\`\n${detail.outputTail.trim().slice(-2500)}\n\`\`\``;
+        }
+      }
+      return line;
+    })
+    .join('\n');
+}
+
+function formatAvailableToolsCatalog(availableTools, config, globalConfig) {
+  if (!Array.isArray(availableTools) || availableTools.length === 0) return '';
+  return availableTools
+    .map((tool) => {
+      const effectiveAutoApproved =
+        tool.policy === 'auto'
+          ? true
+          : config?.autoApproveTools === false
+            ? false
+            : Boolean(tool.autoApproved) || hasGlobalAutoApproveForTool(tool.id, globalConfig);
+      const policyLabel =
+        tool.policy === 'confirm'
+          ? effectiveAutoApproved
+            ? 'confirm(已授权免确认)'
+            : 'confirm(执行前需人工确认)'
+          : 'auto';
+      const caps = Array.isArray(tool.capabilities) && tool.capabilities.length > 0
+        ? ` | caps=[${tool.capabilities.join(', ')}]`
+        : '';
+      const desc = tool.description ? ` | desc="${tool.description}"` : '';
+      let line = `- id=${tool.id} | name="${tool.name}" | policy=${policyLabel}${caps}${desc}`;
+      if (Array.isArray(tool.params) && tool.params.length > 0) {
+        const paramParts = tool.params.map((p) => {
+          const opts = Array.isArray(p.options) && p.options.length > 0 ? `:${p.options.slice(0, 6).join('|')}` : '';
+          const req = p.required ? '*' : '';
+          return `${p.key}${req}(${p.type}${opts})`;
+        });
+        line += `\n  params: ${paramParts.join(', ')}`;
+      }
+      return line;
+    })
+    .join('\n');
+}
+
 export function buildDecisionPrompt({
   snapshot,
   triggers,
   logsByNode,
   history,
   config,
+  globalConfig,
+  availableTools = [],
   isFollowUp = false,
   turnNumber = 1,
 }) {
@@ -759,9 +957,7 @@ export function buildDecisionPrompt({
     .map(formatNodeSnapshotLine)
     .join('\n');
 
-  const triggerText = (triggers || [])
-    .map((t) => `- [${t.kind}] ${t.nodeId ? `(node=${t.nodeId}) ` : ''}${t.summary}`)
-    .join('\n');
+  const triggerText = formatTriggerBlock(triggers);
 
   const logSections = Object.entries(logsByNode || {})
     .map(([nodeId, text]) => `#### Node ${nodeId} 日志尾部\n\`\`\`\n${String(text || '').slice(-4000)}\n\`\`\``)
@@ -772,11 +968,20 @@ export function buildDecisionPrompt({
     .map((e) => `- [R${e.round}/${e.kind}${e.action ? `:${e.action}` : ''}] ${e.summary}`)
     .join('\n');
 
+  const globalPromptText = String(globalConfig?.systemPrompt || '').trim();
+  const workflowPromptText = String(config?.systemPrompt || '').trim();
+  const workflowNoteText = String(snapshot?.workflow?.note || '').trim();
+  const allowToolInvocation = config?.allowToolInvocation !== false;
+  const toolsCatalogText = allowToolInvocation
+    ? formatAvailableToolsCatalog(availableTools, config, globalConfig)
+    : '';
+
   if (isFollowUp) {
     return `## 流水线状态更新（第 ${turnNumber} 次巡检）
 - Run: ${snapshot.run?.name || snapshot.run?.id} (status=${snapshot.run?.status})
 - 预算: 已介入 ${snapshot.run?.supervisor?.interventions ?? 0} / ${config.maxInterventions} 次，单节点最大重试 ${config.maxNodeRetries} 次
 - 允许轻量 Shell 修环境: ${config.allowShell ? '是' : '否'}
+- 允许按需调用已安装插件: ${allowToolInvocation ? '是' : '否'}
 
 ### 本次唤醒触发事件
 ${triggerText || '- (manual check)'}
@@ -784,22 +989,29 @@ ${triggerText || '- (manual check)'}
 ### 负责节点最新状态（监听与验收范围）
 ${nodeLines || '(无工具节点)'}
 
-${upstreamContextLines ? `### 上游祖先上下文（仅用于诊断与按需 follow_up 修复，不纳入本分支验收）\n${upstreamContextLines}\n\n` : ''}${logSections ? `### 相关节点日志证据\n${logSections}` : ''}
-
-请继续使用清晰易读的中文 Markdown 输出本轮判断（包含 \`### 诊断\` 与 \`### 决策\`，按需附 \`### 发送指令\` / \`### 执行命令\` / \`### 结论\`），不要输出裸 JSON。`;
+${upstreamContextLines ? `### 上游祖先上下文（仅用于诊断与按需 follow_up 修复，不纳入本分支验收）\n${upstreamContextLines}\n\n` : ''}${logSections ? `### 相关节点日志证据\n${logSections}\n\n` : ''}请继续使用清晰易读的中文 Markdown 输出本轮判断（包含 \`### 诊断\` 与 \`### 决策\`，按需附 \`### 发送指令\` / \`### 插件参数\` / \`### 执行命令\` / \`### 结论\`），不要输出裸 JSON。`;
   }
 
-  return `你是一个事件驱动的通用流水线监工（Supervisor），负责盯紧当前工作流轮次直至达成目标。
-你不绑定任何特定插件，必须完全根据节点元数据、日志和结构化树结果做出精准、最小代价的决策。
+  const instructionBlocks = [
+    globalPromptText ? `## 全局系统提示词（用户显式配置）\n${globalPromptText}` : '',
+    workflowPromptText ? `## 工作流/监工系统提示词（用户显式配置）\n${workflowPromptText}` : '',
+    workflowNoteText ? `## 工作流备注与上下文\n${workflowNoteText}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n\n');
 
-## 目标 (Goal)
+  return `你是一个事件驱动的通用流水线监工（Supervisor），负责盯紧当前工作流轮次直至达成目标。
+你不绑定任何特定插件，必须完全根据节点元数据、日志、结构化树结果和已安装插件目录做出精准、最小代价的决策。
+
+${instructionBlocks ? `${instructionBlocks}\n\n` : ''}## 目标 (Goal)
 ${goalText}
 
 ## 当前轮次信息
 - Workflow: ${snapshot.workflow?.name || snapshot.workflow?.id}
 - Run: ${snapshot.run?.name || snapshot.run?.id} (status=${snapshot.run?.status})
 - 预算: 已介入 ${snapshot.run?.supervisor?.interventions ?? 0} / ${config.maxInterventions} 次，单节点最大重试 ${config.maxNodeRetries} 次
-- 允许轻量 Shell 修环境: ${config.allowShell ? '是（仅限轻量环境修复，禁止破坏性命令）' : '否（禁用 shell）'}
+- 允许轻量 Shell 修环境: ${config.allowShell ? '是（仅限轻量环境修复/只读检查，禁止破坏性命令）' : '否（禁用 shell）'}
+- 允许按需调用已安装插件: ${allowToolInvocation ? '是（可直接通过 invoke_tool 调用未挂在画布上的插件）' : '否（禁用 invoke_tool）'}
 
 ## 本次唤醒触发事件
 ${triggerText || '- (manual check)'}
@@ -807,7 +1019,7 @@ ${triggerText || '- (manual check)'}
 ## 本次监工负责的节点（监听与验收范围）
 ${nodeLines || '(无工具节点)'}
 
-${upstreamContextLines ? `## 上游祖先上下文（可用于诊断与按需 follow_up 修复，不纳入本分支验收）\n${upstreamContextLines}\n\n` : ''}${logSections ? `## 相关节点日志证据\n${logSections}` : ''}
+${upstreamContextLines ? `## 上游祖先上下文（可用于诊断与按需 follow_up 修复，不纳入本分支验收）\n${upstreamContextLines}\n\n` : ''}${toolsCatalogText ? `## 可按需调用的已安装插件（不挂画布直接执行）\n可通过 \`invoke_tool\` 指定 \`插件\`、\`工作目录\`（将作为插件 \`cwd\`）与 \`### 插件参数\` JSON 直接执行：\n${toolsCatalogText}\n\n` : ''}${logSections ? `## 相关节点日志证据\n${logSections}` : ''}
 
 ${historyText ? `## 历史监工轨迹\n${historyText}` : ''}
 
@@ -816,36 +1028,44 @@ ${historyText ? `## 历史监工轨迹\n${historyText}` : ''}
    - 若上游存在 \`followUp=READY\` 的编码/对话会话节点，优先使用 \`follow_up\` 向该节点发送**完整、结构化、可直接动手的修复指令**（包含失败用例名、报错栈、相关截图/报告路径、复现方式），设 \`完成后继续下游: false\`、\`等待完成: true\`，并在后续步骤中指定修复完成后要重新执行的节点（例如 \`后续动作: run_node\`、\`后续节点: <测试节点ID>\`、\`后续级联: true\`）。
    - 如果报错源于上游 \`daemon\` 服务崩溃或未就绪，先重启该 daemon 节点或修复代码后再重启服务并重跑测试。
 2. **卡死处理**：若节点触发 \`node:stalled\`，先看日志判断是慢速正常推进（用 \`wait\`）还是真正挂死（用 \`stop_node\`，必要时配合后续动作或在下一轮修复重跑）。
-3. **轻量环境自愈**：仅当确认是环境类卡点（如端口占用、锁文件残留、缺失本地依赖、临时进程卡住）且允许 shell 时，用 \`shell\` 执行简短安全的修复命令，并用后续步骤重跑受影响节点。不要用 shell 直接越权篡改业务代码（业务代码优先交给支持 \`followUp\` 的开发节点）。
-4. **人工闸门尊重**：若节点标有 \`HUMAN_GATE_ONLY=true\` 且处于 \`waiting\`，严禁调用 \`continue_node\` 自动放行，请使用 \`escalate\` 请人工确认。
-5. **等待中的会话节点与新增节点推进**：
+3. **轻量环境自愈与只读探测**：仅当确认是环境类卡点（如端口占用、锁文件残留、缺失本地依赖、临时进程卡住）或需只读探测工作区结构（如识别多仓库工作区下哪个子目录有 git diff）且允许 shell 时，用 \`shell\` 执行简短安全命令。不要用 shell 直接越权篡改业务代码，也不要用 shell 绕过已有 CLI 插件（如已有 \`git-commit\` / \`git-push\` 等插件时优先用 \`invoke_tool\`）。
+4. **按需调用已安装插件 (\`invoke_tool\`)**：当系统提示词或目标要求执行未挂在画布上的边缘/收尾动作（例如在多子仓库工作区中对有改动的子目录执行提交、推送、合并等），且已安装插件目录中存在匹配插件时，使用 \`invoke_tool\` 并传入准确 \`工作目录\` 与 \`### 插件参数\`。对于标记为 \`policy=confirm(执行前需人工确认)\` 的插件，发起 \`invoke_tool\` 会自动向用户弹出确认卡片，确认后会自动执行并继续唤醒你。
+5. **人工闸门尊重**：若节点标有 \`HUMAN_GATE_ONLY=true\` 且处于 \`waiting\`，严禁调用 \`continue_node\` 自动放行，请使用 \`escalate\` 请人工确认。
+6. **等待中的会话节点与新增节点推进**：
    - 如果普通 \`waiting\` 节点（非 \`HUMAN_GATE_ONLY\` 且非 \`waiting(issues)\`）卡在等待推进，且上游已有明确目标/任务未完成，可用 \`continue_node\` 推进或 \`follow_up\` 追加明确指示。
    - 如果触发 \`node:added\`（在已完成节点后动态新增了待执行节点，且该节点处于 \`idle\`），且当前无未解决的失败/阻塞项，使用 \`run_node\`（\`级联下游: true\`）启动新增节点推进流水线。
-6. **目标达成**：如果所有必要节点均 \`success\` 或 \`ready\`，且无失败/阻塞用例，且满足 Goal，返回 \`complete\`。
-7. **无法自动解决**：遇到需要人工凭证/权限、需求歧义、或连续无进展时，返回 \`escalate\` 并在 \`### 结论\` 中给出清晰排查结论与建议动作。
+7. **目标达成**：如果所有必要节点均 \`success\` 或 \`ready\`，无失败/阻塞用例，且满足系统提示词与 Goal 中的全部要求，返回 \`complete\`。
+8. **无法自动解决**：遇到需要人工凭证/权限、需求歧义、或连续无进展时，返回 \`escalate\` 并在 \`### 结论\` 中给出清晰排查结论与建议动作。
 
 ## 输出格式（必须遵守，供人工阅读且便于程序解析）
-请使用清晰、简洁的中文 Markdown 回复，**不要输出裸 JSON**。固定包含 \`### 诊断\` 和 \`### 决策\` 两个段落，按动作需要附带 \`### 发送指令\`、\`### 执行命令\` 或 \`### 结论\`：
+请使用清晰、简洁的中文 Markdown 回复，**不要输出裸 JSON**。固定包含 \`### 诊断\` 和 \`### 决策\` 两个段落，按动作需要附带 \`### 发送指令\`、\`### 插件参数\`、\`### 执行命令\` 或 \`### 结论\`：
 
 \`\`\`markdown
 ### 诊断
 （1-3 句简明扼要的中文根因诊断与当前进展判断）
 
 ### 决策
-- 动作：<follow_up | run_node | continue_node | stop_node | tree_select_and_run | shell | wait | complete | escalate>
+- 动作：<follow_up | run_node | continue_node | stop_node | tree_select_and_run | invoke_tool | shell | wait | complete | escalate>
 - 目标节点：<nodeId，若无则省略此行>
+- 插件：<toolId，仅 invoke_tool 时填写>
 - 等待秒数：<仅 wait 时填写，如 30>
 - 级联下游：<true | false，仅 run_node / tree_select_and_run 时按需填写>
 - 等待完成：<true | false，仅 follow_up 时按需填写>
 - 完成后继续下游：<true | false，仅 follow_up 时按需填写>
 - 选中用例：<逗号分隔的 treeNodeId，仅 tree_select_and_run 时填写>
-- 工作目录：<仅 shell 需要覆盖目录时填写>
+- 工作目录：<仅 invoke_tool 或 shell 需要指定目录时填写>
+- 原因：<可选，简要说明本次调用或结论原因>
 - 后续动作：<run_node | continue_node | follow_up | stop_node，按需填写>
 - 后续节点：<nodeId，配合后续动作填写>
 - 后续级联：<true | false，配合后续动作填写>
 
 ### 发送指令
 （仅动作是 follow_up 时提供，直接写给目标节点的完整修复指令）
+
+### 插件参数
+\`\`\`json
+（仅动作是 invoke_tool 且需传入参数时提供 JSON 对象）
+\`\`\`
 
 ### 执行命令
 \`\`\`bash
@@ -952,8 +1172,9 @@ async function askAiDecision({
 （1-2 句诊断说明）
 
 ### 决策
-- 动作：<follow_up | run_node | continue_node | stop_node | tree_select_and_run | shell | wait | complete | escalate>
-- 目标节点：<nodeId，如有>`;
+- 动作：<follow_up | run_node | continue_node | stop_node | tree_select_and_run | invoke_tool | shell | wait | complete | escalate>
+- 目标节点：<nodeId，如有>
+- 插件：<toolId，仅 invoke_tool 时>`;
     const retryThreadId = attempt.threadId || threadId || '';
     const repaired = await invokeAgentOnce({
       prompt: retryThreadId ? repairPrompt : `${initialPrompt}\n\n${repairPrompt}`,
@@ -1059,6 +1280,39 @@ async function waitForNodeSettled(client, nodeId, { timeoutMs = 900_000, pollMs 
     }
   }
   return { node: null, stopped: false, interruptedTriggers: [] };
+}
+
+async function waitForToolRunSettled(client, toolRunId, { timeoutMs = 600_000, pollMs = 800 } = {}) {
+  const start = Date.now();
+  await sleep(150);
+  while (Date.now() - start < timeoutMs) {
+    let data;
+    try {
+      data = await client.getToolRun(toolRunId);
+    } catch {
+      return { toolRun: null, stopped: false, interruptedTriggers: [] };
+    }
+    const toolRun = data?.toolRun || null;
+    const status = toolRun?.state?.status || toolRun?.status;
+    if (!toolRun || (status !== 'running' && status !== 'idle')) {
+      return { toolRun, stopped: false, interruptedTriggers: [] };
+    }
+    const remaining = Math.max(200, Math.min(pollMs, timeoutMs - (Date.now() - start)));
+    let pollRes;
+    try {
+      pollRes = await client.nextTrigger(remaining);
+    } catch {
+      return { toolRun, stopped: true, interruptedTriggers: [] };
+    }
+    if (!pollRes.active) {
+      return { toolRun, stopped: true, interruptedTriggers: [] };
+    }
+    const incoming = pollRes.triggers || [];
+    if (incoming.some((t) => t.kind === 'user_guidance')) {
+      return { toolRun, stopped: false, interruptedTriggers: incoming };
+    }
+  }
+  return { toolRun: null, stopped: false, interruptedTriggers: [] };
 }
 
 function findNodeTitle(snapshot, nodeId) {
@@ -1167,8 +1421,22 @@ export async function runWatchLoop(options) {
 
   const loadConfigFromSnapshot = (snap) => {
     const raw = snap.run?.supervisor?.config || {};
+    const autoApproveEnv = process.env.TMIND_SUPERVISOR_AUTO_APPROVE_TOOLS;
+    const autoApproveTools =
+      typeof raw.autoApproveTools === 'boolean'
+        ? raw.autoApproveTools
+        : autoApproveEnv === '1'
+          ? true
+          : autoApproveEnv === '0'
+            ? false
+            : undefined;
+    const autoApproveToolIds =
+      Array.isArray(raw.autoApproveToolIds) && raw.autoApproveToolIds.length > 0
+        ? raw.autoApproveToolIds
+        : parseToolIdList(process.env.TMIND_SUPERVISOR_AUTO_APPROVE_TOOL_IDS || '');
     return {
       goal: raw.goal || process.env.TMIND_SUPERVISOR_GOAL || '',
+      systemPrompt: raw.systemPrompt || process.env.TMIND_SUPERVISOR_SYSTEM_PROMPT || '',
       maxInterventions:
         raw.maxInterventions ??
         (Number.parseInt(process.env.TMIND_SUPERVISOR_MAX_INTERVENTIONS || '10', 10) || 10),
@@ -1179,6 +1447,12 @@ export async function runWatchLoop(options) {
         typeof raw.allowShell === 'boolean'
           ? raw.allowShell
           : process.env.TMIND_SUPERVISOR_ALLOW_SHELL !== '0',
+      allowToolInvocation:
+        typeof raw.allowToolInvocation === 'boolean'
+          ? raw.allowToolInvocation
+          : process.env.TMIND_SUPERVISOR_ALLOW_TOOL_INVOCATION !== '0',
+      ...(autoApproveTools !== undefined ? { autoApproveTools } : {}),
+      ...(autoApproveToolIds.length > 0 ? { autoApproveToolIds } : {}),
       profile: raw.profile || process.env.TMIND_SUPERVISOR_PROFILE || '',
       model: raw.model || process.env.TMIND_SUPERVISOR_MODEL || '',
     };
@@ -1217,6 +1491,7 @@ export async function runWatchLoop(options) {
     }
 
     const config = loadConfigFromSnapshot(snapshot);
+    const globalConfig = loadSupervisorGlobalConfig();
     const supState = snapshot.run?.supervisor;
     const interventions = supState?.interventions ?? 0;
     const nodeRetries = supState?.nodeRetries || {};
@@ -1253,10 +1528,14 @@ export async function runWatchLoop(options) {
       }
     }
 
-    // Fast-path: if scoped execution settled cleanly with all scoped nodes healthy & no custom goal requiring extra check
+    // Fast-path: if scoped execution settled cleanly with all scoped nodes healthy & no custom goal/prompt requiring extra check
     const hasUserGuidance = triggers.some((t) => t.kind === 'user_guidance');
+    const hasToolCompleted = triggers.some((t) => t.kind === 'tool_run:completed');
+    const hasExplicitPrompt = Boolean(
+      config.goal || config.systemPrompt || globalConfig.systemPrompt
+    );
     const isHealthy = isPipelineHealthyAndDone(snapshot);
-    if (isHealthy && !hasUserGuidance && !config.goal) {
+    if (isHealthy && !hasUserGuidance && !hasToolCompleted && !hasExplicitPrompt) {
       await client.report({
         status: 'completed',
         activeNodeId: null,
@@ -1420,6 +1699,18 @@ export async function runWatchLoop(options) {
       })
     );
 
+    let availableTools = [];
+    if (config.allowToolInvocation !== false) {
+      try {
+        const toolCatalogRes = await client.listTools();
+        if (Array.isArray(toolCatalogRes?.tools)) {
+          availableTools = toolCatalogRes.tools;
+        }
+      } catch {
+        // Older server or unavailable catalog; proceed without on-demand tools
+      }
+    }
+
     turnNumber += 1;
     const initialPrompt = buildDecisionPrompt({
       snapshot,
@@ -1427,6 +1718,8 @@ export async function runWatchLoop(options) {
       logsByNode,
       history: supInfo?.events || [],
       config,
+      globalConfig,
+      availableTools,
       isFollowUp: false,
       turnNumber,
     });
@@ -1437,6 +1730,8 @@ export async function runWatchLoop(options) {
           logsByNode,
           history: supInfo?.events || [],
           config,
+          globalConfig,
+          availableTools,
           isFollowUp: true,
           turnNumber,
         })
@@ -1900,6 +2195,122 @@ export async function runWatchLoop(options) {
         continue;
       }
 
+      if (action === 'invoke_tool') {
+        if (config.allowToolInvocation === false) {
+          throw new Error('当前监工配置已禁用按需调用插件');
+        }
+        const toolId = String(decision.toolId || '').trim();
+        if (!toolId) {
+          throw new Error('invoke_tool 动作缺少插件 ID (toolId)');
+        }
+        const cwd = decision.cwd || findDefaultCwd(snapshot, decision.nodeId);
+        const params =
+          decision.params && typeof decision.params === 'object' && !Array.isArray(decision.params)
+            ? decision.params
+            : {};
+        const reason = String(decision.reason || diagnosis || '').trim();
+        const globalAutoApprove = hasGlobalAutoApproveForTool(toolId, globalConfig);
+
+        const invokeRes = await client.invokeTool({
+          toolId,
+          cwd,
+          params,
+          ...(reason ? { reason } : {}),
+          ...(globalAutoApprove ? { autoApprove: true } : {}),
+        });
+
+        if (invokeRes?.status === 'approval_required') {
+          // Server already transitioned supervisor to escalated with pendingToolApproval;
+          // exit watch loop cleanly until user confirms or rejects in Web UI.
+          return 0;
+        }
+
+        const toolRun = invokeRes?.toolRun;
+        if (!toolRun?.id) {
+          throw new Error(`调用插件「${toolId}」未返回有效执行记录`);
+        }
+
+        const waitOutcome = await waitForToolRunSettled(client, toolRun.id);
+        if (waitOutcome.stopped) {
+          return 0;
+        }
+        if (waitOutcome.interruptedTriggers.length > 0) {
+          pendingSyntheticTriggers.push(...waitOutcome.interruptedTriggers);
+          await client.report({
+            status: 'watching',
+            activeNodeId: null,
+            summary: '收到新的人工指导，优先响应该指令',
+          });
+          continue;
+        }
+
+        const settled = waitOutcome.toolRun || toolRun;
+        const st = settled.state || {};
+        const ok = st.status === 'success' || st.status === 'ready';
+        const outputTail = String(st.output || '').trim().slice(-2500);
+        const toolName = settled.toolName || toolId;
+        const resultSummary = ok
+          ? `插件「${toolName}」执行成功`
+          : `插件「${toolName}」执行失败 (exit=${st.exitCode ?? 1})${st.error ? `：${st.error}` : ''}`;
+        const detailParts = [
+          `cwd: ${cwd}`,
+          ...(st.resolvedContext && Object.keys(st.resolvedContext).length > 0
+            ? [`context: ${JSON.stringify(st.resolvedContext)}`]
+            : []),
+          ...(st.externalUrl ? [`url: ${st.externalUrl}`] : []),
+          ...(outputTail ? [outputTail] : []),
+        ];
+
+        await client.report({
+          status: ok ? 'acting' : 'watching',
+          activeNodeId: null,
+          summary: resultSummary,
+          event: {
+            kind: 'result',
+            action: 'invoke_tool',
+            toolId,
+            toolName,
+            toolRunId: settled.id,
+            ...(st.externalUrl ? { externalUrl: st.externalUrl } : {}),
+            summary: resultSummary,
+            ...(detailParts.length > 0 ? { detail: detailParts.join('\n') } : {}),
+            ok,
+          },
+        });
+
+        if (ok && decision.nextStep) {
+          await executeNextStep(client, snapshot, decision.nextStep, actionIncludedNodeIds);
+          await client.report({
+            status: 'watching',
+            activeNodeId: decision.nextStep.nodeId || null,
+            summary: `插件「${toolName}」已完成并触发后续动作`,
+          });
+        } else {
+          pendingSyntheticTriggers.push({
+            id: `synth-tool-${Date.now()}`,
+            kind: 'tool_run:completed',
+            timestamp: new Date().toISOString(),
+            summary: ok
+              ? `插件「${toolName}」(${toolId}) 已成功完成，请判断是否还有后续步骤或可以验收完成`
+              : `插件「${toolName}」(${toolId}) 执行失败 (exit=${st.exitCode ?? 1})，请诊断处理`,
+            detail: {
+              toolId,
+              toolName,
+              toolRunId: settled.id,
+              cwd,
+              status: st.status || settled.status,
+              ok,
+              ...(st.exitCode !== undefined ? { exitCode: st.exitCode } : {}),
+              ...(st.error ? { error: st.error } : {}),
+              ...(st.externalUrl ? { externalUrl: st.externalUrl } : {}),
+              ...(st.resolvedContext ? { resolvedContext: st.resolvedContext } : {}),
+              ...(outputTail ? { outputTail } : {}),
+            },
+          });
+        }
+        continue;
+      }
+
       if (action === 'shell') {
         if (!config.allowShell) {
           throw new Error('当前轮次已禁用监工 Shell 权限');
@@ -1951,8 +2362,15 @@ export async function runWatchLoop(options) {
             timestamp: new Date().toISOString(),
             ...(decision.nodeId ? { nodeId: decision.nodeId } : {}),
             summary: shellRes.ok
-              ? `环境修复命令已完成，请继续推进流水线`
-              : `环境修复命令执行失败 (exit=${shellRes.exitCode ?? 1})，请重新诊断`,
+              ? `环境修复/检查命令已完成，请继续推进流水线`
+              : `环境修复/检查命令执行失败 (exit=${shellRes.exitCode ?? 1})，请重新诊断`,
+            detail: {
+              cwd,
+              command: cmd,
+              ok: shellRes.ok,
+              exitCode: shellRes.exitCode,
+              ...(outputSummary ? { outputTail: outputSummary } : {}),
+            },
           });
         }
         continue;
@@ -2002,6 +2420,18 @@ export function parseCliArgs(argv) {
   return { subcommand: sub || 'help', flags };
 }
 
+async function readStdinText() {
+  return new Promise((resolve, reject) => {
+    let data = '';
+    process.stdin.setEncoding('utf-8');
+    process.stdin.on('data', (chunk) => {
+      data += chunk;
+    });
+    process.stdin.on('end', () => resolve(data));
+    process.stdin.on('error', reject);
+  });
+}
+
 export async function main(argv) {
   const { subcommand, flags } = parseCliArgs(argv);
   if (subcommand === 'help' || subcommand === '--help' || subcommand === '-h') {
@@ -2009,8 +2439,42 @@ export async function main(argv) {
 
 Usage:
   supervisor-cli watch --server <url> --workflow <workflowId> --run <runId> [--ai-cmd <cmd>]
+  supervisor-cli config read-form [--schema]
+  supervisor-cli config write-form --stdin
+  supervisor-cli config get
 `);
     return 0;
+  }
+
+  if (subcommand === 'config') {
+    const action = argv[1] || 'get';
+    const configPath = getSupervisorConfigPath();
+    if (action === 'read-form') {
+      const includeSchema = Boolean(flags.schema);
+      console.log(JSON.stringify(readSupervisorConfigForm(configPath, includeSchema), null, 2));
+      return 0;
+    }
+    if (action === 'write-form') {
+      const rawText = flags.stdin ? await readStdinText() : typeof flags.json === 'string' ? flags.json : '';
+      let parsed = {};
+      if (rawText.trim()) {
+        try {
+          parsed = JSON.parse(rawText);
+        } catch (err) {
+          console.error(`Invalid JSON config payload: ${err instanceof Error ? err.message : String(err)}`);
+          return 1;
+        }
+      }
+      const saved = writeSupervisorConfigForm(parsed, configPath);
+      console.log(JSON.stringify({ ok: true, config: saved }, null, 2));
+      return 0;
+    }
+    if (action === 'get') {
+      console.log(JSON.stringify(loadSupervisorGlobalConfig(configPath), null, 2));
+      return 0;
+    }
+    console.error(`Unknown config action: ${action}`);
+    return 1;
   }
 
   if (subcommand === 'watch') {
