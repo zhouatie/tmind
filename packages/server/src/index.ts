@@ -983,6 +983,138 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     return spawned;
   };
 
+  const makeRunDocResolver = (workflowId: string, runId: string) => () => {
+    const latestRun = getOrLoadRun(workflowId, runId);
+    return latestRun ? getRunDoc(latestRun) : undefined;
+  };
+
+  const makeRunIncludedResolver = (
+    workflowId: string,
+    runId: string,
+    options: {
+      explicitIncluded?: string[];
+      callerSupervisorId?: string;
+    } = {}
+  ): (() => string[] | undefined) | undefined => {
+    if (options.callerSupervisorId) {
+      const supId = options.callerSupervisorId;
+      const base = options.explicitIncluded;
+      return () => {
+        const session = supervisors.getSession(workflowId, runId, supId);
+        const supScope = session?.scopeNodeIds;
+        if (!supScope || supScope.length === 0) {
+          return base;
+        }
+        const supCtx = session?.contextNodeIds || [];
+        return Array.from(new Set([...(base || []), ...supCtx, ...supScope]));
+      };
+    }
+    if (options.explicitIncluded !== undefined) {
+      return undefined;
+    }
+    return () => {
+      const latestRun = getOrLoadRun(workflowId, runId);
+      return latestRun?.includedNodeIds;
+    };
+  };
+
+  const collectAutoAddedNodes = (
+    doc: WorkflowDocument,
+    parentId: string,
+    addedNodes: readonly WorkflowNode[]
+  ): WorkflowNode[] => {
+    const byId = new Map(doc.nodes.map((n) => [n.id, n]));
+    return addedNodes.filter((node) => {
+      if (node.kind !== 'tool' || node.manualOnly) return false;
+      const seen = new Set<string>();
+      let cursor: WorkflowNode | undefined = node;
+      while (cursor && cursor.id !== parentId && !seen.has(cursor.id)) {
+        seen.add(cursor.id);
+        if (cursor.manualOnly) return false;
+        cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined;
+      }
+      return true;
+    });
+  };
+
+  const syncAddedNodesIntoRunIncluded = (
+    run: WorkflowRun,
+    parentId: string,
+    autoNodes: readonly WorkflowNode[]
+  ): boolean => {
+    if (!autoNodes.length || !run.includedNodeIds || run.includedNodeIds.length === 0) {
+      return false;
+    }
+    if (parentId !== 'root' && !run.includedNodeIds.includes(parentId)) {
+      return false;
+    }
+    const existing = new Set(run.includedNodeIds);
+    let changed = false;
+    for (const node of autoNodes) {
+      if (!existing.has(node.id)) {
+        existing.add(node.id);
+        changed = true;
+      }
+    }
+    if (changed) {
+      run.includedNodeIds = Array.from(existing);
+    }
+    return changed;
+  };
+
+  const syncAddedNodesWithActiveSupervisors = (
+    run: WorkflowRun,
+    updatedDoc: WorkflowDocument,
+    parentId: string,
+    autoNodes: readonly WorkflowNode[],
+    options: { autoRun?: boolean } = {}
+  ): void => {
+    if (!autoNodes.length) return;
+    const autoIds = autoNodes.map((n) => n.id);
+    const coveredSupervisorIds = supervisors.expandActiveScopesForNewNodes(
+      run.workflowId,
+      run.id,
+      updatedDoc,
+      parentId,
+      autoIds
+    );
+    if (coveredSupervisorIds.length === 0 || options.autoRun || parentId === 'root') {
+      return;
+    }
+    const parentState =
+      engine.getNodeState(run.workflowId, parentId, run.id) || run.states[parentId];
+    const parentAlreadyDone =
+      parentState?.status === 'success' || parentState?.status === 'ready';
+    if (!parentAlreadyDone) {
+      return;
+    }
+    const directNewNodes = autoNodes.filter((n) => n.parentId === parentId);
+    const entryNodes = directNewNodes.length > 0 ? directNewNodes : autoNodes;
+    const parentNode = updatedDoc.nodes.find((n) => n.id === parentId);
+    const parentTitle = parentState?.resolvedTitle || parentNode?.title || parentId;
+    const newTitles = entryNodes.map((n) => `「${n.title}」`).join('、');
+    const firstNode = entryNodes[0];
+    for (const supervisorId of coveredSupervisorIds) {
+      supervisors.enqueueTrigger(
+        run.workflowId,
+        run.id,
+        {
+          kind: 'node:added',
+          nodeId: firstNode.id,
+          nodeTitle: firstNode.title,
+          summary: `在已完成节点「${parentTitle}」后新增了待执行节点 ${newTitles}`,
+          detail: {
+            parentId,
+            parentTitle,
+            addedNodeIds: autoIds,
+            entryNodeIds: entryNodes.map((n) => n.id),
+          },
+        },
+        { supervisorId }
+      );
+    }
+  };
+
   const lastSupervisorObservedNodeStatus = new Map<string, string>();
   const clearSupervisorObservedStatuses = (workflowId: string, runId: string) => {
     const prefix = `${workflowId}:${runId}:`;
@@ -1020,7 +1152,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
               summary: `节点「${nodeTitle}」执行失败 (exit=${state.exitCode ?? 1})${state.error ? `：${state.error}` : ''}`,
               detail: { exitCode: state.exitCode, error: state.error },
             });
-          } else if (state.status === 'waiting') {
+          } else if (state.status === 'waiting' && state.waitingReason !== 'issues') {
             supervisors.enqueueTrigger(state.workflowId, state.runId, {
               kind: 'node:waiting',
               nodeId: state.nodeId,
@@ -2807,6 +2939,8 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           ...(run.includedNodeIds ? { includedNodeIds: run.includedNodeIds } : {}),
           fromNodeId: body.fromNodeId,
           keepDaemons: true,
+          resolveDoc: makeRunDocResolver(doc.id, run.id),
+          resolveIncludedNodeIds: makeRunIncludedResolver(doc.id, run.id),
         })
         .catch(() => {});
     }
@@ -2961,15 +3095,20 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     };
 
     run.snapshot!.nodes = [...run.snapshot!.nodes, newNode];
+    const updatedDoc = getRunDoc(run)!;
+    const autoNodes = collectAutoAddedNodes(updatedDoc, parent.id, [newNode]);
+    syncAddedNodesIntoRunIncluded(run, parent.id, autoNodes);
     const saved = runs.save(run);
     run.updatedAt = saved.updatedAt;
     broadcast({
       type: 'run:updated',
       payload: { workflowId, run: toRunSummary(run), snapshotUpdated: true },
     });
+    syncAddedNodesWithActiveSupervisors(run, updatedDoc, parent.id, autoNodes, {
+      autoRun: body.autoRun === true,
+    });
 
     if (body.autoRun === true) {
-      const updatedDoc = getRunDoc(run)!;
       void engine
         .runNode(updatedDoc, newNode.id, {
           runId: run.id,
@@ -3344,12 +3483,16 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     }
 
     run.snapshot!.nodes = nodes;
+    const updatedDoc = getRunDoc(run)!;
+    const autoNodes = collectAutoAddedNodes(updatedDoc, parent.id, pastedNodes);
+    syncAddedNodesIntoRunIncluded(run, parent.id, autoNodes);
     const saved = runs.save(run);
     run.updatedAt = saved.updatedAt;
     broadcast({
       type: 'run:updated',
       payload: { workflowId, run: toRunSummary(run), snapshotUpdated: true },
     });
+    syncAddedNodesWithActiveSupervisors(run, updatedDoc, parent.id, autoNodes);
     return c.json({ run, pastedRootIds, pastedNodes }, 201);
   });
 
@@ -3745,6 +3888,10 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         ...(effectiveIncluded ? { includedNodeIds: effectiveIncluded } : {}),
         ...(reuseCompletedNodeIds?.length ? { reuseCompletedNodeIds } : {}),
         keepDaemons: true,
+        resolveDoc: makeRunDocResolver(workflowId, run.id),
+        resolveIncludedNodeIds: makeRunIncludedResolver(workflowId, run.id, {
+          explicitIncluded: normalizedIncluded,
+        }),
       })
       .catch(() => {});
 
@@ -3935,6 +4082,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           ...(scopedIncluded ? { includedNodeIds: scopedIncluded } : {}),
           paramOverridesByNode: mergedOverridesByNode,
           keepDaemons: true,
+          resolveDoc: makeRunDocResolver(workflowId, run.id),
+          resolveIncludedNodeIds: makeRunIncludedResolver(workflowId, run.id, {
+            explicitIncluded,
+            ...(isCallerActiveSupervisor ? { callerSupervisorId } : {}),
+          }),
         })
         .catch(() => {});
     } else {
@@ -4044,6 +4196,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         ...(scopedIncluded ? { includedNodeIds: scopedIncluded } : {}),
         paramOverridesByNode: run.paramOverridesByNode,
         keepDaemons: true,
+        resolveDoc: makeRunDocResolver(workflowId, run.id),
+        resolveIncludedNodeIds: makeRunIncludedResolver(workflowId, run.id, {
+          explicitIncluded,
+          ...(isCallerActiveSupervisor ? { callerSupervisorId } : {}),
+        }),
       })
       .catch(() => {});
     return c.json({ ok: true, ...(startedSupervisor ? { supervisor: startedSupervisor } : {}) });
@@ -4167,6 +4324,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         continueOnSuccess,
         keepDaemons: true,
         ...(targetTreeNode ? { targetTreeNode } : {}),
+        resolveDoc: makeRunDocResolver(workflowId, run.id),
+        resolveIncludedNodeIds: makeRunIncludedResolver(workflowId, run.id, {
+          explicitIncluded,
+          ...(isCallerActiveSupervisor ? { callerSupervisorId } : {}),
+        }),
       })
       .then((outcome) => {
         if (
@@ -4262,7 +4424,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           }
         | undefined;
       const treeFile =
-        st?.treeViewFile || st?.resolvedContext?.treeViewFile || resolvedContext.treeViewFile;
+        st?.treeViewFile ||
+        st?.resolvedContext?.treeViewFile ||
+        (manifest?.treeViewFile ? resolvedContext.treeViewFile : undefined);
       if (treeFile) {
         const readRes = readTreeViewFile(treeFile);
         if (readRes.exists && readRes.tree) {

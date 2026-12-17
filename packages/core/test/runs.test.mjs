@@ -1032,3 +1032,211 @@ test('running node writing TMIND_CONTEXT_FILE mid-execution emits live externalU
     assert.equal(run.states.n_task.externalUrl, 'https://app.t3.codes/threads/env/live-99');
   });
 });
+
+test('treeView failures on exit 0 pause node with waitingReason=issues, block downstream, and allow manual continue', async () => {
+  await withTempHome(async (tmpDir) => {
+    const registry = new ToolRegistry(tmpDir);
+    const treePath = path.join(tmpDir, 'cases.tree.json');
+    const deployLog = path.join(tmpDir, 'deploy.log');
+    const runnerScript = path.join(tmpDir, 'run-tree-test.mjs');
+
+    fs.writeFileSync(
+      runnerScript,
+      `import fs from 'node:fs';
+const treePath = ${JSON.stringify(treePath)};
+fs.writeFileSync(treePath, JSON.stringify({
+  version: 1,
+  title: 'Suite',
+  root: {
+    id: 'root',
+    title: 'Suite',
+    children: [
+      { id: 'c1', title: 'Case 1', status: 'passed', enabled: true },
+      { id: 'c2', title: 'Case 2', status: 'failed', error: 'Assertion failed', enabled: true },
+    ],
+  },
+}, null, 2), 'utf-8');
+if (process.env.TMIND_CONTEXT_FILE) {
+  fs.writeFileSync(process.env.TMIND_CONTEXT_FILE, JSON.stringify({ treeViewFile: treePath }), 'utf-8');
+}
+console.log(JSON.stringify({ ok: true, treeViewFile: treePath }));
+`,
+      'utf-8'
+    );
+
+    registry.installManifest({
+      id: 'tree-test-runner',
+      name: 'Tree Test Runner',
+      category: 'Test',
+      mode: 'oneshot',
+      treeViewFile: '{{output.context.treeViewFile || output.json.treeViewFile}}',
+      provides: {
+        treeViewFile: '{{output.context.treeViewFile || output.json.treeViewFile}}',
+      },
+      command: `node ${JSON.stringify(runnerScript)}`,
+    });
+    const deployScript = path.join(tmpDir, 'deploy-step.mjs');
+    fs.writeFileSync(
+      deployScript,
+      `import fs from 'node:fs';\nfs.appendFileSync(${JSON.stringify(deployLog)}, 'deployed\\n');\n`,
+      'utf-8'
+    );
+    registry.installManifest({
+      id: 'deploy-step',
+      name: 'Deploy Step',
+      category: 'Deploy',
+      mode: 'oneshot',
+      command: `node ${JSON.stringify(deployScript)}`,
+    });
+
+    const doc = {
+      version: 1,
+      id: 'wf_tree_issues_gate',
+      name: 'Tree Issues Gate',
+      updatedAt: new Date().toISOString(),
+      nodes: [
+        {
+          id: 'root',
+          parentId: null,
+          kind: 'root',
+          title: 'Tree Issues Gate',
+          params: {},
+          createdAt: new Date().toISOString(),
+        },
+        {
+          id: 'n_test',
+          parentId: 'root',
+          kind: 'tool',
+          toolId: 'tree-test-runner',
+          title: 'E2E Test',
+          params: {},
+          createdAt: new Date().toISOString(),
+        },
+        {
+          id: 'n_deploy',
+          parentId: 'n_test',
+          kind: 'tool',
+          toolId: 'deploy-step',
+          title: 'Deploy',
+          params: {},
+          createdAt: new Date().toISOString(),
+        },
+      ],
+    };
+
+    const engine = new ExecutionEngine(registry);
+    const issueEvents = [];
+    engine.on('node:issues', (ev) => issueEvents.push(ev));
+
+    const first = await engine.runWorkflow(doc, { runId: 'run_tree_gate_1', keepDaemons: true });
+    assert.equal(first.paused, true);
+    assert.equal(first.status, 'waiting');
+    assert.equal(first.states.n_test.status, 'waiting');
+    assert.equal(first.states.n_test.waitingReason, 'issues');
+    assert.equal(first.states.n_deploy, undefined, 'Downstream deploy must NOT execute while test has failed cases');
+    assert.equal(fs.existsSync(deployLog), false, 'Deploy side effect must not occur when test has issues');
+    assert.equal(issueEvents.length, 1);
+    assert.equal(issueEvents[0].stats.failed, 1);
+
+    // Human override via continueFromNode should still be able to proceed downstream
+    const continued = await engine.continueFromNode(doc, 'n_test', {
+      runId: 'run_tree_gate_1',
+      keepDaemons: true,
+    });
+    assert.equal(continued.status, 'success');
+    assert.equal(continued.states.n_test.status, 'success');
+    assert.equal(continued.states.n_test.waitingReason, undefined);
+    assert.equal(continued.states.n_deploy.status, 'success');
+    assert.equal(fs.readFileSync(deployLog, 'utf-8').trim(), 'deployed');
+  });
+});
+
+test('runWorkflow with resolveDoc dynamically picks up tail nodes appended while parent is still running', async () => {
+  await withTempHome(async (tmpDir) => {
+    const registry = new ToolRegistry(tmpDir);
+    const parentStartedFlag = path.join(tmpDir, 'parent-started.flag');
+
+    const slowParentScript = path.join(tmpDir, 'slow-parent.mjs');
+    fs.writeFileSync(
+      slowParentScript,
+      `import fs from 'node:fs';\nfs.writeFileSync(${JSON.stringify(parentStartedFlag)}, '1');\nsetTimeout(() => console.log('parent-done'), 260);\n`,
+      'utf-8'
+    );
+    registry.installManifest({
+      id: 'slow-parent',
+      name: 'Slow Parent',
+      category: 'Test',
+      mode: 'oneshot',
+      command: `node ${JSON.stringify(slowParentScript)}`,
+    });
+    registry.installManifest({
+      id: 'tail-child',
+      name: 'Tail Child',
+      category: 'Test',
+      mode: 'oneshot',
+      command: 'printf "tail-ran"',
+    });
+
+    let liveDoc = {
+      version: 1,
+      id: 'wf_dyn_tail',
+      name: 'Dynamic Tail',
+      updatedAt: new Date().toISOString(),
+      nodes: [
+        {
+          id: 'root',
+          parentId: null,
+          kind: 'root',
+          title: 'Dynamic Tail',
+          params: {},
+          createdAt: new Date().toISOString(),
+        },
+        {
+          id: 'n_parent',
+          parentId: 'root',
+          kind: 'tool',
+          toolId: 'slow-parent',
+          title: 'Slow Parent',
+          params: {},
+          createdAt: new Date().toISOString(),
+        },
+      ],
+    };
+
+    const engine = new ExecutionEngine(registry);
+    const runPromise = engine.runWorkflow(liveDoc, {
+      runId: 'run_dyn_1',
+      keepDaemons: true,
+      resolveDoc: () => liveDoc,
+    });
+
+    // Wait until parent is running, then replace liveDoc.nodes with a new array containing a new tail child
+    const deadline = Date.now() + 5000;
+    while (!fs.existsSync(parentStartedFlag) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.ok(fs.existsSync(parentStartedFlag), 'Parent node should have started');
+
+    liveDoc = {
+      ...liveDoc,
+      nodes: [
+        ...liveDoc.nodes,
+        {
+          id: 'n_tail',
+          parentId: 'n_parent',
+          kind: 'tool',
+          toolId: 'tail-child',
+          title: 'Dynamic Tail Child',
+          params: {},
+          createdAt: new Date().toISOString(),
+        },
+      ],
+    };
+
+    const result = await runPromise;
+    assert.equal(result.status, 'success');
+    assert.equal(result.states.n_parent?.status, 'success');
+    assert.equal(result.states.n_tail?.status, 'success');
+    assert.match(result.states.n_tail?.output || '', /tail-ran/);
+  });
+});

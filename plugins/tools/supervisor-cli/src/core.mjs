@@ -812,13 +812,15 @@ ${upstreamContextLines ? `## 上游祖先上下文（可用于诊断与按需 fo
 ${historyText ? `## 历史监工轨迹\n${historyText}` : ''}
 
 ## 决策准则（极其重要）
-1. **代码/业务 Bug 闭环**：如果测试/构建/校验节点失败、卡死，或完成后 treeView 中存在 failed/blocked 用例，先分析根因：
+1. **代码/业务 Bug 闭环**：如果测试/构建/校验节点失败、卡死，或进入 \`waiting(issues)\` / 完成后 \`treeView\` 中存在 \`failed\` 或 \`blocked\` 用例，**严禁调用 \`continue_node\` 跳过失败用例强行推进下游**（除非收到明确的 \`user_guidance\` 人工放行指令），应先分析根因：
    - 若上游存在 \`followUp=READY\` 的编码/对话会话节点，优先使用 \`follow_up\` 向该节点发送**完整、结构化、可直接动手的修复指令**（包含失败用例名、报错栈、相关截图/报告路径、复现方式），设 \`完成后继续下游: false\`、\`等待完成: true\`，并在后续步骤中指定修复完成后要重新执行的节点（例如 \`后续动作: run_node\`、\`后续节点: <测试节点ID>\`、\`后续级联: true\`）。
    - 如果报错源于上游 \`daemon\` 服务崩溃或未就绪，先重启该 daemon 节点或修复代码后再重启服务并重跑测试。
 2. **卡死处理**：若节点触发 \`node:stalled\`，先看日志判断是慢速正常推进（用 \`wait\`）还是真正挂死（用 \`stop_node\`，必要时配合后续动作或在下一轮修复重跑）。
 3. **轻量环境自愈**：仅当确认是环境类卡点（如端口占用、锁文件残留、缺失本地依赖、临时进程卡住）且允许 shell 时，用 \`shell\` 执行简短安全的修复命令，并用后续步骤重跑受影响节点。不要用 shell 直接越权篡改业务代码（业务代码优先交给支持 \`followUp\` 的开发节点）。
 4. **人工闸门尊重**：若节点标有 \`HUMAN_GATE_ONLY=true\` 且处于 \`waiting\`，严禁调用 \`continue_node\` 自动放行，请使用 \`escalate\` 请人工确认。
-5. **等待中的会话节点**：如果普通 \`waiting\` 节点（非 \`HUMAN_GATE_ONLY\`）卡在等待推进，且上游已有明确目标/任务未完成，可用 \`continue_node\` 推进或 \`follow_up\` 追加明确指示。
+5. **等待中的会话节点与新增节点推进**：
+   - 如果普通 \`waiting\` 节点（非 \`HUMAN_GATE_ONLY\` 且非 \`waiting(issues)\`）卡在等待推进，且上游已有明确目标/任务未完成，可用 \`continue_node\` 推进或 \`follow_up\` 追加明确指示。
+   - 如果触发 \`node:added\`（在已完成节点后动态新增了待执行节点，且该节点处于 \`idle\`），且当前无未解决的失败/阻塞项，使用 \`run_node\`（\`级联下游: true\`）启动新增节点推进流水线。
 6. **目标达成**：如果所有必要节点均 \`success\` 或 \`ready\`，且无失败/阻塞用例，且满足 Goal，返回 \`complete\`。
 7. **无法自动解决**：遇到需要人工凭证/权限、需求歧义、或连续无进展时，返回 \`escalate\` 并在 \`### 结论\` 中给出清晰排查结论与建议动作。
 
@@ -1100,6 +1102,13 @@ async function executeNextStep(client, snapshot, nextStep, scopeNodeIds) {
     const nodeMeta = (snapshot.nodes || []).find((n) => n.id === nextStep.nodeId);
     if (nodeMeta?.allowSupervisorContinue === false) {
       throw new Error(`节点「${targetTitle}」为人工安全闸门，禁止自动放行`);
+    }
+    const nextStepHasIssues =
+      nodeMeta?.waitingReason === 'issues' ||
+      (nodeMeta?.treeViewSummary?.stats?.failed || 0) > 0 ||
+      (nodeMeta?.treeViewSummary?.stats?.blocked || 0) > 0;
+    if (nextStepHasIssues) {
+      throw new Error(`节点「${targetTitle}」存在失败或阻塞用例，禁止直接跳过测试放行下游`);
     }
     await client.report({
       status: 'acting',
@@ -1790,6 +1799,28 @@ export async function runWatchLoop(options) {
         const targetTitle = findNodeTitle(snapshot, nodeId);
         if (targetNode?.allowSupervisorContinue === false) {
           const reason = `节点「${targetTitle}」标记为人工安全闸门，需要人工确认后再继续`;
+          await client.report({
+            status: 'escalated',
+            activeNodeId: nodeId,
+            summary: reason,
+            escalationReason: reason,
+            event: {
+              kind: 'escalate',
+              action: 'escalate',
+              nodeId,
+              nodeTitle: targetTitle,
+              summary: reason,
+              ok: false,
+            },
+          });
+          return 0;
+        }
+        const targetHasTreeIssues =
+          targetNode?.waitingReason === 'issues' ||
+          (targetNode?.treeViewSummary?.stats?.failed || 0) > 0 ||
+          (targetNode?.treeViewSummary?.stats?.blocked || 0) > 0;
+        if (targetHasTreeIssues && !hasUserGuidance) {
+          const reason = `节点「${targetTitle}」存在失败或阻塞用例，已拦截自动跳过放行，请先修复重跑或由人工确认放行`;
           await client.report({
             status: 'escalated',
             activeNodeId: nodeId,

@@ -425,3 +425,32 @@ test('resolveDecisionNodeIds falls back to unique node title match without misro
   );
   assert.equal(ambiguous.nodeId, '构建');
 });
+
+test('buildDecisionPrompt includes waiting(issues) and node:added decision rules', () => {
+  const prompt = buildDecisionPrompt({
+    snapshot: {
+      workflow: { id: 'wf_1', name: '发布流水线' },
+      run: { id: 'run_1', name: 'R1', status: 'waiting', supervisor: { interventions: 0 } },
+      nodes: [
+        { id: 'root', parentId: null, kind: 'root', title: 'Root', status: 'success' },
+        {
+          id: 'n_test',
+          parentId: 'root',
+          kind: 'tool',
+          title: 'Mara 自动化测试',
+          toolId: 'mara-e2e',
+          status: 'waiting',
+          waitingReason: 'issues',
+          treeViewSummary: { stats: { passed: 2, failed: 1, blocked: 0, running: 0, pending: 0 }, failedItems: [] },
+        },
+      ],
+    },
+    triggers: [{ kind: 'node:issues', nodeId: 'n_test', summary: '存在失败用例' }],
+    logsByNode: {},
+    history: [],
+    config: { goal: '', maxInterventions: 5, maxNodeRetries: 3, allowShell: true },
+  });
+  assert.match(prompt, /status=waiting\(issues\)/);
+  assert.match(prompt, /严禁调用 `continue_node` 跳过失败用例/);
+  assert.match(prompt, /node:added/);
+});

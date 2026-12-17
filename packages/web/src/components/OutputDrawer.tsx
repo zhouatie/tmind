@@ -137,7 +137,12 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
   }, [runtime?.output]);
 
   useEffect(() => {
-    if (status === 'waiting' && runtime?.waitingReason !== 'pause' && showComposer) {
+    if (
+      status === 'waiting' &&
+      runtime?.waitingReason !== 'pause' &&
+      runtime?.waitingReason !== 'issues' &&
+      showComposer
+    ) {
       inputRef.current?.focus();
     }
   }, [status, runtime?.waitingReason, showComposer]);
@@ -481,7 +486,13 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
           )}
           <button type="button" className="primary-btn" onClick={onContinue}>
             <Icon name="continue" color="#FFFFFF" />
-            <span>{hasChildren ? '继续下游' : '标记完成'}</span>
+            <span>
+              {hasChildren
+                ? runtime?.waitingReason === 'issues'
+                  ? '跳过异常并继续下游'
+                  : '继续下游'
+                : '标记完成'}
+            </span>
           </button>
         </div>
       )}

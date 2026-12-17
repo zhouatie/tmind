@@ -278,9 +278,26 @@ export class SupervisorManager {
     );
     if (entries.length === 0) return;
 
+    this.addNodesToEntriesScope(workflowId, runId, entries, nodeIds);
+  }
+
+  private addNodesToEntriesScope(
+    workflowId: string,
+    runId: string,
+    entries: readonly ActiveSupervisorEntry[],
+    nodeIds: readonly string[]
+  ): string[] {
+    if (!nodeIds.length || entries.length === 0) return [];
     const run = this.deps.getRun(workflowId, runId);
+    const affectedIds: string[] = [];
+    let timeoutsDirty = false;
+
     for (const entry of entries) {
-      if (!entry.scopeNodeIds || entry.scopeNodeIds.size === 0) continue;
+      if (!entry.scopeNodeIds || entry.scopeNodeIds.size === 0) {
+        // Global / unscoped active supervisor already covers all nodes
+        affectedIds.push(entry.supervisorId);
+        continue;
+      }
       let changed = false;
       for (const nid of nodeIds) {
         if (nid && !entry.scopeNodeIds.has(nid)) {
@@ -288,7 +305,9 @@ export class SupervisorManager {
           changed = true;
         }
       }
+      affectedIds.push(entry.supervisorId);
       if (!changed || !run) continue;
+      timeoutsDirty = true;
       const session = this.getSession(workflowId, runId, entry.supervisorId);
       if (!session) continue;
       const nextScope = Array.from(entry.scopeNodeIds);
@@ -314,6 +333,58 @@ export class SupervisorManager {
         updatedAt: new Date().toISOString(),
       });
     }
+
+    if (timeoutsDirty) {
+      this.syncRunTimeouts(workflowId, runId);
+    }
+    return affectedIds;
+  }
+
+  /**
+   * Expands the monitored scope of active supervisors covering `parentId` so
+   * newly appended/pasted non-manual nodes in a live run are automatically
+   * visible to and tracked by the owning supervisor(s).
+   */
+  expandActiveScopesForNewNodes(
+    workflowId: string,
+    runId: string,
+    doc: WorkflowDocument,
+    parentId: string,
+    newNodeIds: readonly string[]
+  ): string[] {
+    if (!newNodeIds.length) return [];
+    const activeEntries = this.getActiveEntriesForRun(workflowId, runId);
+    if (activeEntries.length === 0) return [];
+
+    let owners: ActiveSupervisorEntry[] = [];
+    if (parentId === 'root') {
+      owners = activeEntries.filter(
+        (e) =>
+          e.anchorNodeId === 'root' ||
+          !e.scopeNodeIds ||
+          e.scopeNodeIds.size === 0
+      );
+    } else {
+      owners = this.resolveOwnersForNode(workflowId, runId, parentId);
+      if (owners.length === 0) {
+        // Fallback: walk up from parentId to find nearest active anchor
+        const byId = new Map(doc.nodes.map((n) => [n.id, n]));
+        const seen = new Set<string>();
+        let cursor = byId.get(parentId);
+        while (cursor && !seen.has(cursor.id)) {
+          seen.add(cursor.id);
+          const matched = activeEntries.filter((e) => e.anchorNodeId === cursor!.id);
+          if (matched.length > 0) {
+            owners = matched;
+            break;
+          }
+          cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined;
+        }
+      }
+    }
+
+    if (owners.length === 0) return [];
+    return this.addNodesToEntriesScope(workflowId, runId, owners, newNodeIds);
   }
 
   /**

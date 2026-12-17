@@ -538,6 +538,10 @@ button {
   border-color: rgba(0, 113, 227, 0.36);
 }
 
+.mind-node.is-waiting-issues {
+  border-color: rgba(215, 0, 21, 0.36);
+}
+
 .mind-node.is-selected {
   background: var(--bg-canvas);
   border-color: var(--accent);
@@ -901,6 +905,11 @@ button {
 .status-dot.waiting {
   background: var(--bg-canvas);
   border: 1.5px solid var(--accent);
+}
+
+.status-dot.issues {
+  background: var(--bg-canvas);
+  border: 1.5px solid var(--danger);
 }
 
 .status-dot.ready,

@@ -57,6 +57,8 @@ export interface FollowUpNodeOptions {
   continueOnSuccess?: boolean;
   keepDaemons?: boolean;
   targetTreeNode?: TreeFollowUpTarget;
+  resolveDoc?: () => WorkflowDocument | undefined;
+  resolveIncludedNodeIds?: () => string[] | undefined;
 }
 
 export interface RunWorkflowOptions {
@@ -68,6 +70,8 @@ export interface RunWorkflowOptions {
   reuseCompletedNodeIds?: string[];
   paramOverridesByNode?: Record<string, Record<string, unknown>>;
   keepDaemons?: boolean;
+  resolveDoc?: () => WorkflowDocument | undefined;
+  resolveIncludedNodeIds?: () => string[] | undefined;
 }
 
 export interface ContinueNodeOptions {
@@ -77,6 +81,8 @@ export interface ContinueNodeOptions {
   includedNodeIds?: string[];
   paramOverridesByNode?: Record<string, Record<string, unknown>>;
   keepDaemons?: boolean;
+  resolveDoc?: () => WorkflowDocument | undefined;
+  resolveIncludedNodeIds?: () => string[] | undefined;
 }
 
 export interface CleanupNodesOptions {
@@ -1106,20 +1112,26 @@ export class ExecutionEngine extends EventEmitter {
         return pausedState;
       }
       if (options.continueOnSuccess !== false) {
+        const latestDoc = options.resolveDoc?.() ?? doc;
+        const dynamicIncluded = options.resolveIncludedNodeIds?.();
+        const effectiveIncluded =
+          dynamicIncluded !== undefined ? dynamicIncluded : options.includedNodeIds;
         const normalizedIncluded =
-          options.includedNodeIds !== undefined
-            ? normalizeIncludedNodeIds(doc, options.includedNodeIds)
+          effectiveIncluded !== undefined
+            ? normalizeIncludedNodeIds(latestDoc, effectiveIncluded)
             : undefined;
         const includedSet = normalizedIncluded ? new Set(normalizedIncluded) : undefined;
-        const children = doc.nodes.filter((n) => n.parentId === node.id);
+        const children = latestDoc.nodes.filter((n) => n.parentId === node.id);
         if (children.length > 0) {
-          await this.runChildren(doc, node.id, {
+          await this.runChildren(latestDoc, node.id, {
             runId,
             inputs: effectiveInputs,
             baseContext: options.baseContext,
             paramOverridesByNode: options.paramOverridesByNode,
             includedSet,
             keepDaemons: options.keepDaemons ?? true,
+            resolveDoc: options.resolveDoc,
+            resolveIncludedNodeIds: options.resolveIncludedNodeIds,
           });
         }
       }
@@ -1619,15 +1631,17 @@ export class ExecutionEngine extends EventEmitter {
             this.captureEarlyContext(nodeMeta, state);
           }
         }
-        this.emitState({ ...state });
         this.settleTreeViewIfIdle(
           state.treeViewFile,
           state.resolvedContext?.treeViewFile,
           baseContext.treeViewFile
         );
+        let detectedTreeIssues: NodeIssuesEvent['stats'] | undefined;
         if (state.status === 'success') {
           const resolvedTreeFile =
-            state.treeViewFile || state.resolvedContext?.treeViewFile || baseContext.treeViewFile;
+            state.treeViewFile ||
+            state.resolvedContext?.treeViewFile ||
+            (manifest.treeViewFile ? baseContext.treeViewFile : undefined);
           if (resolvedTreeFile) {
             try {
               const treeRead = readTreeViewFile(resolvedTreeFile);
@@ -1636,20 +1650,26 @@ export class ExecutionEngine extends EventEmitter {
                 treeRead.stats &&
                 (treeRead.stats.failed > 0 || treeRead.stats.blocked > 0)
               ) {
-                const issuesEvent: NodeIssuesEvent = {
-                  workflowId: doc.id,
-                  ...(publicRunId ? { runId: publicRunId } : {}),
-                  nodeId: node.id,
-                  issueType: 'tree_failures',
-                  stats: treeRead.stats,
-                  state: { ...state },
-                };
-                this.emit('node:issues', issuesEvent);
+                detectedTreeIssues = treeRead.stats;
+                state.status = 'waiting';
+                state.waitingReason = 'issues';
               }
             } catch {
               // ignore unreadable tree file
             }
           }
+        }
+        this.emitState({ ...state });
+        if (detectedTreeIssues) {
+          const issuesEvent: NodeIssuesEvent = {
+            workflowId: doc.id,
+            ...(publicRunId ? { runId: publicRunId } : {}),
+            nodeId: node.id,
+            issueType: 'tree_failures',
+            stats: detectedTreeIssues,
+            state: { ...state },
+          };
+          this.emit('node:issues', issuesEvent);
         }
         settle({ ...state });
       });
@@ -1668,18 +1688,34 @@ export class ExecutionEngine extends EventEmitter {
       reuseCompletedSet?: ReadonlySet<string>;
       executedNodeIds?: Set<string>;
       keepDaemons?: boolean;
+      resolveDoc?: () => WorkflowDocument | undefined;
+      resolveIncludedNodeIds?: () => string[] | undefined;
     }
   ): Promise<{ allOk: boolean; paused: boolean }> {
     let allOk = true;
     let paused = false;
 
+    const getLatestDoc = () => options.resolveDoc?.() ?? doc;
+    const getLatestIncludedSet = (latestDoc: WorkflowDocument): ReadonlySet<string> | undefined => {
+      if (options.resolveIncludedNodeIds) {
+        const dynamicIncluded = options.resolveIncludedNodeIds();
+        if (dynamicIncluded !== undefined) {
+          const normalized = normalizeIncludedNodeIds(latestDoc, dynamicIncluded);
+          return normalized ? new Set(normalized) : undefined;
+        }
+      }
+      return options.includedSet;
+    };
+
     const runSubtree = async (currParentId: string): Promise<void> => {
-      const children = doc.nodes.filter((n) => {
+      const latestDoc = getLatestDoc();
+      const latestIncludedSet = getLatestIncludedSet(latestDoc);
+      const children = latestDoc.nodes.filter((n) => {
         if (n.parentId !== currParentId || n.kind !== 'tool') {
           return false;
         }
-        if (options.includedSet) {
-          return options.includedSet.has(n.id);
+        if (latestIncludedSet) {
+          return latestIncludedSet.has(n.id);
         }
         return !n.manualOnly;
       });
@@ -1690,7 +1726,7 @@ export class ExecutionEngine extends EventEmitter {
       // Sibling nodes execute in parallel
       await Promise.all(
         children.map(async (child) => {
-          const existing = this.getNodeState(doc.id, child.id, options.runId);
+          const existing = this.getNodeState(latestDoc.id, child.id, options.runId);
           const alreadyCompleted =
             existing?.status === 'success' || existing?.status === 'ready';
           if (
@@ -1703,21 +1739,24 @@ export class ExecutionEngine extends EventEmitter {
           }
 
           options.executedNodeIds?.add(child.id);
-          const outcome = await this.runNode(doc, child.id, {
+          const docForRun = getLatestDoc();
+          const outcome = await this.runNode(docForRun, child.id, {
             runId: options.runId,
             inputs: options.inputs,
             baseContext: options.baseContext,
             paramOverrides: options.paramOverridesByNode?.[child.id],
           });
 
-          const latest = this.getNodeState(doc.id, child.id, options.runId) || outcome;
+          const latest = this.getNodeState(docForRun.id, child.id, options.runId) || outcome;
+          const refreshedChild =
+            getLatestDoc().nodes.find((n) => n.id === child.id) ?? child;
 
           if (latest.status === 'waiting') {
             paused = true;
             return;
           }
 
-          if ((latest.status === 'success' || latest.status === 'ready') && child.pauseAfter) {
+          if ((latest.status === 'success' || latest.status === 'ready') && refreshedChild.pauseAfter) {
             const pausedState: NodeRuntimeState = {
               ...latest,
               status: 'waiting',
@@ -1748,11 +1787,14 @@ export class ExecutionEngine extends EventEmitter {
   ): Promise<RunWorkflowResult> {
     const runId = normalizeRunId(options.runId);
     const publicRunId = runId === DEFAULT_RUN_ID ? undefined : runId;
-    const effectiveInputs = resolveWorkflowInputs(doc, options.inputs);
+    const initialDoc = options.resolveDoc?.() ?? doc;
+    const effectiveInputs = resolveWorkflowInputs(initialDoc, options.inputs);
     const startId = options.fromNodeId || 'root';
+    const initialRawIncluded =
+      options.resolveIncludedNodeIds?.() ?? options.includedNodeIds;
     const normalizedIncluded =
-      options.includedNodeIds !== undefined
-        ? normalizeIncludedNodeIds(doc, options.includedNodeIds)
+      initialRawIncluded !== undefined
+        ? normalizeIncludedNodeIds(initialDoc, initialRawIncluded)
         : undefined;
     const includedSet = normalizedIncluded ? new Set(normalizedIncluded) : undefined;
     const reuseCompletedSet =
@@ -1762,21 +1804,19 @@ export class ExecutionEngine extends EventEmitter {
     let allOk = true;
     let paused = false;
     const executedNodeIds = new Set<string>();
-    const effectiveScopeNodeIds =
-      normalizedIncluded ?? resolveDefaultAutoExecutionScope(doc, startId);
 
-    const startNode = doc.nodes.find((n) => n.id === startId);
+    const startNode = initialDoc.nodes.find((n) => n.id === startId);
     if (!startNode) {
       throw new Error(`Start node not found: ${startId}`);
     }
 
     if (startNode.kind === 'tool') {
-      const existing = this.getNodeState(doc.id, startNode.id, runId);
+      const existing = this.getNodeState(initialDoc.id, startNode.id, runId);
       if (
         reuseCompletedSet?.has(startNode.id) &&
         (existing?.status === 'success' || existing?.status === 'ready')
       ) {
-        const sub = await this.runChildren(doc, startNode.id, {
+        const sub = await this.runChildren(initialDoc, startNode.id, {
           runId,
           inputs: effectiveInputs,
           baseContext: options.baseContext,
@@ -1785,23 +1825,28 @@ export class ExecutionEngine extends EventEmitter {
           reuseCompletedSet,
           executedNodeIds,
           keepDaemons: options.keepDaemons,
+          resolveDoc: options.resolveDoc,
+          resolveIncludedNodeIds: options.resolveIncludedNodeIds,
         });
         allOk = allOk && sub.allOk;
         paused = paused || sub.paused;
       } else {
         executedNodeIds.add(startNode.id);
-        const outcome = await this.runNode(doc, startNode.id, {
+        const outcome = await this.runNode(initialDoc, startNode.id, {
           runId,
           inputs: effectiveInputs,
           baseContext: options.baseContext,
           paramOverrides: options.paramOverridesByNode?.[startNode.id],
         });
-        const latest = this.getNodeState(doc.id, startNode.id, runId) || outcome;
+        const latest = this.getNodeState(initialDoc.id, startNode.id, runId) || outcome;
+        const refreshedStartNode =
+          (options.resolveDoc?.() ?? initialDoc).nodes.find((n) => n.id === startNode.id) ??
+          startNode;
         if (latest.status === 'waiting') {
           paused = true;
         } else if (
           (latest.status === 'success' || latest.status === 'ready') &&
-          startNode.pauseAfter
+          refreshedStartNode.pauseAfter
         ) {
           this.emitState({
             ...latest,
@@ -1810,7 +1855,7 @@ export class ExecutionEngine extends EventEmitter {
           });
           paused = true;
         } else if (latest.status === 'success' || latest.status === 'ready') {
-          const sub = await this.runChildren(doc, startNode.id, {
+          const sub = await this.runChildren(initialDoc, startNode.id, {
             runId,
             inputs: effectiveInputs,
             baseContext: options.baseContext,
@@ -1819,6 +1864,8 @@ export class ExecutionEngine extends EventEmitter {
             reuseCompletedSet,
             executedNodeIds,
             keepDaemons: options.keepDaemons,
+            resolveDoc: options.resolveDoc,
+            resolveIncludedNodeIds: options.resolveIncludedNodeIds,
           });
           allOk = allOk && sub.allOk;
           paused = paused || sub.paused;
@@ -1827,7 +1874,7 @@ export class ExecutionEngine extends EventEmitter {
         }
       }
     } else {
-      const sub = await this.runChildren(doc, startNode.id, {
+      const sub = await this.runChildren(initialDoc, startNode.id, {
         runId,
         inputs: effectiveInputs,
         baseContext: options.baseContext,
@@ -1836,19 +1883,31 @@ export class ExecutionEngine extends EventEmitter {
         reuseCompletedSet,
         executedNodeIds,
         keepDaemons: options.keepDaemons,
+        resolveDoc: options.resolveDoc,
+        resolveIncludedNodeIds: options.resolveIncludedNodeIds,
       });
       allOk = allOk && sub.allOk;
       paused = paused || sub.paused;
     }
 
+    const finalDoc = options.resolveDoc?.() ?? initialDoc;
+    const finalRawIncluded =
+      options.resolveIncludedNodeIds?.() ?? options.includedNodeIds;
+    const finalNormalizedIncluded =
+      finalRawIncluded !== undefined
+        ? normalizeIncludedNodeIds(finalDoc, finalRawIncluded)
+        : undefined;
+    const effectiveScopeNodeIds =
+      finalNormalizedIncluded ?? resolveDefaultAutoExecutionScope(finalDoc, startId);
+
     if (!options.keepDaemons) {
-      await this.stopRun(doc.id, runId);
+      await this.stopRun(finalDoc.id, runId);
     }
 
-    const states = this.getWorkflowStates(doc.id, runId);
-    const status = computeRunStatus(doc, states, normalizedIncluded);
+    const states = this.getWorkflowStates(finalDoc.id, runId);
+    const status = computeRunStatus(finalDoc, states, finalNormalizedIncluded);
     const result: RunWorkflowResult = {
-      workflowId: doc.id,
+      workflowId: finalDoc.id,
       ...(publicRunId ? { runId: publicRunId } : {}),
       ok: allOk,
       paused,
@@ -1868,20 +1927,23 @@ export class ExecutionEngine extends EventEmitter {
   ): Promise<RunWorkflowResult> {
     const runId = normalizeRunId(options.runId);
     const publicRunId = runId === DEFAULT_RUN_ID ? undefined : runId;
-    const effectiveInputs = resolveWorkflowInputs(doc, options.inputs);
+    const initialDoc = options.resolveDoc?.() ?? doc;
+    const effectiveInputs = resolveWorkflowInputs(initialDoc, options.inputs);
+    const initialRawIncluded =
+      options.resolveIncludedNodeIds?.() ?? options.includedNodeIds;
     const normalizedIncluded =
-      options.includedNodeIds !== undefined
-        ? normalizeIncludedNodeIds(doc, options.includedNodeIds)
+      initialRawIncluded !== undefined
+        ? normalizeIncludedNodeIds(initialDoc, initialRawIncluded)
         : undefined;
     const includedSet = normalizedIncluded ? new Set(normalizedIncluded) : undefined;
 
-    const node = doc.nodes.find((n) => n.id === nodeId);
+    const node = initialDoc.nodes.find((n) => n.id === nodeId);
     if (!node) {
       throw new Error(`Node not found: ${nodeId}`);
     }
 
     if (node.kind === 'root') {
-      return this.runWorkflow(doc, {
+      return this.runWorkflow(initialDoc, {
         runId,
         inputs: effectiveInputs,
         baseContext: options.baseContext,
@@ -1889,10 +1951,12 @@ export class ExecutionEngine extends EventEmitter {
         includedNodeIds: normalizedIncluded,
         paramOverridesByNode: options.paramOverridesByNode,
         keepDaemons: options.keepDaemons ?? true,
+        resolveDoc: options.resolveDoc,
+        resolveIncludedNodeIds: options.resolveIncludedNodeIds,
       });
     }
 
-    const current = this.getNodeState(doc.id, node.id, runId);
+    const current = this.getNodeState(initialDoc.id, node.id, runId);
 
     // If node hasn't succeeded/waited yet (idle/failed/stopped), run it first and continue downstream
     if (
@@ -1901,7 +1965,7 @@ export class ExecutionEngine extends EventEmitter {
       current.status === 'failed' ||
       current.status === 'stopped'
     ) {
-      return this.runWorkflow(doc, {
+      return this.runWorkflow(initialDoc, {
         runId,
         inputs: effectiveInputs,
         baseContext: options.baseContext,
@@ -1909,6 +1973,8 @@ export class ExecutionEngine extends EventEmitter {
         includedNodeIds: normalizedIncluded,
         paramOverridesByNode: options.paramOverridesByNode,
         keepDaemons: options.keepDaemons ?? true,
+        resolveDoc: options.resolveDoc,
+        resolveIncludedNodeIds: options.resolveIncludedNodeIds,
       });
     }
 
@@ -1917,13 +1983,11 @@ export class ExecutionEngine extends EventEmitter {
     }
 
     const executedNodeIds = new Set<string>();
-    const effectiveScopeNodeIds =
-      normalizedIncluded ?? resolveDefaultAutoExecutionScope(doc, node.id);
 
     // Waiting node: confirm completion (e.g. user finished conversation externally) and run children
     if (current.status === 'waiting') {
       executedNodeIds.add(node.id);
-      const isLiveChild = this.children.has(stateKey(doc.id, runId, node.id));
+      const isLiveChild = this.children.has(stateKey(initialDoc.id, runId, node.id));
       this.emitState({
         ...current,
         status: isLiveChild ? 'ready' : 'success',
@@ -1932,7 +1996,7 @@ export class ExecutionEngine extends EventEmitter {
       });
     }
 
-    const sub = await this.runChildren(doc, node.id, {
+    const sub = await this.runChildren(initialDoc, node.id, {
       runId,
       inputs: effectiveInputs,
       baseContext: options.baseContext,
@@ -1940,16 +2004,28 @@ export class ExecutionEngine extends EventEmitter {
       includedSet,
       executedNodeIds,
       keepDaemons: options.keepDaemons ?? true,
+      resolveDoc: options.resolveDoc,
+      resolveIncludedNodeIds: options.resolveIncludedNodeIds,
     });
 
+    const finalDoc = options.resolveDoc?.() ?? initialDoc;
+    const finalRawIncluded =
+      options.resolveIncludedNodeIds?.() ?? options.includedNodeIds;
+    const finalNormalizedIncluded =
+      finalRawIncluded !== undefined
+        ? normalizeIncludedNodeIds(finalDoc, finalRawIncluded)
+        : undefined;
+    const effectiveScopeNodeIds =
+      finalNormalizedIncluded ?? resolveDefaultAutoExecutionScope(finalDoc, node.id);
+
     if (options.keepDaemons === false) {
-      await this.stopRun(doc.id, runId);
+      await this.stopRun(finalDoc.id, runId);
     }
 
-    const states = this.getWorkflowStates(doc.id, runId);
-    const status = computeRunStatus(doc, states, normalizedIncluded);
+    const states = this.getWorkflowStates(finalDoc.id, runId);
+    const status = computeRunStatus(finalDoc, states, finalNormalizedIncluded);
     const result: RunWorkflowResult = {
-      workflowId: doc.id,
+      workflowId: finalDoc.id,
       ...(publicRunId ? { runId: publicRunId } : {}),
       ok: sub.allOk,
       paused: sub.paused,

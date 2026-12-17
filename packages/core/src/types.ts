@@ -216,7 +216,7 @@ export interface NodeRuntimeState {
   runId?: string;
   nodeId: string;
   status: NodeRunStatus;
-  waitingReason?: 'input' | 'pause';
+  waitingReason?: 'input' | 'pause' | 'issues';
   pid?: number;
   command?: string;
   cwd?: string;
@@ -313,6 +313,7 @@ export type SupervisorTriggerKind =
   | 'node:stalled'
   | 'node:issues'
   | 'node:waiting'
+  | 'node:added'
   | 'run:settled'
   | 'manual_attach'
   | 'user_guidance';

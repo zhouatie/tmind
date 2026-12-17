@@ -1795,3 +1795,470 @@ test('Supervisor hot-updates active anchor config without spawning duplicates an
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('TreeView failures on exit 0 block downstream deploy until supervisor fixes upstream session and reruns test', async () => {
+  const prevHome = process.env.TMIND_HOME;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmind-tree-issues-deploy-gate-'));
+  process.env.TMIND_HOME = tmpDir;
+
+  const fixedFlag = path.join(tmpDir, 'bug-fixed.flag');
+  const deployLog = path.join(tmpDir, 'deploy-runs.log');
+  const treeFile = path.join(tmpDir, 'cases.tree.json');
+  const e2eScript = path.join(tmpDir, 'mock-e2e.mjs');
+  const mockBrainScript = path.join(tmpDir, 'mock-gate-brain.mjs');
+
+  fs.writeFileSync(
+    e2eScript,
+    `import fs from 'node:fs';
+const fixed = fs.existsSync(${JSON.stringify(fixedFlag)});
+const treePath = ${JSON.stringify(treeFile)};
+fs.writeFileSync(treePath, JSON.stringify({
+  version: 1,
+  title: 'Mara Suite',
+  root: {
+    id: 'root',
+    title: 'Mara Suite',
+    children: [
+      { id: 'c1', title: 'Login', status: 'passed', enabled: true },
+      { id: 'c2', title: 'Checkout', status: fixed ? 'passed' : 'failed', error: fixed ? undefined : 'Null pointer on submit', enabled: true },
+    ],
+  },
+}, null, 2), 'utf-8');
+if (process.env.TMIND_CONTEXT_FILE) {
+  fs.writeFileSync(process.env.TMIND_CONTEXT_FILE, JSON.stringify({ treeViewFile: treePath }), 'utf-8');
+}
+console.log(JSON.stringify({ ok: true, passed: fixed ? 2 : 1, failed: fixed ? 0 : 1, treeViewFile: treePath }));
+`,
+    'utf-8'
+  );
+
+  fs.writeFileSync(
+    mockBrainScript,
+    `import fs from 'node:fs';
+const prompt = fs.readFileSync(process.env.TMIND_SUPERVISOR_PROMPT_FILE, 'utf-8');
+const devMatch = prompt.match(/- id=([^\\s|]+)[^\\n]*tool=dev-session/);
+const e2eMatch = prompt.match(/- id=([^\\s|]+)[^\\n]*tool=mara-sim/);
+const hasTreeFail = /treeView\\([^)]*\\):[^\\n]*failed=[1-9]/.test(prompt);
+const deployRanEarly = fs.existsSync(${JSON.stringify(deployLog)});
+
+if (hasTreeFail && deployRanEarly) {
+  console.log(JSON.stringify({
+    diagnosis: 'Bug: deploy already executed while test still had failed cases',
+    action: 'escalate',
+    reason: 'Deploy executed prematurely before fix',
+  }));
+} else if (hasTreeFail && devMatch && e2eMatch) {
+  console.log(JSON.stringify({
+    diagnosis: 'Mara 用例存在失败，未放行下游部署，先回退给开发会话修复并级联重跑测试。',
+    action: 'follow_up',
+    nodeId: devMatch[1],
+    message: '修复 Checkout 失败用例',
+    waitForCompletion: true,
+    continueOnSuccess: false,
+    nextStep: { action: 'run_node', nodeId: e2eMatch[1], cascade: true },
+  }));
+} else {
+  console.log(JSON.stringify({
+    diagnosis: '测试全通过且下游部署已完成。',
+    action: 'complete',
+    reason: '全流程验收通过',
+  }));
+}
+`,
+    'utf-8'
+  );
+
+  let server;
+  try {
+    server = await startServer({ port: 0, host: '127.0.0.1', workspaceCwd: tmpDir });
+    const base = server.url;
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'supervisor',
+          name: 'Supervisor',
+          category: 'AI',
+          mode: 'supervisor',
+          command: `node ${JSON.stringify(SUPERVISOR_BIN)} watch --server {{shell:context.serverUrl}} --workflow {{shell:context.workflowId}} --run {{shell:context.runId}} --supervisor {{shell:context.supervisorId}} --poll-wait-ms 200 --ai-cmd ${JSON.stringify(`node ${JSON.stringify(mockBrainScript)}`)}`,
+        },
+      }),
+    });
+    const devFixScript = path.join(tmpDir, 'dev-fix.mjs');
+    fs.writeFileSync(
+      devFixScript,
+      `import fs from 'node:fs';\nfs.writeFileSync(${JSON.stringify(fixedFlag)}, 'fixed');\nconsole.log('fixed');\n`,
+      'utf-8'
+    );
+    const deploySimScript = path.join(tmpDir, 'deploy-sim.mjs');
+    fs.writeFileSync(
+      deploySimScript,
+      `import fs from 'node:fs';\nfs.appendFileSync(${JSON.stringify(deployLog)}, (fs.existsSync(${JSON.stringify(fixedFlag)}) ? 'after-fix' : 'before-fix') + '\\n');\nconsole.log('deployed');\n`,
+      'utf-8'
+    );
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'dev-session',
+          name: 'T3 Dev Session',
+          category: 'AI',
+          mode: 'oneshot',
+          capabilities: ['code-edit', 'agent-session'],
+          provides: { sessionId: '{{output.json.sessionId}}' },
+          command: 'printf \'{"sessionId":"sess_gate"}\'',
+          followUp: {
+            requiresContext: ['sessionId'],
+            command: `node ${JSON.stringify(devFixScript)}`,
+          },
+        },
+      }),
+    });
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'mara-sim',
+          name: 'Mara E2E',
+          category: 'Test',
+          mode: 'oneshot',
+          treeViewFile: '{{output.context.treeViewFile || output.json.treeViewFile}}',
+          provides: { treeViewFile: '{{output.context.treeViewFile || output.json.treeViewFile}}' },
+          command: `node ${JSON.stringify(e2eScript)}`,
+        },
+      }),
+    });
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'deploy-sim',
+          name: 'Febase Deploy',
+          category: 'Deploy',
+          mode: 'oneshot',
+          command: `node ${JSON.stringify(deploySimScript)}`,
+        },
+      }),
+    });
+
+    const wf = (
+      await (
+        await fetch(`${base}/api/workflows`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Mara Deploy Gate Flow' }),
+        })
+      ).json()
+    ).workflow;
+
+    const devNode = (
+      await (
+        await fetch(`${base}/api/workflows/${wf.id}/nodes`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ parentId: 'root', toolId: 'dev-session', autoRun: false }),
+        })
+      ).json()
+    ).node;
+    const maraNode = (
+      await (
+        await fetch(`${base}/api/workflows/${wf.id}/nodes`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ parentId: devNode.id, toolId: 'mara-sim', autoRun: false }),
+        })
+      ).json()
+    ).node;
+    const deployNode = (
+      await (
+        await fetch(`${base}/api/workflows/${wf.id}/nodes`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ parentId: maraNode.id, toolId: 'deploy-sim', autoRun: false }),
+        })
+      ).json()
+    ).node;
+
+    const runRes = await (
+      await fetch(`${base}/api/workflows/${wf.id}/runs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'Gate Round',
+          supervisor: { enabled: true, maxInterventions: 5, maxNodeRetries: 3 },
+        }),
+      })
+    ).json();
+    const runId = runRes.run.id;
+
+    const finalSup = await waitFor(
+      async () => {
+        const info = await (await fetch(`${base}/api/workflows/${wf.id}/runs/${runId}/supervisor`)).json();
+        return info.state?.status === 'completed' || info.state?.status === 'escalated' ? info : null;
+      },
+      12000
+    );
+    assert.equal(finalSup.state.status, 'completed');
+
+    const finalRun = (await (await fetch(`${base}/api/workflows/${wf.id}/runs/${runId}`)).json()).run;
+    assert.equal(finalRun.states[devNode.id]?.status, 'success');
+    assert.equal(finalRun.states[maraNode.id]?.status, 'success');
+    assert.equal(finalRun.states[deployNode.id]?.status, 'success');
+
+    // Critical assertion: deploy ran EXACTLY ONCE and ONLY AFTER the bug was fixed
+    const deployLines = fs.readFileSync(deployLog, 'utf-8').trim().split('\n');
+    assert.deepEqual(deployLines, ['after-fix']);
+  } finally {
+    if (server) await server.close();
+    if (prevHome === undefined) delete process.env.TMIND_HOME;
+    else process.env.TMIND_HOME = prevHome;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Appending tail nodes mid-run expands active supervisor scope, runs automatically when parent is active, and wakes supervisor via node:added when parent already settled', async () => {
+  const prevHome = process.env.TMIND_HOME;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmind-dynamic-tail-sup-'));
+  process.env.TMIND_HOME = tmpDir;
+
+  const step1Started = path.join(tmpDir, 'step1-started.flag');
+  const step1Release = path.join(tmpDir, 'step1-release.flag');
+  const mockBrainScript = path.join(tmpDir, 'mock-tail-brain.mjs');
+
+  fs.writeFileSync(
+    mockBrainScript,
+    `import fs from 'node:fs';
+const prompt = fs.readFileSync(process.env.TMIND_SUPERVISOR_PROMPT_FILE, 'utf-8');
+const lines = prompt.split('\\n');
+const idleLine = lines.find((l) => l.startsWith('- id=') && l.includes('status=idle'));
+const runningLine = lines.find((l) => l.startsWith('- id=') && l.includes('status=running'));
+if (idleLine) {
+  const idMatch = idleLine.match(/- id=([^\\s|]+)/);
+  console.log(JSON.stringify({
+    diagnosis: '检测到新增待执行节点，启动并级联推进。',
+    action: 'run_node',
+    nodeId: idMatch[1],
+    cascade: true,
+  }));
+} else if (runningLine) {
+  console.log(JSON.stringify({
+    diagnosis: '仍有节点运行中，继续等待。',
+    action: 'wait',
+    waitSeconds: 5,
+  }));
+} else {
+  console.log(JSON.stringify({
+    diagnosis: '所有负责节点均已成功。',
+    action: 'complete',
+    reason: '全部完成',
+  }));
+}
+`,
+    'utf-8'
+  );
+
+  let server;
+  try {
+    server = await startServer({ port: 0, host: '127.0.0.1', workspaceCwd: tmpDir });
+    const base = server.url;
+
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'supervisor',
+          name: 'Supervisor',
+          category: 'AI',
+          mode: 'supervisor',
+          command: `node ${JSON.stringify(SUPERVISOR_BIN)} watch --server {{shell:context.serverUrl}} --workflow {{shell:context.workflowId}} --run {{shell:context.runId}} --supervisor {{shell:context.supervisorId}} --poll-wait-ms 200 --ai-cmd ${JSON.stringify(`node ${JSON.stringify(mockBrainScript)}`)}`,
+        },
+      }),
+    });
+    const gatedStepScript = path.join(tmpDir, 'gated-step.mjs');
+    fs.writeFileSync(
+      gatedStepScript,
+      `import fs from 'node:fs';\nfs.writeFileSync(${JSON.stringify(step1Started)}, '1');\nconst t = setInterval(() => {\n  if (fs.existsSync(${JSON.stringify(step1Release)})) {\n    clearInterval(t);\n    console.log('step1-ok');\n    process.exit(0);\n  }\n}, 25);\n`,
+      'utf-8'
+    );
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'gated-step',
+          name: 'Gated Step',
+          category: 'Test',
+          mode: 'oneshot',
+          command: `node ${JSON.stringify(gatedStepScript)}`,
+        },
+      }),
+    });
+    await fetch(`${base}/api/tools/install`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        manifest: {
+          id: 'fast-tail',
+          name: 'Fast Tail',
+          category: 'Deploy',
+          mode: 'oneshot',
+          command: 'printf "fast-tail-ok"',
+        },
+      }),
+    });
+
+    // Scenario A: parent is STILL RUNNING when tail node is appended
+    const wfA = (
+      await (
+        await fetch(`${base}/api/workflows`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Dynamic Tail Live' }),
+        })
+      ).json()
+    ).workflow;
+
+    const step1 = (
+      await (
+        await fetch(`${base}/api/workflows/${wfA.id}/nodes`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ parentId: 'root', toolId: 'gated-step', autoRun: false }),
+        })
+      ).json()
+    ).node;
+
+    const runA = (
+      await (
+        await fetch(`${base}/api/workflows/${wfA.id}/runs`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: 'Live Append Round',
+            includedNodeIds: [step1.id],
+            supervisor: { enabled: true, maxInterventions: 5 },
+          }),
+        })
+      ).json()
+    ).run;
+
+    await waitFor(async () => (fs.existsSync(step1Started) ? true : null), 5000);
+
+    // Append tail node while step1 is running
+    const tailRes = await (
+      await fetch(`${base}/api/workflows/${wfA.id}/runs/${runA.id}/nodes`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ parentId: step1.id, toolId: 'fast-tail', autoRun: false }),
+      })
+    ).json();
+    const tailNodeA = tailRes.node;
+
+    // Verify scopeNodeIds & run.includedNodeIds automatically expanded to include tailNodeA
+    assert.ok(tailRes.run.includedNodeIds.includes(tailNodeA.id));
+    const supMid = await (await fetch(`${base}/api/workflows/${wfA.id}/runs/${runA.id}/supervisor`)).json();
+    assert.ok(supMid.state.scopeNodeIds.includes(tailNodeA.id));
+
+    // Release step1 -> engine should automatically proceed to tailNodeA, then supervisor completes
+    fs.writeFileSync(step1Release, 'go', 'utf-8');
+
+    const doneSupA = await waitFor(
+      async () => {
+        const info = await (await fetch(`${base}/api/workflows/${wfA.id}/runs/${runA.id}/supervisor`)).json();
+        return info.state?.status === 'completed' ? info : null;
+      },
+      10000
+    );
+    assert.equal(doneSupA.state.status, 'completed');
+
+    const finalRunA = (await (await fetch(`${base}/api/workflows/${wfA.id}/runs/${runA.id}`)).json()).run;
+    assert.equal(finalRunA.states[step1.id]?.status, 'success');
+    assert.equal(finalRunA.states[tailNodeA.id]?.status, 'success');
+
+    // Scenario B: parent ALREADY SUCCEEDED while an active supervisor (with custom goal so it stays alive or watching) is running
+    const wfB = (
+      await (
+        await fetch(`${base}/api/workflows`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Dynamic Tail After Parent Done' }),
+        })
+      ).json()
+    ).workflow;
+    const baseNodeB = (
+      await (
+        await fetch(`${base}/api/workflows/${wfB.id}/nodes`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ parentId: 'root', toolId: 'fast-tail', autoRun: false }),
+        })
+      ).json()
+    ).node;
+
+    const runB = (
+      await (
+        await fetch(`${base}/api/workflows/${wfB.id}/runs`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'After Done Round', start: true }),
+        })
+      ).json()
+    ).run;
+
+    await waitFor(
+      async () => {
+        const r = (await (await fetch(`${base}/api/workflows/${wfB.id}/runs/${runB.id}`)).json()).run;
+        return r.states[baseNodeB.id]?.status === 'success' ? r : null;
+      },
+      5000
+    );
+
+    // Attach an active supervisor (watching) to runB without initial trigger so it stays alive waiting
+    const attachB = await (
+      await fetch(`${base}/api/workflows/${wfB.id}/runs/${runB.id}/supervisor/start`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          anchorNodeId: 'root',
+          scopeNodeIds: [baseNodeB.id],
+          triggerNow: false,
+          maxInterventions: 5,
+        }),
+      })
+    ).json();
+    assert.equal(attachB.ok, true);
+
+    // Append new tail node AFTER baseNodeB already succeeded -> supervisor receives node:added and runs it
+    const tailB = (
+      await (
+        await fetch(`${base}/api/workflows/${wfB.id}/runs/${runB.id}/nodes`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ parentId: baseNodeB.id, toolId: 'fast-tail', autoRun: false }),
+        })
+      ).json()
+    ).node;
+
+    const doneSupB = await waitFor(
+      async () => {
+        const info = await (await fetch(`${base}/api/workflows/${wfB.id}/runs/${runB.id}/supervisor`)).json();
+        return info.state?.status === 'completed' ? info : null;
+      },
+      10000
+    );
+    assert.equal(doneSupB.state.status, 'completed');
+    const finalRunB = (await (await fetch(`${base}/api/workflows/${wfB.id}/runs/${runB.id}`)).json()).run;
+    assert.equal(finalRunB.states[tailB.id]?.status, 'success');
+  } finally {
+    if (server) await server.close();
+    if (prevHome === undefined) delete process.env.TMIND_HOME;
+    else process.env.TMIND_HOME = prevHome;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

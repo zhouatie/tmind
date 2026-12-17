@@ -74,22 +74,25 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
   const isRunning = status === 'running';
   const isWaiting = status === 'waiting';
   const isPausedWaiting = isWaiting && runtime?.waitingReason === 'pause';
-  const statusDotClass = isPausedWaiting ? 'success' : status;
+  const isIssuesWaiting = isWaiting && runtime?.waitingReason === 'issues';
+  const statusDotClass = isPausedWaiting ? 'success' : isIssuesWaiting ? 'issues' : status;
   const statusDotTitle = isPausedWaiting
     ? '已完成，暂停等待继续下游'
-    : status === 'running'
-      ? '执行中'
-      : status === 'waiting'
-        ? '等待输入或确认'
-        : status === 'ready'
-          ? '运行就绪'
-          : status === 'success'
-            ? '已完成'
-            : status === 'failed'
-              ? '执行失败'
-              : status === 'stopped'
-                ? '已停止'
-                : undefined;
+    : isIssuesWaiting
+      ? '存在失败或阻塞用例，已暂停下游'
+      : status === 'running'
+        ? '执行中'
+        : status === 'waiting'
+          ? '等待输入或确认'
+          : status === 'ready'
+            ? '运行就绪'
+            : status === 'success'
+              ? '已完成'
+              : status === 'failed'
+                ? '执行失败'
+                : status === 'stopped'
+                  ? '已停止'
+                  : undefined;
   const externalUrl = runtime?.externalUrl;
   const treeViewFile = runtime?.treeViewFile;
   const showContinue =
@@ -100,13 +103,17 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
       status === 'failed' ||
       status === 'stopped');
 
-  const continueTitle = isWaiting
+  const continueTitle = isIssuesWaiting
     ? hasChildren
-      ? '完成并继续下游'
+      ? '跳过异常并继续下游'
       : '标记完成'
-    : status === 'success' || status === 'ready'
-      ? '继续下游'
-      : '从此继续';
+    : isWaiting
+      ? hasChildren
+        ? '完成并继续下游'
+        : '标记完成'
+      : status === 'success' || status === 'ready'
+        ? '继续下游'
+        : '从此继续';
 
   const handleContextMenu = (e: React.MouseEvent) => {
     e.preventDefault();
@@ -184,7 +191,7 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
 
   const nodePill = (
     <div
-      className={`mind-node ${isRoot ? 'is-root' : ''} ${isVertical ? 'is-vertical' : ''} ${hasDetail ? 'has-detail' : ''} ${isCollapsed ? 'is-collapsed' : ''} ${selected ? 'is-selected' : ''} ${isMultiSelected ? 'is-multi-selected' : ''} ${isWaiting ? 'is-waiting' : ''} ${isSupervisorActive ? 'is-supervisor-active' : ''} ${!isRoot && node.manualOnly ? 'is-manual-only' : ''} ${!isRoot && isManualSubtree ? 'is-manual-subtree' : ''} ${isSideRailManual ? 'is-side-rail-manual' : ''} ${isManualProminent ? 'is-manual-prominent' : ''} ${status === 'failed' ? 'is-failed' : ''} ${isRunOnceDone ? 'is-run-once-done' : ''} ${!isRoot && isExcludedFromRun ? 'is-excluded-from-run' : ''} ${paramRoleClass}`}
+      className={`mind-node ${isRoot ? 'is-root' : ''} ${isVertical ? 'is-vertical' : ''} ${hasDetail ? 'has-detail' : ''} ${isCollapsed ? 'is-collapsed' : ''} ${selected ? 'is-selected' : ''} ${isMultiSelected ? 'is-multi-selected' : ''} ${isWaiting ? 'is-waiting' : ''} ${isIssuesWaiting ? 'is-waiting-issues' : ''} ${isSupervisorActive ? 'is-supervisor-active' : ''} ${!isRoot && node.manualOnly ? 'is-manual-only' : ''} ${!isRoot && isManualSubtree ? 'is-manual-subtree' : ''} ${isSideRailManual ? 'is-side-rail-manual' : ''} ${isManualProminent ? 'is-manual-prominent' : ''} ${status === 'failed' ? 'is-failed' : ''} ${isRunOnceDone ? 'is-run-once-done' : ''} ${!isRoot && isExcludedFromRun ? 'is-excluded-from-run' : ''} ${paramRoleClass}`}
       data-node-id={node.id}
       onContextMenu={handleContextMenu}
       onDoubleClick={

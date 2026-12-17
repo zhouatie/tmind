@@ -200,7 +200,7 @@ export interface NodeRuntimeState {
   runId?: string;
   nodeId: string;
   status: NodeRunStatus;
-  waitingReason?: 'input' | 'pause';
+  waitingReason?: 'input' | 'pause' | 'issues';
   pid?: number;
   command?: string;
   cwd?: string;
