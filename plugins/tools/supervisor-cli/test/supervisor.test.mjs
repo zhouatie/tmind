@@ -614,3 +614,87 @@ test('supervisor-cli global config form round-trips and evaluates global auto-ap
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('parseMarkdownDecision parses continue_node output context and externalUrl', () => {
+  const decision = parseMarkdownDecision(`### 诊断
+已完成代码提交并部署到预发环境。
+
+### 决策
+- 动作：continue_node
+- 目标节点：n_prompt
+- 外部链接：https://pretest-131.example.com
+
+### 产出上下文
+\`\`\`json
+{"febaseUrl": "https://pretest-131.example.com", "commit": "a1b2c3"}
+\`\`\`
+
+### 结论
+部署与提交全部完成`);
+
+  assert.equal(decision?.action, 'continue_node');
+  assert.equal(decision?.nodeId, 'n_prompt');
+  assert.equal(decision?.externalUrl, 'https://pretest-131.example.com');
+  assert.deepEqual(decision?.context, {
+    febaseUrl: 'https://pretest-131.example.com',
+    commit: 'a1b2c3',
+  });
+  assert.equal(decision?.reason, '部署与提交全部完成');
+});
+
+test('buildDecisionPrompt renders pending supervisor handoff instructions and tool catalog in both initial and follow-up turns', () => {
+  const snapshot = {
+    workflow: { id: 'wf_1', name: '发布流水线' },
+    run: { id: 'run_1', name: 'R1', status: 'waiting', supervisor: { interventions: 0 } },
+    nodes: [
+      { id: 'root', parentId: null, kind: 'root', title: 'Root', status: 'success' },
+      {
+        id: 'n_prompt',
+        parentId: 'root',
+        kind: 'tool',
+        toolId: 'prompt',
+        toolName: 'Prompt 指令',
+        title: '部署预发',
+        status: 'waiting',
+        waitingReason: 'supervisor',
+        cwd: '/tmp/repo',
+        handoffInstruction: '先提交代码，再调用 febase-pretest-deploy 部署到 131 环境',
+        resolvedContext: { issueKey: 'OM-123' },
+      },
+    ],
+  };
+  const availableTools = [
+    {
+      id: 'febase-pretest-deploy',
+      name: 'Febase 预发测试部署',
+      policy: 'auto',
+      params: [{ key: 'envName', type: 'text' }],
+    },
+  ];
+
+  const initialPrompt = buildDecisionPrompt({
+    snapshot,
+    triggers: [{ kind: 'node:handoff', nodeId: 'n_prompt', summary: '节点「部署预发」已移交监工执行' }],
+    config: { maxInterventions: 10, maxNodeRetries: 3, allowShell: true, allowToolInvocation: true },
+    availableTools,
+    isFollowUp: false,
+    turnNumber: 1,
+  });
+  assert.match(initialPrompt, /SUPERVISOR_HANDOFF=true/);
+  assert.match(initialPrompt, /待监工执行的节点指令/);
+  assert.match(initialPrompt, /先提交代码，再调用 febase-pretest-deploy 部署到 131 环境/);
+  assert.match(initialPrompt, /id=febase-pretest-deploy/);
+
+  const followUpPrompt = buildDecisionPrompt({
+    snapshot,
+    triggers: [{ kind: 'tool_run:completed', summary: '插件执行完成' }],
+    config: { maxInterventions: 10, maxNodeRetries: 3, allowShell: true, allowToolInvocation: true },
+    availableTools,
+    isFollowUp: true,
+    turnNumber: 2,
+  });
+  assert.match(followUpPrompt, /待监工执行的节点指令/);
+  assert.match(followUpPrompt, /先提交代码，再调用 febase-pretest-deploy 部署到 131 环境/);
+  assert.match(followUpPrompt, /可调用的已安装插件/);
+  assert.match(followUpPrompt, /id=febase-pretest-deploy/);
+});

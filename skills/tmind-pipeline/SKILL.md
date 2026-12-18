@@ -138,9 +138,19 @@ An actionable trigger arrived (`node:failed`, `node:stalled`, `node:issues`, `no
      ```
    - **Daemon / service issues**: If downstream tests fail because an upstream `mode=daemon` service crashed or is unhealthy, fix the cause and restart the daemon node (`tmind ctl run <wf> <run> <daemonId> --cascade --supervisor <supId>`).
    - **Stalled nodes (`STALLED`)**: Inspect attached logs first. If making steady progress, report `--status watching` and continue waiting; if truly hung, run `tmind ctl stop <wf> <run> <nodeId>`, diagnose, and rerun.
+   - **Supervisor Handoff nodes (`waiting(supervisor)` / `SUPERVISOR_HANDOFF`)**:
+     - Never skip with `tmind ctl continue` before executing the node's `### Supervisor Handoff Instructions`!
+     - Carry out all steps described in the instruction (prefer `tmind ctl invoke-tool <wf> <run> <toolId> --supervisor <supId> --node <nodeId> ...` for installed plugins so upstream context is inherited and progress is logged onto the node).
+     - Once all requested steps succeed, mark the node done and pass results downstream:
+       ```bash
+       tmind ctl continue <workflowId> <runId> <nodeId> \
+         --supervisor <supervisorId> \
+         --summary "<concise summary of actions completed>" \
+         --context '{"key":"value"}'
+       ```
    - **Waiting nodes**:
      - If marked `HUMAN_GATE_ONLY`: **never** call `tmind ctl continue` automatically. Escalate to the user instead.
-     - Otherwise, advance with `tmind ctl continue <wf> <run> <nodeId> --supervisor <supId>` or send follow-up input as appropriate.
+     - Otherwise (non-handoff waiting nodes), advance with `tmind ctl continue <wf> <run> <nodeId> --supervisor <supId>` or send follow-up input as appropriate.
    - **On-demand CLI plugin invocation (without adding canvas nodes)**: For edge/closing steps (such as committing or pushing a specific sub-repo inside a multi-repo workspace), query available installed plugins and invoke them directly with `--cwd` and `--params`:
      ```bash
      tmind ctl supervisor tools <workflowId> <runId> --supervisor <supervisorId>

@@ -426,6 +426,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       !prevState ||
       prevState.status !== state.status ||
       prevState.waitingReason !== state.waitingReason ||
+      prevState.handoffInstruction !== state.handoffInstruction ||
       prevState.resolvedTitle !== state.resolvedTitle ||
       prevState.externalUrl !== state.externalUrl ||
       prevState.error !== state.error ||
@@ -530,6 +531,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       !prevState ||
       prevState.status !== state.status ||
       prevState.waitingReason !== state.waitingReason ||
+      prevState.handoffInstruction !== state.handoffInstruction ||
       prevState.resolvedTitle !== state.resolvedTitle ||
       prevState.externalUrl !== state.externalUrl ||
       prevState.error !== state.error ||
@@ -1199,11 +1201,17 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
   };
 
   const lastSupervisorObservedNodeStatus = new Map<string, string>();
+  const startingHandoffSupervisors = new Set<string>();
   const clearSupervisorObservedStatuses = (workflowId: string, runId: string) => {
     const prefix = `${workflowId}:${runId}:`;
     for (const k of lastSupervisorObservedNodeStatus.keys()) {
       if (k.startsWith(prefix)) {
         lastSupervisorObservedNodeStatus.delete(k);
+      }
+    }
+    for (const k of startingHandoffSupervisors.keys()) {
+      if (k.startsWith(prefix)) {
+        startingHandoffSupervisors.delete(k);
       }
     }
   };
@@ -1218,15 +1226,100 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     } else if (state.runId) {
       persistRunStateUpdate(state);
 
-      if (supervisors.isRunning(state.workflowId, state.runId)) {
-        const trackKey = `${state.workflowId}:${state.runId}:${state.nodeId}`;
-        const prevStatus = lastSupervisorObservedNodeStatus.get(trackKey);
-        lastSupervisorObservedNodeStatus.set(trackKey, state.status);
-        if (prevStatus !== state.status) {
-          const run = getOrLoadRun(state.workflowId, state.runId);
-          const doc = run ? getRunDoc(run) : store.load(state.workflowId);
-          const node = doc?.nodes.find((n) => n.id === state.nodeId);
-          const nodeTitle = state.resolvedTitle || node?.title || state.nodeId;
+      const trackKey = `${state.workflowId}:${state.runId}:${state.nodeId}`;
+      const statusToken =
+        state.status === 'waiting' && state.waitingReason
+          ? `waiting:${state.waitingReason}`
+          : state.status;
+      const prevStatus = lastSupervisorObservedNodeStatus.get(trackKey);
+      lastSupervisorObservedNodeStatus.set(trackKey, statusToken);
+
+      if (prevStatus !== statusToken) {
+        const run = getOrLoadRun(state.workflowId, state.runId);
+        const doc = run ? getRunDoc(run) : store.load(state.workflowId);
+        const node = doc?.nodes.find((n) => n.id === state.nodeId);
+        const nodeTitle = state.resolvedTitle || node?.title || state.nodeId;
+
+        if (state.status === 'waiting' && state.waitingReason === 'supervisor') {
+          const handoffTrigger = {
+            id: createId('trg'),
+            timestamp: new Date().toISOString(),
+            kind: 'node:handoff' as const,
+            nodeId: state.nodeId,
+            nodeTitle,
+            summary: `节点「${nodeTitle}」已移交监工按指令执行`,
+            detail: {
+              waitingReason: 'supervisor',
+              ...(state.handoffInstruction ? { instruction: state.handoffInstruction } : {}),
+              ...(state.cwd ? { cwd: state.cwd } : {}),
+              ...(state.resolvedContext && Object.keys(state.resolvedContext).length > 0
+                ? { resolvedContext: state.resolvedContext }
+                : {}),
+            },
+          };
+
+          if (supervisors.hasActiveOwnerForNode(state.workflowId, state.runId, state.nodeId)) {
+            supervisors.enqueueTrigger(state.workflowId, state.runId, handoffTrigger);
+          } else if (node?.toolId && !startingHandoffSupervisors.has(trackKey)) {
+            const workflowId = state.workflowId;
+            const runId = state.runId;
+            const nodeId = state.nodeId;
+            const toolId = node.toolId;
+            startingHandoffSupervisors.add(trackKey);
+            void (async () => {
+              try {
+                const tool = await registry.getTool(toolId);
+                if (tool?.manifest.supervisorHandoff?.autoStart === false) {
+                  return;
+                }
+                const latestState = engine.getNodeState(workflowId, nodeId, runId);
+                if (
+                  latestState &&
+                  (latestState.status !== 'waiting' || latestState.waitingReason !== 'supervisor')
+                ) {
+                  return;
+                }
+                if (supervisors.hasActiveOwnerForNode(workflowId, runId, nodeId)) {
+                  supervisors.enqueueTrigger(workflowId, runId, handoffTrigger);
+                  return;
+                }
+                const latestRun = getOrLoadRun(workflowId, runId);
+                const latestDoc = latestRun ? getRunDoc(latestRun) : doc;
+                const contextNodeIds = latestDoc ? getAncestorToolIds(latestDoc, nodeId) : [];
+                await supervisors.start(
+                  workflowId,
+                  runId,
+                  {
+                    enabled: true,
+                    mode: 'managed',
+                    allowShell: true,
+                    allowToolInvocation: true,
+                    goal: '按当前移交节点的指令完成所有操作，完成后调用 continue_node 推进节点并结束',
+                  },
+                  {
+                    fresh: true,
+                    anchorNodeId: nodeId,
+                    handoffNodeId: nodeId,
+                    scopeNodeIds: [nodeId],
+                    contextNodeIds,
+                    label: nodeTitle,
+                    initialTrigger: handoffTrigger,
+                  }
+                );
+              } catch (err) {
+                const msg = err instanceof Error ? err.message : String(err);
+                engine.appendNodeLog(
+                  workflowId,
+                  nodeId,
+                  `\n[supervisor] 自动拉起监工失败：${msg}\n`,
+                  { runId }
+                );
+              } finally {
+                startingHandoffSupervisors.delete(trackKey);
+              }
+            })();
+          }
+        } else if (supervisors.isRunning(state.workflowId, state.runId)) {
           if (state.status === 'failed') {
             supervisors.enqueueTrigger(state.workflowId, state.runId, {
               kind: 'node:failed',
@@ -4220,12 +4313,33 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     }
     const body = (await c.req.json().catch(() => ({}))) as {
       includedNodeIds?: string[];
+      summary?: string;
+      output?: string;
+      context?: Record<string, string>;
+      externalUrl?: string;
     };
     const rawIncluded = Array.isArray(body.includedNodeIds)
       ? body.includedNodeIds.filter((id): id is string => typeof id === 'string')
       : undefined;
     const explicitIncluded =
       rawIncluded !== undefined ? normalizeIncludedNodeIds(doc, rawIncluded) : undefined;
+    const completion =
+      body.summary || body.output || body.context || body.externalUrl
+        ? {
+            ...(typeof body.summary === 'string' && body.summary.trim()
+              ? { summary: body.summary.trim() }
+              : {}),
+            ...(typeof body.output === 'string' && body.output.trim()
+              ? { output: body.output.trim() }
+              : {}),
+            ...(body.context && typeof body.context === 'object' && !Array.isArray(body.context)
+              ? { context: body.context }
+              : {}),
+            ...(typeof body.externalUrl === 'string' && body.externalUrl.trim()
+              ? { externalUrl: body.externalUrl.trim() }
+              : {}),
+          }
+        : undefined;
     const current = engine.getNodeState(workflowId, nodeId, run.id);
     if (current?.status === 'running') {
       return c.json({ error: 'Node is currently running' }, 409);
@@ -4239,11 +4353,6 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         payload: { workflowId, run: toRunSummary(run) },
       });
     }
-    const scopedIncluded =
-      explicitIncluded ??
-      (run.includedNodeIds && run.includedNodeIds.includes(nodeId)
-        ? run.includedNodeIds
-        : undefined);
     const callerSupervisorId =
       c.req.query('supervisorId')?.trim() ||
       c.req.header('x-tmind-supervisor-id')?.trim() ||
@@ -4251,11 +4360,22 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     const isCallerActiveSupervisor = Boolean(
       callerSupervisorId && supervisors.isRunning(workflowId, runId, callerSupervisorId)
     );
+    const callerSession = callerSupervisorId
+      ? supervisors.getSession(workflowId, runId, callerSupervisorId)
+      : undefined;
+    const isHandoffSupervisorFinishing = Boolean(
+      isCallerActiveSupervisor && callerSession?.handoffNodeId === nodeId
+    );
+    const scopedIncluded =
+      (isHandoffSupervisorFinishing ? undefined : explicitIncluded) ??
+      (run.includedNodeIds && run.includedNodeIds.includes(nodeId)
+        ? run.includedNodeIds
+        : undefined);
     if (isCallerActiveSupervisor && callerSupervisorId) {
       supervisors.touchHeartbeat(workflowId, runId, callerSupervisorId);
     }
     let startedSupervisor;
-    if (!isCallerActiveSupervisor) {
+    if (!isCallerActiveSupervisor || isHandoffSupervisorFinishing) {
       const continueDownstream = resolveNodeAnchoredSupervisorScope(doc, nodeId, {
         ...(scopedIncluded ? { includedNodeIds: scopedIncluded } : {}),
       }).scopeNodeIds.filter((id) => id !== nodeId);
@@ -4285,10 +4405,13 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         ...(scopedIncluded ? { includedNodeIds: scopedIncluded } : {}),
         paramOverridesByNode: run.paramOverridesByNode,
         keepDaemons: true,
+        ...(completion ? { completion } : {}),
         resolveDoc: makeRunDocResolver(workflowId, run.id),
         resolveIncludedNodeIds: makeRunIncludedResolver(workflowId, run.id, {
-          explicitIncluded,
-          ...(isCallerActiveSupervisor ? { callerSupervisorId } : {}),
+          explicitIncluded: isHandoffSupervisorFinishing ? undefined : explicitIncluded,
+          ...(isCallerActiveSupervisor && !isHandoffSupervisorFinishing
+            ? { callerSupervisorId }
+            : {}),
         }),
       })
       .catch(() => {});
@@ -4567,6 +4690,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         canFollowUpNow,
         status: st?.status || (node.kind === 'root' ? 'success' : 'idle'),
         ...(st?.waitingReason ? { waitingReason: st.waitingReason } : {}),
+        ...(st?.handoffInstruction ? { handoffInstruction: st.handoffInstruction } : {}),
         ...(st?.attemptCount ? { attemptCount: st.attemptCount } : {}),
         ...(st?.stalledAt ? { stalledAt: st.stalledAt } : {}),
         ...(st?.exitCode !== undefined ? { exitCode: st.exitCode } : {}),
@@ -4598,6 +4722,9 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         ...(run.includedNodeIds?.length ? { includedNodeIds: run.includedNodeIds } : {}),
         ...(selectedSupervisor?.anchorNodeId
           ? { anchorNodeId: selectedSupervisor.anchorNodeId }
+          : {}),
+        ...(selectedSupervisor?.handoffNodeId
+          ? { handoffNodeId: selectedSupervisor.handoffNodeId }
           : {}),
         ...(scopeNodeIds?.length ? { scopeNodeIds } : {}),
         ...(contextNodeIds?.length ? { contextNodeIds } : {}),
@@ -4978,6 +5105,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     anchorNodeId?: string;
     manifest: ToolManifest;
     cwd?: string;
+    inheritedContext?: Record<string, string>;
     params?: Record<string, unknown>;
     name?: string;
     onSettled?: (toolRun: ToolRun) => Promise<void> | void;
@@ -4989,9 +5117,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     const effectiveInputs = resolveWorkflowInputs(options.doc, options.run.inputs);
     const resolvedCwd =
       options.cwd?.trim() ||
+      options.inheritedContext?.cwd?.trim() ||
       resolveSupervisorDefaultCwd(options.doc, options.run, liveStates, options.anchorNodeId);
     const baseContext: Record<string, string> = {
       ...(options.run.baseContext || {}),
+      ...(options.inheritedContext || {}),
       ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
     };
     const params =
@@ -5122,6 +5252,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     const body = (await c.req.json().catch(() => ({}))) as {
       supervisorId?: string;
       toolId?: string;
+      nodeId?: string;
       cwd?: string;
       params?: Record<string, unknown>;
       name?: string;
@@ -5162,10 +5293,36 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       ...run.states,
       ...engine.getWorkflowStates(workflowId, run.id),
     };
+    const contextNodeId =
+      (typeof body.nodeId === 'string' && body.nodeId.trim() ? body.nodeId.trim() : undefined) ||
+      session?.handoffNodeId ||
+      (session?.anchorNodeId && session.anchorNodeId !== 'root' ? session.anchorNodeId : undefined);
+    const contextNode = contextNodeId ? doc.nodes.find((n) => n.id === contextNodeId) : undefined;
+    let inheritedContext: Record<string, string> | undefined;
+    if (contextNode && contextNode.kind === 'tool') {
+      const allInstalledTools = await registry.listTools({ checkAvailability: false });
+      const toolsById = new Map(allInstalledTools.map((t) => [t.manifest.id, t.manifest]));
+      const effectiveInputs = resolveWorkflowInputs(doc, run.inputs);
+      inheritedContext = resolveNodeContext(
+        doc,
+        contextNode.id,
+        toolsById,
+        true,
+        liveStates,
+        effectiveInputs,
+        run.baseContext
+      );
+    }
+    const isHandoffTargetNode = Boolean(
+      contextNode &&
+        liveStates[contextNode.id]?.status === 'waiting' &&
+        liveStates[contextNode.id]?.waitingReason === 'supervisor'
+    );
     const resolvedCwd =
       typeof body.cwd === 'string' && body.cwd.trim()
         ? body.cwd.trim()
-        : resolveSupervisorDefaultCwd(doc, run, liveStates, session?.anchorNodeId);
+        : inheritedContext?.cwd?.trim() ||
+          resolveSupervisorDefaultCwd(doc, run, liveStates, contextNode?.id || session?.anchorNodeId);
     const reason = typeof body.reason === 'string' && body.reason.trim() ? body.reason.trim() : undefined;
 
     if (policy === 'confirm') {
@@ -5179,11 +5336,20 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
           toolId: tool.manifest.id,
           toolName: tool.manifest.name,
           ...(tool.manifest.icon ? { toolIcon: tool.manifest.icon } : {}),
+          ...(contextNode?.id ? { nodeId: contextNode.id } : {}),
           cwd: resolvedCwd,
           params,
           ...(reason ? { reason } : {}),
           createdAt: new Date().toISOString(),
         };
+        if (isHandoffTargetNode && contextNode) {
+          engine.appendNodeLog(
+            workflowId,
+            contextNode.id,
+            `\n[supervisor] 待人工确认执行插件「${tool.manifest.name}」(${tool.manifest.id})\n`,
+            { runId }
+          );
+        }
         const reported = supervisors.setPendingToolApproval(workflowId, runId, approval, supervisorId);
         return c.json(
           {
@@ -5205,12 +5371,34 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       doc,
       supervisorId,
       supervisorLabel: session?.label,
-      anchorNodeId: session?.anchorNodeId,
+      anchorNodeId: contextNode?.id || session?.anchorNodeId,
       manifest: tool.manifest,
       cwd: resolvedCwd,
+      inheritedContext,
       params,
       name: typeof body.name === 'string' ? body.name : undefined,
+      ...(isHandoffTargetNode && contextNode
+        ? {
+            onSettled: (settledRun) => {
+              const st = settledRun.state;
+              const ok = st.status === 'success' || st.status === 'ready';
+              const msg = ok
+                ? `插件「${tool.manifest.name}」执行成功`
+                : `插件「${tool.manifest.name}」执行失败 (exit=${st.exitCode ?? 1})${st.error ? `：${st.error}` : ''}`;
+              engine.appendNodeLog(workflowId, contextNode.id, `[supervisor] ${msg}\n`, { runId });
+            },
+          }
+        : {}),
     });
+
+    if (isHandoffTargetNode && contextNode) {
+      engine.appendNodeLog(
+        workflowId,
+        contextNode.id,
+        `\n[supervisor] 调用插件「${tool.manifest.name}」(${tool.manifest.id}) · cwd=${resolvedCwd}\n`,
+        { runId }
+      );
+    }
 
     const paramSummary = Object.entries(params)
       .filter(([, v]) => v !== undefined && v !== null && String(v).trim() !== '')
@@ -5227,13 +5415,14 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       runId,
       {
         status: 'acting',
-        incrementInterventions: true,
-        activeNodeId: null,
+        incrementInterventions: !isHandoffTargetNode,
+        activeNodeId: isHandoffTargetNode && contextNode ? contextNode.id : null,
         pendingToolApproval: null,
         summary: `调用插件「${tool.manifest.name}」`,
         event: {
           kind: 'action',
           action: 'invoke_tool',
+          ...(isHandoffTargetNode && contextNode ? { nodeId: contextNode.id } : {}),
           toolId: tool.manifest.id,
           toolName: tool.manifest.name,
           toolRunId: toolRun.id,
@@ -5329,15 +5518,53 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       return c.json({ error: `Tool not installed: ${approval.toolId}` }, 404);
     }
 
+    const approvalNodeId = approval.nodeId || session.handoffNodeId || session.anchorNodeId;
+    const approvalNode = approvalNodeId
+      ? doc.nodes.find((n) => n.id === approvalNodeId && n.kind === 'tool')
+      : undefined;
+    let approvalInheritedContext: Record<string, string> | undefined;
+    if (approvalNode) {
+      const liveStatesForApproval = {
+        ...run.states,
+        ...engine.getWorkflowStates(workflowId, run.id),
+      };
+      const allInstalledTools = await registry.listTools({ checkAvailability: false });
+      const toolsById = new Map(allInstalledTools.map((t) => [t.manifest.id, t.manifest]));
+      const effectiveInputs = resolveWorkflowInputs(doc, run.inputs);
+      approvalInheritedContext = resolveNodeContext(
+        doc,
+        approvalNode.id,
+        toolsById,
+        true,
+        liveStatesForApproval,
+        effectiveInputs,
+        run.baseContext
+      );
+    }
+    const isApprovalHandoffNode = Boolean(
+      approvalNode &&
+        (engine.getNodeState(workflowId, approvalNode.id, run.id) || run.states[approvalNode.id])
+          ?.waitingReason === 'supervisor'
+    );
+    if (isApprovalHandoffNode && approvalNode) {
+      engine.appendNodeLog(
+        workflowId,
+        approvalNode.id,
+        `[supervisor] 已人工确认，执行插件「${approval.toolName}」(${approval.toolId})\n`,
+        { runId }
+      );
+    }
+
     const toolRun = await launchSupervisorToolRun({
       workflowId,
       run,
       doc,
       supervisorId,
       supervisorLabel: session.label,
-      anchorNodeId: session.anchorNodeId,
+      anchorNodeId: approvalNode?.id || session.anchorNodeId,
       manifest: tool.manifest,
       cwd: approval.cwd,
+      inheritedContext: approvalInheritedContext,
       params: approval.params,
       onSettled: async (settledRun) => {
         const st = settledRun.state;
@@ -5346,6 +5573,11 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
         const resultSummary = ok
           ? `插件「${approval.toolName}」执行成功`
           : `插件「${approval.toolName}」执行失败 (exit=${st.exitCode ?? 1})${st.error ? `：${st.error}` : ''}`;
+        if (isApprovalHandoffNode && approvalNode) {
+          engine.appendNodeLog(workflowId, approvalNode.id, `[supervisor] ${resultSummary}\n`, {
+            runId,
+          });
+        }
         const detailParts = [
           ...(approval.cwd ? [`cwd: ${approval.cwd}`] : []),
           ...(st.resolvedContext && Object.keys(st.resolvedContext).length > 0

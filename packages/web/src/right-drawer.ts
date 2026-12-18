@@ -147,6 +147,7 @@ export function formatNodeStatusLabel(
     case 'waiting':
       if (waitingReason === 'issues') return '发现异常';
       if (waitingReason === 'pause') return '已暂停';
+      if (waitingReason === 'supervisor') return '待监工执行';
       return '等待继续';
     case 'success':
       return '已完成';

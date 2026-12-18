@@ -244,6 +244,10 @@ export class SupervisorManager {
     );
   }
 
+  hasActiveOwnerForNode(workflowId: string, runId: string, nodeId: string): boolean {
+    return this.resolveOwnersForNode(workflowId, runId, nodeId).length > 0;
+  }
+
   getLatestSessionByAnchor(
     workflowId: string,
     runId: string,
@@ -859,6 +863,7 @@ export class SupervisorManager {
       supervisorId?: string;
       fresh?: boolean;
       anchorNodeId?: string;
+      handoffNodeId?: string;
       scopeNodeIds?: string[];
       contextNodeIds?: string[];
       label?: string;
@@ -877,6 +882,13 @@ export class SupervisorManager {
         : undefined) ??
       (typeof rawConfig?.anchorNodeId === 'string' && rawConfig.anchorNodeId.trim()
         ? rawConfig.anchorNodeId.trim()
+        : undefined);
+    const explicitHandoffNode =
+      (typeof options.handoffNodeId === 'string' && options.handoffNodeId.trim()
+        ? options.handoffNodeId.trim()
+        : undefined) ??
+      (typeof rawConfig?.handoffNodeId === 'string' && rawConfig.handoffNodeId.trim()
+        ? rawConfig.handoffNodeId.trim()
         : undefined);
     const explicitScope =
       normalizeSupervisorScopeNodeIds(options.scopeNodeIds) ??
@@ -909,6 +921,7 @@ export class SupervisorManager {
       ...(rawConfig || {}),
       mode: requestedMode,
       ...(explicitAnchor ? { anchorNodeId: explicitAnchor } : {}),
+      ...(explicitHandoffNode ? { handoffNodeId: explicitHandoffNode } : {}),
       ...(explicitScope ? { scopeNodeIds: explicitScope } : {}),
       ...(explicitContext ? { contextNodeIds: explicitContext } : {}),
       ...(options.label ? { label: options.label } : {}),
@@ -940,6 +953,10 @@ export class SupervisorManager {
       explicitAnchor ??
       mergedConfig.anchorNodeId ??
       (!isFreshSession ? existingSession?.anchorNodeId : undefined);
+    const resolvedHandoffNodeId =
+      explicitHandoffNode ??
+      mergedConfig.handoffNodeId ??
+      (!isFreshSession ? existingSession?.handoffNodeId : undefined);
     const resolvedScopeNodeIds =
       explicitScope ??
       mergedConfig.scopeNodeIds ??
@@ -959,6 +976,7 @@ export class SupervisorManager {
         mode: requestedMode,
         ...(manifest ? { supervisorToolId: manifest.id } : {}),
         ...(resolvedAnchorNodeId ? { anchorNodeId: resolvedAnchorNodeId } : {}),
+        ...(resolvedHandoffNodeId ? { handoffNodeId: resolvedHandoffNodeId } : {}),
         ...(resolvedScopeNodeIds ? { scopeNodeIds: resolvedScopeNodeIds } : {}),
         ...(resolvedContextNodeIds ? { contextNodeIds: resolvedContextNodeIds } : {}),
         ...(resolvedLabel ? { label: resolvedLabel } : {}),
@@ -967,6 +985,7 @@ export class SupervisorManager {
       {
         id: supervisorId,
         anchorNodeId: resolvedAnchorNodeId,
+        handoffNodeId: resolvedHandoffNodeId,
         scopeNodeIds: resolvedScopeNodeIds,
         contextNodeIds: resolvedContextNodeIds,
         label: resolvedLabel,
@@ -1085,6 +1104,7 @@ export class SupervisorManager {
         TMIND_RUN_ID: runId,
         TMIND_SUPERVISOR_ID: supervisorId,
         ...(resolvedAnchorNodeId ? { TMIND_SUPERVISOR_ANCHOR_NODE: resolvedAnchorNodeId } : {}),
+        ...(resolvedHandoffNodeId ? { TMIND_SUPERVISOR_HANDOFF_NODE: resolvedHandoffNodeId } : {}),
         ...(resolvedScopeNodeIds
           ? { TMIND_SUPERVISOR_SCOPE_NODES: resolvedScopeNodeIds.join(',') }
           : {}),

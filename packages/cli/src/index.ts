@@ -1089,21 +1089,65 @@ ctlCmd
   .command('continue <workflowId> <runId> <nodeId>')
   .description('Continue execution from a waiting/paused or stopped node')
   .option('--supervisor <id>', 'Associate action with an active supervisor session ID')
-  .action(async (workflowId: string, runId: string, nodeId: string, opts: { supervisor?: string }) => {
-    const serverUrl = resolveControlServerUrl(ctlCmd.opts<{ server?: string }>().server);
-    const qs = opts.supervisor ? `?supervisorId=${encodeURIComponent(opts.supervisor)}` : '';
-    try {
-      const data = await ctlRequest(
-        serverUrl,
-        `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/continue${qs}`,
-        { method: 'POST' }
-      );
-      console.log(JSON.stringify(data, null, 2));
-    } catch (err) {
-      console.error(err instanceof Error ? err.message : String(err));
-      process.exit(1);
+  .option('--summary <text>', 'Completion summary written to the waiting node output')
+  .option('--output <text>', 'Completion output passed to downstream {{parent.output}}')
+  .option('--context <json>', 'JSON object of context key-value pairs persisted on the node')
+  .option('--external-url <url>', 'Optional external URL persisted on the node')
+  .action(
+    async (
+      workflowId: string,
+      runId: string,
+      nodeId: string,
+      opts: {
+        supervisor?: string;
+        summary?: string;
+        output?: string;
+        context?: string;
+        externalUrl?: string;
+      }
+    ) => {
+      const serverUrl = resolveControlServerUrl(ctlCmd.opts<{ server?: string }>().server);
+      const qs = opts.supervisor ? `?supervisorId=${encodeURIComponent(opts.supervisor)}` : '';
+      let parsedContext: Record<string, string> | undefined;
+      if (opts.context?.trim()) {
+        try {
+          const obj = JSON.parse(opts.context);
+          if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+            throw new Error('--context must be a JSON object');
+          }
+          parsedContext = {};
+          for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+            if (v === undefined || v === null) continue;
+            const s = typeof v === 'string' ? v.trim() : String(v).trim();
+            if (s) parsedContext[k] = s;
+          }
+        } catch (err) {
+          console.error(err instanceof Error ? err.message : String(err));
+          process.exit(1);
+        }
+      }
+      const bodyPayload: Record<string, unknown> = {
+        ...(opts.summary?.trim() ? { summary: opts.summary.trim() } : {}),
+        ...(opts.output?.trim() ? { output: opts.output.trim() } : {}),
+        ...(parsedContext && Object.keys(parsedContext).length > 0 ? { context: parsedContext } : {}),
+        ...(opts.externalUrl?.trim() ? { externalUrl: opts.externalUrl.trim() } : {}),
+      };
+      try {
+        const data = await ctlRequest(
+          serverUrl,
+          `/api/workflows/${encodeURIComponent(workflowId)}/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}/continue${qs}`,
+          {
+            method: 'POST',
+            ...(Object.keys(bodyPayload).length > 0 ? { body: JSON.stringify(bodyPayload) } : {}),
+          }
+        );
+        console.log(JSON.stringify(data, null, 2));
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
     }
-  });
+  );
 
 ctlCmd
   .command('stop <workflowId> <runId> <nodeId>')
@@ -1289,6 +1333,7 @@ ctlCmd
   .command('invoke-tool <workflowId> <runId> <toolId>')
   .description('Invoke an installed CLI plugin on demand without attaching it to the canvas')
   .option('--supervisor <id>', 'Target supervisor session ID')
+  .option('--node <nodeId>', 'Associate invocation with a node to inherit its ancestor context')
   .option('--cwd <dir>', 'Working directory passed as context.cwd')
   .option('--params <json>', 'JSON object of tool parameters')
   .option('--reason <text>', 'Short reason shown in supervisor timeline / confirmation prompt')
@@ -1302,6 +1347,7 @@ ctlCmd
       toolId: string,
       opts: {
         supervisor?: string;
+        node?: string;
         cwd?: string;
         params?: string;
         reason?: string;
@@ -1335,6 +1381,7 @@ ctlCmd
             body: JSON.stringify({
               ...(opts.supervisor ? { supervisorId: opts.supervisor } : {}),
               toolId,
+              ...(opts.node ? { nodeId: opts.node } : {}),
               ...(opts.cwd ? { cwd: path.resolve(opts.cwd) } : {}),
               params: parsedParams,
               ...(opts.reason ? { reason: opts.reason } : {}),

@@ -88,14 +88,22 @@ export class TmindControlClient {
     );
   }
 
-  continueNode(nodeId, { includedNodeIds } = {}) {
+  continueNode(nodeId, { includedNodeIds, summary, output, context, externalUrl } = {}) {
     return this.request(
       this.withSupervisorQuery(`${this.runBase}/nodes/${encodeURIComponent(nodeId)}/continue`),
       {
         method: 'POST',
-        body: JSON.stringify(
-          Array.isArray(includedNodeIds) && includedNodeIds.length > 0 ? { includedNodeIds } : {}
-        ),
+        body: JSON.stringify({
+          ...(Array.isArray(includedNodeIds) && includedNodeIds.length > 0
+            ? { includedNodeIds }
+            : {}),
+          ...(typeof summary === 'string' && summary.trim() ? { summary: summary.trim() } : {}),
+          ...(typeof output === 'string' && output.trim() ? { output: output.trim() } : {}),
+          ...(context && typeof context === 'object' && !Array.isArray(context) ? { context } : {}),
+          ...(typeof externalUrl === 'string' && externalUrl.trim()
+            ? { externalUrl: externalUrl.trim() }
+            : {}),
+        }),
       }
     );
   }

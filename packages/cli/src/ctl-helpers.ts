@@ -330,6 +330,7 @@ export interface InspectNodeItem {
   supervisorRole?: 'root' | 'scope' | 'context';
   status: string;
   waitingReason?: string;
+  handoffInstruction?: string;
   attemptCount?: number;
   stalledAt?: string;
   exitCode?: number | null;
@@ -633,6 +634,7 @@ function formatNodeLine(n: InspectNodeItem): string {
       ? `exit=${n.exitCode}`
       : null,
     n.supportsFollowUp ? `followUp=${n.canFollowUpNow ? 'READY' : 'unavailable'}` : null,
+    n.waitingReason === 'supervisor' ? 'SUPERVISOR_HANDOFF' : null,
     n.allowSupervisorContinue === false ? 'HUMAN_GATE_ONLY' : null,
     n.capabilities?.length ? `caps=[${n.capabilities.join(',')}]` : null,
     n.cwd ? `cwd=${n.cwd}` : null,
@@ -706,6 +708,26 @@ export function formatWaitResultMarkdown(result: SupervisorWaitResult): string {
 
   if (result.snapshot) {
     const scoped = getScopedToolNodes(result.snapshot);
+    const pendingHandoffs = scoped.filter(
+      (n) => n.status === 'waiting' && n.waitingReason === 'supervisor'
+    );
+    if (pendingHandoffs.length > 0) {
+      lines.push('');
+      lines.push('### Supervisor Handoff Instructions (Execute before continuing node)');
+      for (const n of pendingHandoffs) {
+        const meta = [
+          `nodeId=\`${n.id}\``,
+          n.cwd ? `cwd=\`${n.cwd}\`` : null,
+        ]
+          .filter(Boolean)
+          .join(' · ');
+        lines.push(`#### ${n.resolvedTitle || n.title} (${meta})`);
+        lines.push('```markdown');
+        lines.push((n.handoffInstruction || n.outputTail || '').trim() || '(no instruction text)');
+        lines.push('```');
+      }
+    }
+
     lines.push('');
     lines.push('### Scoped Nodes');
     if (scoped.length === 0) {

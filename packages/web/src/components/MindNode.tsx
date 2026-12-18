@@ -75,24 +75,29 @@ export const MindNode: React.FC<NodeProps<Node<MindNodeData>>> = ({ data, select
   const isWaiting = status === 'waiting';
   const isPausedWaiting = isWaiting && runtime?.waitingReason === 'pause';
   const isIssuesWaiting = isWaiting && runtime?.waitingReason === 'issues';
+  const isSupervisorWaiting = isWaiting && runtime?.waitingReason === 'supervisor';
   const statusDotClass = isPausedWaiting ? 'success' : isIssuesWaiting ? 'issues' : status;
   const statusDotTitle = isPausedWaiting
     ? '已完成，暂停等待继续下游'
     : isIssuesWaiting
       ? '存在失败或阻塞用例，已暂停下游'
-      : status === 'running'
-        ? '执行中'
-        : status === 'waiting'
-          ? '等待输入或确认'
-          : status === 'ready'
-            ? '运行就绪'
-            : status === 'success'
-              ? '已完成'
-              : status === 'failed'
-                ? '执行失败'
-                : status === 'stopped'
-                  ? '已停止'
-                  : undefined;
+      : isSupervisorWaiting
+        ? isSupervisorActive
+          ? '监工按指令执行中'
+          : '待监工执行'
+        : status === 'running'
+          ? '执行中'
+          : status === 'waiting'
+            ? '等待输入或确认'
+            : status === 'ready'
+              ? '运行就绪'
+              : status === 'success'
+                ? '已完成'
+                : status === 'failed'
+                  ? '执行失败'
+                  : status === 'stopped'
+                    ? '已停止'
+                    : undefined;
   const externalUrl = runtime?.externalUrl;
   const treeViewFile = runtime?.treeViewFile;
   const showContinue =

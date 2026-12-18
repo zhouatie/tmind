@@ -76,6 +76,12 @@ export interface ToolTimeoutsConfig {
   maxDurationMs?: number;
 }
 
+export interface ToolSupervisorHandoffConfig {
+  exitCodes: number[];
+  instruction?: string;
+  autoStart?: boolean;
+}
+
 export interface ToolFollowUpConfig {
   command: string;
   placeholder?: string;
@@ -132,6 +138,7 @@ export interface ToolManifest {
   params?: ToolParamField[];
   command: string;
   awaitInputExitCodes?: number[];
+  supervisorHandoff?: ToolSupervisorHandoffConfig;
   followUp?: ToolFollowUpConfig;
   cleanup?: ToolCleanupConfig;
   readyPattern?: string;
@@ -219,7 +226,8 @@ export interface NodeRuntimeState {
   runId?: string;
   nodeId: string;
   status: NodeRunStatus;
-  waitingReason?: 'input' | 'pause' | 'issues';
+  waitingReason?: 'input' | 'pause' | 'issues' | 'supervisor';
+  handoffInstruction?: string;
   pid?: number;
   command?: string;
   cwd?: string;
@@ -316,6 +324,7 @@ export type SupervisorTriggerKind =
   | 'node:stalled'
   | 'node:issues'
   | 'node:waiting'
+  | 'node:handoff'
   | 'node:added'
   | 'run:settled'
   | 'tool_run:completed'
@@ -343,6 +352,7 @@ export interface SupervisorPendingToolApproval {
   toolId: string;
   toolName: string;
   toolIcon?: string;
+  nodeId?: string;
   cwd?: string;
   params: Record<string, unknown>;
   reason?: string;
@@ -355,6 +365,7 @@ export interface SupervisorConfig {
   goal?: string;
   systemPrompt?: string;
   anchorNodeId?: string;
+  handoffNodeId?: string;
   scopeNodeIds?: string[];
   contextNodeIds?: string[];
   label?: string;
@@ -406,6 +417,7 @@ export interface SupervisorRuntimeState {
   mode?: SupervisorMode;
   clientLabel?: string;
   anchorNodeId?: string;
+  handoffNodeId?: string;
   label?: string;
   scopeNodeIds?: string[];
   contextNodeIds?: string[];

@@ -128,6 +128,7 @@ node packages/cli/dist/index.js
 | `midscene` | 测试 | oneshot | 通过独立 CLI 封装 Midscene.js 通用视觉 AI 自动化测试（Web / Android / iOS），支持已有 YAML/配置执行、自然语言快速测试、AI 生成 YAML、全局视觉模型配置弹窗与可视化 HTML 报告收集 |
 | `smoke-testcase` | 测试 | oneshot | 通过独立 CLI + 统一 Agent 结合工作区改动与文档生成本地分层冒烟测试用例树（`treeViewFile`），支持导图直接编辑、分支局部对话更新与复用（不依赖远程同步），可直接向下游测试节点传递 |
 | `agent-cli` | AI | config | 统一配置强推理（coding）、均衡（balanced）、轻量（fast）三档全局 Agent 模型与推理强度 |
+| `prompt` | AI | oneshot | 声明自然语言 Prompt 指令节点，运行到该节点时交由监工按指令调用已安装插件或命令执行，完成后回传结果并继续下游 |
 | `t3-thread` | AI | oneshot | 在 `cwd` 中启动 t3 开发任务 |
 | `t3-session` | AI | oneshot | 创建并关联 T3 Code 对话线程（支持暂停流水线，打开 T3 进行人工对话开发后再继续下游） |
 

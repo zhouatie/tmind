@@ -181,6 +181,10 @@ export function normalizeSupervisorConfig(
     typeof raw?.anchorNodeId === 'string' && raw.anchorNodeId.trim()
       ? raw.anchorNodeId.trim()
       : undefined;
+  const handoffNodeId =
+    typeof raw?.handoffNodeId === 'string' && raw.handoffNodeId.trim()
+      ? raw.handoffNodeId.trim()
+      : undefined;
   const scopeNodeIds = normalizeSupervisorScopeNodeIds(raw?.scopeNodeIds);
   const contextNodeIds = normalizeSupervisorScopeNodeIds(raw?.contextNodeIds);
   const label = typeof raw?.label === 'string' && raw.label.trim() ? raw.label.trim() : undefined;
@@ -246,6 +250,7 @@ export function normalizeSupervisorConfig(
     ...(goal ? { goal } : {}),
     ...(systemPrompt ? { systemPrompt } : {}),
     ...(anchorNodeId ? { anchorNodeId } : {}),
+    ...(handoffNodeId ? { handoffNodeId } : {}),
     ...(scopeNodeIds ? { scopeNodeIds } : {}),
     ...(contextNodeIds ? { contextNodeIds } : {}),
     ...(label ? { label } : {}),
@@ -273,6 +278,7 @@ export function createInitialSupervisorState(
   options: {
     id?: string;
     anchorNodeId?: string;
+    handoffNodeId?: string;
     scopeNodeIds?: string[];
     contextNodeIds?: string[];
     label?: string;
@@ -294,6 +300,16 @@ export function createInitialSupervisorState(
       : undefined) ??
     (typeof previous?.anchorNodeId === 'string' && previous.anchorNodeId.trim()
       ? previous.anchorNodeId.trim()
+      : undefined);
+  const handoffNodeId =
+    (typeof options.handoffNodeId === 'string' && options.handoffNodeId.trim()
+      ? options.handoffNodeId.trim()
+      : undefined) ??
+    (typeof config.handoffNodeId === 'string' && config.handoffNodeId.trim()
+      ? config.handoffNodeId.trim()
+      : undefined) ??
+    (typeof previous?.handoffNodeId === 'string' && previous.handoffNodeId.trim()
+      ? previous.handoffNodeId.trim()
       : undefined);
   const scopeNodeIds =
     normalizeSupervisorScopeNodeIds(options.scopeNodeIds) ??
@@ -328,6 +344,7 @@ export function createInitialSupervisorState(
     mode,
     ...(clientLabel ? { clientLabel } : {}),
     ...(anchorNodeId ? { anchorNodeId } : {}),
+    ...(handoffNodeId ? { handoffNodeId } : {}),
     ...(label ? { label } : {}),
     ...(scopeNodeIds ? { scopeNodeIds } : {}),
     ...(contextNodeIds ? { contextNodeIds } : {}),

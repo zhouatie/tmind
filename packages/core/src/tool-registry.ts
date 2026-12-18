@@ -22,13 +22,19 @@ const execAsync = promisify(exec);
 const VALID_ID = /^[a-z0-9][a-z0-9-_]*$/i;
 
 export function resolveToolSupervisorInvocation(
-  manifest: Pick<ToolManifest, 'mode' | 'allowSupervisorContinue' | 'supervisorInvocation'>
+  manifest: Pick<
+    ToolManifest,
+    'mode' | 'allowSupervisorContinue' | 'supervisorInvocation' | 'supervisorHandoff'
+  >
 ): ToolSupervisorInvocationPolicy {
   if (manifest.mode === 'config' || manifest.mode === 'supervisor') {
     return 'disabled';
   }
   if (manifest.supervisorInvocation) {
     return manifest.supervisorInvocation;
+  }
+  if (manifest.supervisorHandoff) {
+    return 'disabled';
   }
   if (manifest.mode === 'daemon') {
     return 'disabled';
@@ -139,6 +145,35 @@ export function validateToolManifest(raw: unknown): ToolManifest {
         (x): x is number => typeof x === 'number' && Number.isInteger(x) && x > 0
       )
     : undefined;
+
+  let supervisorHandoff: ToolManifest['supervisorHandoff'];
+  if (obj.supervisorHandoff !== undefined) {
+    if (
+      !obj.supervisorHandoff ||
+      typeof obj.supervisorHandoff !== 'object' ||
+      Array.isArray(obj.supervisorHandoff)
+    ) {
+      throw new Error(`Tool "${obj.id}" "supervisorHandoff" must be an object`);
+    }
+    const rawHandoff = obj.supervisorHandoff as Record<string, unknown>;
+    const exitCodes = Array.isArray(rawHandoff.exitCodes)
+      ? rawHandoff.exitCodes.filter(
+          (x): x is number => typeof x === 'number' && Number.isInteger(x) && x > 0
+        )
+      : [];
+    if (exitCodes.length === 0) {
+      throw new Error(
+        `Tool "${obj.id}" "supervisorHandoff" requires a non-empty positive integer "exitCodes" array`
+      );
+    }
+    supervisorHandoff = {
+      exitCodes,
+      ...(typeof rawHandoff.instruction === 'string' && rawHandoff.instruction.trim()
+        ? { instruction: rawHandoff.instruction }
+        : {}),
+      ...(typeof rawHandoff.autoStart === 'boolean' ? { autoStart: rawHandoff.autoStart } : {}),
+    };
+  }
 
   let configure: ToolConfigureConfig | undefined;
   if (obj.configure !== undefined) {
@@ -281,6 +316,7 @@ export function validateToolManifest(raw: unknown): ToolManifest {
     command: typeof obj.command === 'string' ? obj.command : '',
     awaitInputExitCodes:
       awaitInputExitCodes && awaitInputExitCodes.length > 0 ? awaitInputExitCodes : undefined,
+    ...(supervisorHandoff ? { supervisorHandoff } : {}),
     followUp,
     cleanup,
     readyPattern: typeof obj.readyPattern === 'string' ? obj.readyPattern : undefined,

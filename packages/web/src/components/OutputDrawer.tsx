@@ -190,6 +190,7 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
       status === 'waiting' &&
       runtime?.waitingReason !== 'pause' &&
       runtime?.waitingReason !== 'issues' &&
+      runtime?.waitingReason !== 'supervisor' &&
       showComposer
     ) {
       inputRef.current?.focus();

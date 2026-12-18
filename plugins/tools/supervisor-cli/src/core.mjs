@@ -294,6 +294,17 @@ function mapSectionHeading(rawHeading) {
     return 'toolParams';
   }
   if (
+    normalized === '产出上下文' ||
+    normalized === '节点上下文' ||
+    normalized === '回传上下文' ||
+    normalized === '上下文' ||
+    normalized === 'output context' ||
+    normalized === 'output_context' ||
+    normalized === 'context'
+  ) {
+    return 'outputContext';
+  }
+  if (
     normalized === '结论' ||
     normalized === '原因' ||
     normalized === '说明' ||
@@ -388,6 +399,9 @@ function parseDecisionKeyValues(text) {
     } else if (rawKey === '原因' || rawKey === '结论' || rawKey === '说明' || rawKey === 'reason') {
       const reason = stripInlineWrappers(val);
       if (reason && !/^(无|none|null|-)$/i.test(reason)) result.reason = reason;
+    } else if (rawKey === '外部链接' || rawKey === '链接' || rawKey === 'externalurl' || rawKey === 'url') {
+      const url = stripInlineWrappers(val);
+      if (url && !/^(无|none|null|-)$/i.test(url)) result.externalUrl = url;
     } else if (rawKey === '执行命令' || rawKey === '命令' || rawKey === 'command') {
       const cmd = stripInlineWrappers(val);
       if (cmd && !/^(无|none|null|-)$/i.test(cmd)) result.command = cmd;
@@ -484,6 +498,7 @@ export function parseMarkdownDecision(rawText) {
     nextMessage: [],
     command: [],
     toolParams: [],
+    outputContext: [],
     reason: [],
   };
   const preamble = [];
@@ -513,7 +528,8 @@ export function parseMarkdownDecision(rawText) {
         current !== 'message' &&
         current !== 'nextMessage' &&
         current !== 'command' &&
-        current !== 'toolParams';
+        current !== 'toolParams' &&
+        current !== 'outputContext';
       if (allowBoldSectionSwitch) {
         const boldMatch = trimmed.match(/^\*\*([^*]+?)\*\*\s*[:：]?\s*(.*)$/);
         if (boldMatch) {
@@ -548,6 +564,7 @@ export function parseMarkdownDecision(rawText) {
   const nextMessageText = sections.nextMessage.join('\n').trim();
   const commandText = unwrapCodeFence(sections.command.join('\n'));
   const toolParams = parseToolParamsSection(sections.toolParams.join('\n'));
+  const outputContext = parseToolParamsSection(sections.outputContext.join('\n'));
   const reasonText = sections.reason.join('\n').trim();
 
   const decision = {
@@ -558,6 +575,18 @@ export function parseMarkdownDecision(rawText) {
   if (fields.nodeId) decision.nodeId = fields.nodeId;
   if (fields.toolId) decision.toolId = fields.toolId;
   if (toolParams) decision.params = toolParams;
+  if (outputContext) {
+    const strCtx = {};
+    for (const [k, v] of Object.entries(outputContext)) {
+      if (v === undefined || v === null) continue;
+      const str = typeof v === 'string' ? v.trim() : String(v).trim();
+      if (str) strCtx[k] = str;
+    }
+    if (Object.keys(strCtx).length > 0) {
+      decision.context = strCtx;
+    }
+  }
+  if (fields.externalUrl) decision.externalUrl = fields.externalUrl;
   if (messageText) decision.message = messageText;
   if (typeof fields.continueOnSuccess === 'boolean') {
     decision.continueOnSuccess = fields.continueOnSuccess;
@@ -788,6 +817,7 @@ function formatNodeSnapshotLine(n) {
     n.stalledAt ? `STALLED_AT=${n.stalledAt}` : null,
     n.exitCode !== undefined && n.exitCode !== null ? `exitCode=${n.exitCode}` : null,
     n.supportsFollowUp ? `followUp=${n.canFollowUpNow ? 'READY' : 'unavailable'}` : null,
+    n.waitingReason === 'supervisor' ? 'SUPERVISOR_HANDOFF=true' : null,
     n.allowSupervisorContinue === false ? 'HUMAN_GATE_ONLY=true' : null,
     caps ? `capabilities=[${caps}]` : null,
     n.cwd ? `cwd="${n.cwd}"` : null,
@@ -897,6 +927,9 @@ function formatTriggerBlock(triggers) {
         if (extras.length > 0) {
           line += `\n  meta: ${extras.join(' | ')}`;
         }
+        if (typeof detail.instruction === 'string' && detail.instruction.trim()) {
+          line += `\n  instruction:\n\`\`\`\n${detail.instruction.trim().slice(0, 6000)}\n\`\`\``;
+        }
         if (typeof detail.outputTail === 'string' && detail.outputTail.trim()) {
           line += `\n  output:\n\`\`\`\n${detail.outputTail.trim().slice(-2500)}\n\`\`\``;
         }
@@ -940,6 +973,32 @@ function formatAvailableToolsCatalog(availableTools, config, globalConfig) {
     .join('\n');
 }
 
+export function getPendingHandoffNodes(snapshot) {
+  return getScopedToolNodes(snapshot).filter(
+    (n) => n.status === 'waiting' && n.waitingReason === 'supervisor'
+  );
+}
+
+function formatHandoffInstructionsBlock(handoffNodes) {
+  if (!Array.isArray(handoffNodes) || handoffNodes.length === 0) return '';
+  return handoffNodes
+    .map((n) => {
+      const title = n.resolvedTitle || n.title || n.id;
+      const meta = [
+        `nodeId=${n.id}`,
+        n.cwd ? `cwd="${n.cwd}"` : null,
+        n.resolvedContext && Object.keys(n.resolvedContext).length > 0
+          ? `context=${JSON.stringify(n.resolvedContext)}`
+          : null,
+      ]
+        .filter(Boolean)
+        .join(' | ');
+      const instruction = String(n.handoffInstruction || n.outputTail || '').trim() || '(未提供指令正文)';
+      return `#### 移交节点「${title}」(${meta})\n\`\`\`markdown\n${instruction.slice(0, 8000)}\n\`\`\``;
+    })
+    .join('\n\n');
+}
+
 export function buildDecisionPrompt({
   snapshot,
   triggers,
@@ -956,6 +1015,8 @@ export function buildDecisionPrompt({
   const upstreamContextLines = getUpstreamContextToolNodes(snapshot)
     .map(formatNodeSnapshotLine)
     .join('\n');
+  const pendingHandoffNodes = getPendingHandoffNodes(snapshot);
+  const handoffBlock = formatHandoffInstructionsBlock(pendingHandoffNodes);
 
   const triggerText = formatTriggerBlock(triggers);
 
@@ -986,10 +1047,10 @@ export function buildDecisionPrompt({
 ### 本次唤醒触发事件
 ${triggerText || '- (manual check)'}
 
-### 负责节点最新状态（监听与验收范围）
+${handoffBlock ? `### 待监工执行的节点指令（必须按指令完成全部操作后再 continue_node）\n${handoffBlock}\n\n` : ''}${handoffBlock && toolsCatalogText ? `### 可调用的已安装插件\n${toolsCatalogText}\n\n` : ''}### 负责节点最新状态（监听与验收范围）
 ${nodeLines || '(无工具节点)'}
 
-${upstreamContextLines ? `### 上游祖先上下文（仅用于诊断与按需 follow_up 修复，不纳入本分支验收）\n${upstreamContextLines}\n\n` : ''}${logSections ? `### 相关节点日志证据\n${logSections}\n\n` : ''}请继续使用清晰易读的中文 Markdown 输出本轮判断（包含 \`### 诊断\` 与 \`### 决策\`，按需附 \`### 发送指令\` / \`### 插件参数\` / \`### 执行命令\` / \`### 结论\`），不要输出裸 JSON。`;
+${upstreamContextLines ? `### 上游祖先上下文（仅用于诊断与按需 follow_up 修复，不纳入本分支验收）\n${upstreamContextLines}\n\n` : ''}${logSections ? `### 相关节点日志证据\n${logSections}\n\n` : ''}请继续使用清晰易读的中文 Markdown 输出本轮判断（包含 \`### 诊断\` 与 \`### 决策\`，按需附 \`### 发送指令\` / \`### 插件参数\` / \`### 执行命令\` / \`### 产出上下文\` / \`### 结论\`），不要输出裸 JSON。`;
   }
 
   const instructionBlocks = [
@@ -1016,29 +1077,35 @@ ${goalText}
 ## 本次唤醒触发事件
 ${triggerText || '- (manual check)'}
 
-## 本次监工负责的节点（监听与验收范围）
+${handoffBlock ? `## 待监工执行的节点指令（高优先级：必须严格按指令完成全部操作）\n${handoffBlock}\n\n` : ''}## 本次监工负责的节点（监听与验收范围）
 ${nodeLines || '(无工具节点)'}
 
-${upstreamContextLines ? `## 上游祖先上下文（可用于诊断与按需 follow_up 修复，不纳入本分支验收）\n${upstreamContextLines}\n\n` : ''}${toolsCatalogText ? `## 可按需调用的已安装插件（不挂画布直接执行）\n可通过 \`invoke_tool\` 指定 \`插件\`、\`工作目录\`（将作为插件 \`cwd\`）与 \`### 插件参数\` JSON 直接执行：\n${toolsCatalogText}\n\n` : ''}${logSections ? `## 相关节点日志证据\n${logSections}` : ''}
+${upstreamContextLines ? `## 上游祖先上下文（可用于诊断与按需 follow_up 修复，不纳入本分支验收）\n${upstreamContextLines}\n\n` : ''}${toolsCatalogText ? `## 可按需调用的已安装插件（不挂画布直接执行）\n可通过 \`invoke_tool\` 指定 \`插件\`、\`目标节点\`（用于继承该节点的上游上下文）、\`工作目录\`（将作为插件 \`cwd\`）与 \`### 插件参数\` JSON 直接执行：\n${toolsCatalogText}\n\n` : ''}${logSections ? `## 相关节点日志证据\n${logSections}` : ''}
 
 ${historyText ? `## 历史监工轨迹\n${historyText}` : ''}
 
 ## 决策准则（极其重要）
-1. **代码/业务 Bug 闭环**：如果测试/构建/校验节点失败、卡死，或进入 \`waiting(issues)\` / 完成后 \`treeView\` 中存在 \`failed\` 或 \`blocked\` 用例，**严禁调用 \`continue_node\` 跳过失败用例强行推进下游**（除非收到明确的 \`user_guidance\` 人工放行指令），应先分析根因：
+1. **监工移交节点 (\`waiting(supervisor)\` / \`SUPERVISOR_HANDOFF=true\`) 优先执行**：
+   - 当节点处于 \`waiting(supervisor)\` 或收到 \`node:handoff\` 触发时，表示该节点把具体任务指令移交给你亲自执行。
+   - **严禁直接调用 \`continue_node\` 跳过未完成的指令！**
+   - 必须严格按照节点指令逐步完成所有要求的操作：优先使用 \`invoke_tool\` 调用已安装插件（务必填写 \`目标节点: <该移交节点ID>\` 以便继承上游上下文并记录节点进度），必要时先用只读 \`shell\` 探测目录/git 状态。
+   - 若指令包含多个步骤（例如先提交代码、再推送、再调用部署插件、再发通知），按顺序逐个执行；每次 \`invoke_tool\` 完成后会回传 \`tool_run:completed\` 及其输出和 \`context\`，供下一步使用。
+   - **仅当确认该移交节点指令要求的全部操作都已完成后**，再对该节点调用 \`continue_node\` 将其标记完成并放行下游；在 \`### 结论\` 中简述执行结果，并可在 \`### 产出上下文\` 中回传关键键值（如 \`febaseUrl\`、\`commit\`、\`branch\`）和 \`外部链接\` 供下游节点继承。
+2. **代码/业务 Bug 闭环**：如果测试/构建/校验节点失败、卡死，或进入 \`waiting(issues)\` / 完成后 \`treeView\` 中存在 \`failed\` 或 \`blocked\` 用例，**严禁调用 \`continue_node\` 跳过失败用例强行推进下游**（除非收到明确的 \`user_guidance\` 人工放行指令），应先分析根因：
    - 若上游存在 \`followUp=READY\` 的编码/对话会话节点，优先使用 \`follow_up\` 向该节点发送**完整、结构化、可直接动手的修复指令**（包含失败用例名、报错栈、相关截图/报告路径、复现方式），设 \`完成后继续下游: false\`、\`等待完成: true\`，并在后续步骤中指定修复完成后要重新执行的节点（例如 \`后续动作: run_node\`、\`后续节点: <测试节点ID>\`、\`后续级联: true\`）。
    - 如果报错源于上游 \`daemon\` 服务崩溃或未就绪，先重启该 daemon 节点或修复代码后再重启服务并重跑测试。
-2. **卡死处理**：若节点触发 \`node:stalled\`，先看日志判断是慢速正常推进（用 \`wait\`）还是真正挂死（用 \`stop_node\`，必要时配合后续动作或在下一轮修复重跑）。
-3. **轻量环境自愈与只读探测**：仅当确认是环境类卡点（如端口占用、锁文件残留、缺失本地依赖、临时进程卡住）或需只读探测工作区结构（如识别多仓库工作区下哪个子目录有 git diff）且允许 shell 时，用 \`shell\` 执行简短安全命令。不要用 shell 直接越权篡改业务代码，也不要用 shell 绕过已有 CLI 插件（如已有 \`git-commit\` / \`git-push\` 等插件时优先用 \`invoke_tool\`）。
-4. **按需调用已安装插件 (\`invoke_tool\`)**：当系统提示词或目标要求执行未挂在画布上的边缘/收尾动作（例如在多子仓库工作区中对有改动的子目录执行提交、推送、合并等），且已安装插件目录中存在匹配插件时，使用 \`invoke_tool\` 并传入准确 \`工作目录\` 与 \`### 插件参数\`。对于标记为 \`policy=confirm(执行前需人工确认)\` 的插件，发起 \`invoke_tool\` 会自动向用户弹出确认卡片，确认后会自动执行并继续唤醒你。
-5. **人工闸门尊重**：若节点标有 \`HUMAN_GATE_ONLY=true\` 且处于 \`waiting\`，严禁调用 \`continue_node\` 自动放行，请使用 \`escalate\` 请人工确认。
-6. **等待中的会话节点与新增节点推进**：
-   - 如果普通 \`waiting\` 节点（非 \`HUMAN_GATE_ONLY\` 且非 \`waiting(issues)\`）卡在等待推进，且上游已有明确目标/任务未完成，可用 \`continue_node\` 推进或 \`follow_up\` 追加明确指示。
+3. **卡死处理**：若节点触发 \`node:stalled\`，先看日志判断是慢速正常推进（用 \`wait\`）还是真正挂死（用 \`stop_node\`，必要时配合后续动作或在下一轮修复重跑）。
+4. **轻量环境自愈与只读探测**：仅当确认是环境类卡点（如端口占用、锁文件残留、缺失本地依赖、临时进程卡住）或需只读探测工作区结构（如识别多仓库工作区下哪个子目录有 git diff）且允许 shell 时，用 \`shell\` 执行简短安全命令。不要用 shell 直接越权篡改业务代码，也不要用 shell 绕过已有 CLI 插件（如已有 \`git-commit\` / \`git-push\` 等插件时优先用 \`invoke_tool\`）。
+5. **按需调用已安装插件 (\`invoke_tool\`)**：当移交节点指令、系统提示词或目标要求执行未挂在画布上的操作（例如提交、推送、合并、部署、通知等），且已安装插件目录中存在匹配插件时，使用 \`invoke_tool\` 并传入准确 \`目标节点\`、\`工作目录\` 与 \`### 插件参数\`。对于标记为 \`policy=confirm(执行前需人工确认)\` 的插件，发起 \`invoke_tool\` 会自动向用户弹出确认卡片，确认后会自动执行并继续唤醒你。
+6. **人工闸门尊重**：若节点标有 \`HUMAN_GATE_ONLY=true\` 且处于 \`waiting\`，严禁调用 \`continue_node\` 自动放行，请使用 \`escalate\` 请人工确认。
+7. **等待中的会话节点与新增节点推进**：
+   - 如果普通 \`waiting\` 节点（非 \`HUMAN_GATE_ONLY\`、非 \`waiting(issues)\`、且非未完成的 \`waiting(supervisor)\`）卡在等待推进，且上游已有明确目标/任务未完成，可用 \`continue_node\` 推进或 \`follow_up\` 追加明确指示。
    - 如果触发 \`node:added\`（在已完成节点后动态新增了待执行节点，且该节点处于 \`idle\`），且当前无未解决的失败/阻塞项，使用 \`run_node\`（\`级联下游: true\`）启动新增节点推进流水线。
-7. **目标达成**：如果所有必要节点均 \`success\` 或 \`ready\`，无失败/阻塞用例，且满足系统提示词与 Goal 中的全部要求，返回 \`complete\`。
-8. **无法自动解决**：遇到需要人工凭证/权限、需求歧义、或连续无进展时，返回 \`escalate\` 并在 \`### 结论\` 中给出清晰排查结论与建议动作。
+8. **目标达成**：如果所有必要节点均 \`success\` 或 \`ready\`，无失败/阻塞用例，无未完成的 \`waiting(supervisor)\` 移交节点，且满足系统提示词与 Goal 中的全部要求，返回 \`complete\`。
+9. **无法自动解决**：遇到需要人工凭证/权限、需求歧义、或连续无进展时，返回 \`escalate\` 并在 \`### 结论\` 中给出清晰排查结论与建议动作。
 
 ## 输出格式（必须遵守，供人工阅读且便于程序解析）
-请使用清晰、简洁的中文 Markdown 回复，**不要输出裸 JSON**。固定包含 \`### 诊断\` 和 \`### 决策\` 两个段落，按动作需要附带 \`### 发送指令\`、\`### 插件参数\`、\`### 执行命令\` 或 \`### 结论\`：
+请使用清晰、简洁的中文 Markdown 回复，**不要输出裸 JSON**。固定包含 \`### 诊断\` 和 \`### 决策\` 两个段落，按动作需要附带 \`### 发送指令\`、\`### 插件参数\`、\`### 执行命令\`、\`### 产出上下文\` 或 \`### 结论\`：
 
 \`\`\`markdown
 ### 诊断
@@ -1046,7 +1113,7 @@ ${historyText ? `## 历史监工轨迹\n${historyText}` : ''}
 
 ### 决策
 - 动作：<follow_up | run_node | continue_node | stop_node | tree_select_and_run | invoke_tool | shell | wait | complete | escalate>
-- 目标节点：<nodeId，若无则省略此行>
+- 目标节点：<nodeId，若无则省略此行；执行移交节点期间 invoke_tool 也建议填该移交节点 ID>
 - 插件：<toolId，仅 invoke_tool 时填写>
 - 等待秒数：<仅 wait 时填写，如 30>
 - 级联下游：<true | false，仅 run_node / tree_select_and_run 时按需填写>
@@ -1054,6 +1121,7 @@ ${historyText ? `## 历史监工轨迹\n${historyText}` : ''}
 - 完成后继续下游：<true | false，仅 follow_up 时按需填写>
 - 选中用例：<逗号分隔的 treeNodeId，仅 tree_select_and_run 时填写>
 - 工作目录：<仅 invoke_tool 或 shell 需要指定目录时填写>
+- 外部链接：<可选，仅 continue_node 时按需回传链接>
 - 原因：<可选，简要说明本次调用或结论原因>
 - 后续动作：<run_node | continue_node | follow_up | stop_node，按需填写>
 - 后续节点：<nodeId，配合后续动作填写>
@@ -1072,8 +1140,13 @@ ${historyText ? `## 历史监工轨迹\n${historyText}` : ''}
 （仅动作是 shell 时提供）
 \`\`\`
 
+### 产出上下文
+\`\`\`json
+（可选：仅 continue_node 完成移交节点且需向下游传递键值上下文时提供 JSON 对象）
+\`\`\`
+
 ### 结论
-（仅 complete 或 escalate 时提供，说明验收结论或需要人工处理的建议）
+（complete、escalate 或 continue_node 完成移交节点时提供，说明执行摘要、验收结论或人工处理建议）
 \`\`\`
 
 省略当前动作不需要的可选行与可选段落，只保留真正相关的字段。`;
@@ -1418,6 +1491,8 @@ export async function runWatchLoop(options) {
   let sessionId = '';
   let sessionLink = '';
   let turnNumber = 0;
+  const handoffStepCounts = new Map();
+  const MAX_HANDOFF_STEPS = 16;
 
   const loadConfigFromSnapshot = (snap) => {
     const raw = snap.run?.supervisor?.config || {};
@@ -1512,6 +1587,11 @@ export async function runWatchLoop(options) {
         ? Array.from(new Set([...contextNodeIds, ...scopeNodeIds]))
         : undefined;
     const scopedNodes = getScopedToolNodes(snapshot);
+    const pendingHandoffNodes = getPendingHandoffNodes(snapshot);
+    const activeHandoffNode =
+      pendingHandoffNodes.find((n) => triggers.some((t) => t.nodeId === n.id)) ||
+      pendingHandoffNodes[0] ||
+      null;
 
     // Hydrate persisted supervisor session & circuit-breaker state (ensures continuity across pause/resume)
     if (!sessionId && supState?.context?.sessionId) {
@@ -1598,8 +1678,29 @@ export async function runWatchLoop(options) {
       },
     });
 
-    // Guardrail 1: Budget check (unless user explicitly sent fresh guidance)
-    if (!hasUserGuidance && interventions >= config.maxInterventions) {
+    // Guardrail 1: Budget check (unless user explicitly sent fresh guidance, or executing a pending handoff node within its step limit)
+    if (activeHandoffNode) {
+      const handoffSteps = handoffStepCounts.get(activeHandoffNode.id) || 0;
+      if (!hasUserGuidance && handoffSteps >= MAX_HANDOFF_STEPS) {
+        const targetTitle = findNodeTitle(snapshot, activeHandoffNode.id);
+        const reason = `移交节点「${targetTitle}」已执行 ${handoffSteps}/${MAX_HANDOFF_STEPS} 步仍未完成，已暂停并请求人工介入`;
+        await client.report({
+          status: 'escalated',
+          activeNodeId: activeHandoffNode.id,
+          summary: reason,
+          escalationReason: reason,
+          event: {
+            kind: 'escalate',
+            action: 'escalate',
+            nodeId: activeHandoffNode.id,
+            nodeTitle: targetTitle,
+            summary: reason,
+            ok: false,
+          },
+        });
+        return 0;
+      }
+    } else if (!hasUserGuidance && interventions >= config.maxInterventions) {
       const reason = `已达到最大监工介入次数上限 (${interventions}/${config.maxInterventions})，请人工检查后决定是否继续`;
       await client.report({
         status: 'escalated',
@@ -2132,22 +2233,89 @@ export async function runWatchLoop(options) {
           });
           return 0;
         }
+        const isHandoffNode = targetNode?.waitingReason === 'supervisor';
+        const isDedicatedHandoffSupervisor = Boolean(
+          snapshot.run?.handoffNodeId && snapshot.run.handoffNodeId === nodeId
+        );
+        const completionSummary = String(decision.reason || diagnosis || '').trim();
+        const completionOutput = String(decision.output || decision.reason || diagnosis || '').trim();
+        const completionContext =
+          decision.context && typeof decision.context === 'object' && !Array.isArray(decision.context)
+            ? decision.context
+            : undefined;
+        const completionExternalUrl =
+          typeof decision.externalUrl === 'string' && decision.externalUrl.trim()
+            ? decision.externalUrl.trim()
+            : undefined;
         await client.report({
           status: 'acting',
-          incrementInterventions: true,
+          incrementInterventions: !isHandoffNode,
           activeNodeId: nodeId,
-          summary: `放行节点「${targetTitle}」并继续下游`,
+          summary: isHandoffNode
+            ? `完成节点「${targetTitle}」指令并继续下游`
+            : `放行节点「${targetTitle}」并继续下游`,
           event: {
             kind: 'action',
             action: 'continue_node',
             nodeId,
             nodeTitle: targetTitle,
-            summary: `推进节点「${targetTitle}」继续下游`,
+            summary: isHandoffNode
+              ? `完成节点「${targetTitle}」指令并推进下游`
+              : `推进节点「${targetTitle}」继续下游`,
+            ...(isHandoffNode && completionSummary ? { detail: completionSummary } : {}),
           },
         });
         await client.continueNode(nodeId, {
-          ...(actionIncludedNodeIds ? { includedNodeIds: actionIncludedNodeIds } : {}),
+          ...(actionIncludedNodeIds && !isDedicatedHandoffSupervisor
+            ? { includedNodeIds: actionIncludedNodeIds }
+            : {}),
+          ...(isHandoffNode
+            ? {
+                ...(completionSummary ? { summary: completionSummary } : {}),
+                ...(completionOutput ? { output: completionOutput } : {}),
+                ...(completionContext ? { context: completionContext } : {}),
+                ...(completionExternalUrl ? { externalUrl: completionExternalUrl } : {}),
+              }
+            : {}),
         });
+        handoffStepCounts.delete(nodeId);
+        if (isDedicatedHandoffSupervisor) {
+          const doneReason = completionSummary || `节点「${targetTitle}」指令已执行完成并推进下游`;
+          await client.report({
+            status: 'completed',
+            activeNodeId: null,
+            summary: doneReason,
+            event: {
+              kind: 'complete',
+              action: 'complete',
+              nodeId,
+              nodeTitle: targetTitle,
+              summary: doneReason,
+              ok: true,
+            },
+          });
+          return 0;
+        }
+        const remainingHandoffs = pendingHandoffNodes.filter((n) => n.id !== nodeId);
+        if (remainingHandoffs.length > 0) {
+          const nextHandoff = remainingHandoffs[0];
+          const nextTitle = findNodeTitle(snapshot, nextHandoff.id);
+          pendingSyntheticTriggers.push({
+            id: `synth-handoff-${Date.now()}`,
+            kind: 'node:handoff',
+            timestamp: new Date().toISOString(),
+            nodeId: nextHandoff.id,
+            nodeTitle: nextTitle,
+            summary: `继续处理并行的待移交节点「${nextTitle}」`,
+            detail: {
+              waitingReason: 'supervisor',
+              ...(nextHandoff.handoffInstruction
+                ? { instruction: nextHandoff.handoffInstruction }
+                : {}),
+              ...(nextHandoff.cwd ? { cwd: nextHandoff.cwd } : {}),
+            },
+          });
+        }
         await client.report({
           status: 'watching',
           activeNodeId: null,
@@ -2203,7 +2371,8 @@ export async function runWatchLoop(options) {
         if (!toolId) {
           throw new Error('invoke_tool 动作缺少插件 ID (toolId)');
         }
-        const cwd = decision.cwd || findDefaultCwd(snapshot, decision.nodeId);
+        const contextNodeId = decision.nodeId || activeHandoffNode?.id || '';
+        const cwd = decision.cwd || findDefaultCwd(snapshot, contextNodeId);
         const params =
           decision.params && typeof decision.params === 'object' && !Array.isArray(decision.params)
             ? decision.params
@@ -2211,8 +2380,16 @@ export async function runWatchLoop(options) {
         const reason = String(decision.reason || diagnosis || '').trim();
         const globalAutoApprove = hasGlobalAutoApproveForTool(toolId, globalConfig);
 
+        if (activeHandoffNode) {
+          handoffStepCounts.set(
+            activeHandoffNode.id,
+            (handoffStepCounts.get(activeHandoffNode.id) || 0) + 1
+          );
+        }
+
         const invokeRes = await client.invokeTool({
           toolId,
+          ...(contextNodeId ? { nodeId: contextNodeId } : {}),
           cwd,
           params,
           ...(reason ? { reason } : {}),
@@ -2320,17 +2497,25 @@ export async function runWatchLoop(options) {
         if (blockReason) {
           throw new Error(blockReason);
         }
-        const cwd = decision.cwd || findDefaultCwd(snapshot, decision.nodeId);
+        const shellTargetNodeId = decision.nodeId || activeHandoffNode?.id || '';
+        const isHandoffShell = Boolean(activeHandoffNode);
+        if (activeHandoffNode) {
+          handoffStepCounts.set(
+            activeHandoffNode.id,
+            (handoffStepCounts.get(activeHandoffNode.id) || 0) + 1
+          );
+        }
+        const cwd = decision.cwd || findDefaultCwd(snapshot, shellTargetNodeId);
         await client.report({
           status: 'acting',
-          incrementInterventions: true,
-          activeNodeId: decision.nodeId || null,
-          summary: `执行环境修复命令`,
+          incrementInterventions: !isHandoffShell,
+          activeNodeId: shellTargetNodeId || null,
+          summary: isHandoffShell ? '执行探查/辅助命令' : '执行环境修复命令',
           event: {
             kind: 'action',
             action: 'shell',
-            ...(decision.nodeId ? { nodeId: decision.nodeId } : {}),
-            summary: `执行轻量环境修复：${cmd.slice(0, 120)}`,
+            ...(shellTargetNodeId ? { nodeId: shellTargetNodeId } : {}),
+            summary: `${isHandoffShell ? '执行命令' : '执行轻量环境修复'}：${cmd.slice(0, 120)}`,
             detail: `cwd: ${cwd}\n$ ${cmd}`,
           },
         });

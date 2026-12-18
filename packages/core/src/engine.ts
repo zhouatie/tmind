@@ -74,6 +74,13 @@ export interface RunWorkflowOptions {
   resolveIncludedNodeIds?: () => string[] | undefined;
 }
 
+export interface ContinueNodeCompletionPayload {
+  summary?: string;
+  output?: string;
+  context?: Record<string, string>;
+  externalUrl?: string;
+}
+
 export interface ContinueNodeOptions {
   runId?: string;
   inputs?: Record<string, unknown>;
@@ -81,6 +88,7 @@ export interface ContinueNodeOptions {
   includedNodeIds?: string[];
   paramOverridesByNode?: Record<string, Record<string, unknown>>;
   keepDaemons?: boolean;
+  completion?: ContinueNodeCompletionPayload;
   resolveDoc?: () => WorkflowDocument | undefined;
   resolveIncludedNodeIds?: () => string[] | undefined;
 }
@@ -417,6 +425,40 @@ export class ExecutionEngine extends EventEmitter {
 
   private emitLog(event: NodeLogEvent): void {
     this.emit('node:log', event);
+  }
+
+  appendNodeLog(
+    workflowId: string,
+    nodeId: string,
+    chunk: string,
+    options: { runId?: string; stream?: 'stdout' | 'stderr' | 'system' } = {}
+  ): void {
+    if (!chunk) return;
+    const normalized = normalizeRunId(options.runId);
+    const publicRunId = normalized === DEFAULT_RUN_ID ? undefined : normalized;
+    const key = stateKey(workflowId, normalized, nodeId);
+    const current = this.states.get(key);
+    if (!current) return;
+    if (current.logFile && fs.existsSync(path.dirname(current.logFile))) {
+      try {
+        fs.appendFileSync(current.logFile, chunk, 'utf-8');
+      } catch {
+        // ignore log append error
+      }
+    }
+    const nextState: NodeRuntimeState = {
+      ...current,
+      output: ((current.output || '') + chunk).slice(-MAX_OUTPUT_CHARS),
+    };
+    this.emitLog({
+      workflowId,
+      ...(publicRunId ? { runId: publicRunId } : {}),
+      nodeId,
+      stream: options.stream || 'system',
+      chunk,
+      timestamp: new Date().toISOString(),
+    });
+    this.emitState(nextState);
   }
 
   private applyCleanupAvailability(
@@ -1197,6 +1239,7 @@ export class ExecutionEngine extends EventEmitter {
     const publicRunId = runId === DEFAULT_RUN_ID ? undefined : runId;
     const shell = process.env.SHELL || '/bin/zsh';
     const awaitInputCodes = new Set(manifest.awaitInputExitCodes || []);
+    const handoffCodes = new Set(manifest.supervisorHandoff?.exitCodes || []);
 
     const state: NodeRuntimeState = {
       workflowId: doc.id,
@@ -1387,6 +1430,29 @@ export class ExecutionEngine extends EventEmitter {
         }
       }, 1000);
       stallCheckTimer.unref?.();
+
+      const resolveHandoffInstruction = (): string | undefined => {
+        const fileContext = readContextFile(contextFile);
+        if (fileContext?.supervisorInstruction && fileContext.supervisorInstruction.trim()) {
+          return fileContext.supervisorInstruction.trim();
+        }
+        if (manifest.supervisorHandoff?.instruction) {
+          const parsedJson = stdoutText ? parseOutputJson(stdoutText) : undefined;
+          const rendered = renderTemplate(manifest.supervisorHandoff.instruction, {
+            params: mergedParams,
+            inputs,
+            context: { ...baseContext, ...(state.resolvedContext || {}) },
+            parent: { output: '', outputFile: parentOutputFile },
+            node: { id: node.id, title: node.title },
+            output: { raw: stdoutText, json: parsedJson, context: fileContext },
+          }).trim();
+          if (rendered) {
+            return rendered;
+          }
+        }
+        const trimmedStdout = stdoutText.trim();
+        return trimmedStdout || undefined;
+      };
 
       const applyRuntimeProvides = () => {
         const fileContext = readContextFile(contextFile);
@@ -1601,7 +1667,12 @@ export class ExecutionEngine extends EventEmitter {
 
         if (state.status !== 'stopped') {
           if (isDaemon && !daemonReady) {
-            if (code !== null && code !== 0 && awaitInputCodes.has(code)) {
+            if (code !== null && code !== 0 && handoffCodes.has(code)) {
+              state.status = 'waiting';
+              state.waitingReason = 'supervisor';
+              applyRuntimeProvides();
+              state.handoffInstruction = resolveHandoffInstruction();
+            } else if (code !== null && code !== 0 && awaitInputCodes.has(code)) {
               state.status = 'waiting';
               state.waitingReason = 'input';
               applyRuntimeProvides();
@@ -1619,8 +1690,14 @@ export class ExecutionEngine extends EventEmitter {
             } else {
               state.status = 'success';
               state.waitingReason = undefined;
+              state.handoffInstruction = undefined;
               applyRuntimeProvides();
             }
+          } else if (code !== null && handoffCodes.has(code)) {
+            state.status = 'waiting';
+            state.waitingReason = 'supervisor';
+            applyRuntimeProvides();
+            state.handoffInstruction = resolveHandoffInstruction();
           } else if (code !== null && awaitInputCodes.has(code)) {
             state.status = 'waiting';
             state.waitingReason = 'input';
@@ -1984,15 +2061,75 @@ export class ExecutionEngine extends EventEmitter {
 
     const executedNodeIds = new Set<string>();
 
-    // Waiting node: confirm completion (e.g. user finished conversation externally) and run children
+    // Waiting node: confirm completion (e.g. user finished conversation externally or supervisor finished handoff) and run children
     if (current.status === 'waiting') {
       executedNodeIds.add(node.id);
       const isLiveChild = this.children.has(stateKey(initialDoc.id, runId, node.id));
+      const completion = options.completion;
+      const cleanedContext: Record<string, string> = {};
+      if (completion?.context && typeof completion.context === 'object') {
+        for (const [k, v] of Object.entries(completion.context)) {
+          if (!k || v === undefined || v === null) continue;
+          const str = typeof v === 'string' ? v.trim() : String(v).trim();
+          if (str) cleanedContext[k] = str;
+        }
+      }
+      const mergedContext =
+        Object.keys(cleanedContext).length > 0
+          ? { ...(current.resolvedContext || {}), ...cleanedContext }
+          : current.resolvedContext;
+
+      const completionText =
+        (typeof completion?.output === 'string' && completion.output.trim()
+          ? completion.output.trim()
+          : '') ||
+        (typeof completion?.summary === 'string' && completion.summary.trim()
+          ? completion.summary.trim()
+          : '');
+
+      let nextOutput = current.output || '';
+      if (completionText) {
+        const prefix = nextOutput && !nextOutput.endsWith('\n') ? '\n\n' : nextOutput ? '\n' : '';
+        const block = `${prefix}[supervisor] ${completionText}\n`;
+        nextOutput = (nextOutput + block).slice(-MAX_OUTPUT_CHARS);
+
+        const runDir = getRunDir(initialDoc.id, runId);
+        ensureDir(runDir);
+        const outputFile = current.outputFile || path.join(runDir, `${node.id}.out`);
+        const logFile = current.logFile || path.join(runDir, `${node.id}.log`);
+        try {
+          fs.writeFileSync(outputFile, `${completionText}\n`, 'utf-8');
+        } catch {
+          // ignore write error
+        }
+        try {
+          fs.appendFileSync(logFile, block, 'utf-8');
+        } catch {
+          // ignore log append error
+        }
+        this.emitLog({
+          workflowId: initialDoc.id,
+          ...(publicRunId ? { runId: publicRunId } : {}),
+          nodeId: node.id,
+          stream: 'system',
+          chunk: block,
+          timestamp: new Date().toISOString(),
+        });
+      }
+
+      const nextExternalUrl =
+        typeof completion?.externalUrl === 'string' && completion.externalUrl.trim()
+          ? completion.externalUrl.trim()
+          : current.externalUrl;
+
       this.emitState({
         ...current,
         status: isLiveChild ? 'ready' : 'success',
         waitingReason: undefined,
-        ...(isLiveChild ? {} : { endedAt: current.endedAt || new Date().toISOString() }),
+        output: nextOutput,
+        ...(mergedContext ? { resolvedContext: mergedContext } : {}),
+        ...(nextExternalUrl ? { externalUrl: nextExternalUrl } : {}),
+        ...(isLiveChild ? {} : { endedAt: new Date().toISOString() }),
       });
     }
 

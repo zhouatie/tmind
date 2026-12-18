@@ -96,6 +96,12 @@ export interface ToolConfigureConfig {
   saveInput?: 'template' | 'json-stdin';
 }
 
+export interface ToolSupervisorHandoffConfig {
+  exitCodes: number[];
+  instruction?: string;
+  autoStart?: boolean;
+}
+
 export interface ToolManifest {
   id: string;
   name: string;
@@ -120,6 +126,7 @@ export interface ToolManifest {
   params?: ToolParamField[];
   command: string;
   awaitInputExitCodes?: number[];
+  supervisorHandoff?: ToolSupervisorHandoffConfig;
   followUp?: ToolFollowUpConfig;
   cleanup?: ToolCleanupConfig;
   readyPattern?: string;
@@ -201,7 +208,8 @@ export interface NodeRuntimeState {
   runId?: string;
   nodeId: string;
   status: NodeRunStatus;
-  waitingReason?: 'input' | 'pause' | 'issues';
+  waitingReason?: 'input' | 'pause' | 'issues' | 'supervisor';
+  handoffInstruction?: string;
   pid?: number;
   command?: string;
   cwd?: string;
@@ -305,6 +313,7 @@ export interface SupervisorPendingToolApproval {
   toolId: string;
   toolName: string;
   toolIcon?: string;
+  nodeId?: string;
   cwd?: string;
   params: Record<string, unknown>;
   reason?: string;
@@ -317,6 +326,7 @@ export interface SupervisorConfig {
   goal?: string;
   systemPrompt?: string;
   anchorNodeId?: string;
+  handoffNodeId?: string;
   scopeNodeIds?: string[];
   contextNodeIds?: string[];
   label?: string;
@@ -368,6 +378,7 @@ export interface SupervisorRuntimeState {
   mode?: SupervisorMode;
   clientLabel?: string;
   anchorNodeId?: string;
+  handoffNodeId?: string;
   label?: string;
   scopeNodeIds?: string[];
   contextNodeIds?: string[];
