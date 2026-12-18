@@ -26,6 +26,7 @@ export interface WorkflowInputsDrawerProps {
   activeRun: WorkflowRun | null;
   runActionLabel: string;
   pinnedParamId?: string | null;
+  drawerModeBar?: React.ReactNode;
   onHoverParam?: (paramId: string | null, expectedPrevId?: string) => void;
   onFocusNode?: (nodeId: string) => void;
   onRenameWorkflow?: () => void;
@@ -46,6 +47,7 @@ export const WorkflowInputsDrawer: React.FC<WorkflowInputsDrawerProps> = ({
   activeRun,
   runActionLabel,
   pinnedParamId,
+  drawerModeBar,
   onHoverParam,
   onFocusNode,
   onRenameWorkflow,
@@ -193,6 +195,7 @@ export const WorkflowInputsDrawer: React.FC<WorkflowInputsDrawerProps> = ({
 
   return (
     <aside className="output-drawer">
+      {drawerModeBar}
       <div className="drawer-header">
         <h2 className="drawer-title">{activeRun ? activeRun.name : workflow.name}</h2>
         <div className="drawer-actions">
@@ -236,9 +239,11 @@ export const WorkflowInputsDrawer: React.FC<WorkflowInputsDrawerProps> = ({
           >
             <Icon name="play" color="#0071E3" />
           </button>
-          <button type="button" className="node-action-btn" title="关闭" onClick={onClose}>
-            <Icon name="close" />
-          </button>
+          {!drawerModeBar && (
+            <button type="button" className="node-action-btn" title="关闭" onClick={onClose}>
+              <Icon name="close" />
+            </button>
+          )}
         </div>
       </div>
 

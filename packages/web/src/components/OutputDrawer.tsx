@@ -9,6 +9,7 @@ import {
   type ImageAttachment,
 } from '../image-attachments';
 import { extractOutputImages, tokenizeOutputUrls } from '../output-rich';
+import { formatDurationText, formatNodeStatusLabel } from '../right-drawer';
 import type { NodeRuntimeState, ToolFollowUpConfig, WorkflowNode } from '../types';
 import { Icon } from './Icon';
 
@@ -21,6 +22,7 @@ export interface OutputDrawerProps {
   canEdit?: boolean;
   followUp?: ToolFollowUpConfig;
   canFollowUp?: boolean;
+  drawerModeBar?: React.ReactNode;
   onEdit?: () => void;
   onRun: () => void;
   onContinue?: () => void;
@@ -44,6 +46,7 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
   canEdit,
   followUp,
   canFollowUp,
+  drawerModeBar,
   onEdit,
   onRun,
   onContinue,
@@ -62,7 +65,11 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
   const fileInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
   const mountedRef = useRef(true);
+  const isNearBottomRef = useRef(true);
+  const prevTargetKeyRef = useRef<string>('');
   const copyTimerRef = useRef<number | null>(null);
+  const cmdCopyTimerRef = useRef<number | null>(null);
+
   const [draft, setDraft] = useState('');
   const [attachments, setAttachments] = useState<ImageAttachment[]>([]);
   const [uploadingCount, setUploadingCount] = useState(0);
@@ -71,6 +78,10 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
   const [sendError, setSendError] = useState<string | null>(null);
   const [brokenImages, setBrokenImages] = useState<Record<string, true>>({});
   const [copied, setCopied] = useState(false);
+  const [commandExpanded, setCommandExpanded] = useState(false);
+  const [commandCopied, setCommandCopied] = useState(false);
+  const [hasUnseenOutput, setHasUnseenOutput] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const outputText = runtime?.output || '';
   const outputImages = useMemo(() => extractOutputImages(outputText), [outputText]);
@@ -104,6 +115,13 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
       status === 'failed' ||
       status === 'stopped');
 
+  const statusLabel = formatNodeStatusLabel(status, runtime?.waitingReason);
+  const durationText = formatDurationText(runtime?.startedAt, runtime?.endedAt, nowMs);
+  const showExitCode =
+    typeof runtime?.exitCode === 'number' &&
+    runtime.exitCode !== 0 &&
+    (status === 'failed' || status === 'stopped');
+
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -111,6 +129,10 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
       if (copyTimerRef.current !== null) {
         window.clearTimeout(copyTimerRef.current);
         copyTimerRef.current = null;
+      }
+      if (cmdCopyTimerRef.current !== null) {
+        window.clearTimeout(cmdCopyTimerRef.current);
+        cmdCopyTimerRef.current = null;
       }
     };
   }, []);
@@ -124,17 +146,44 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
     setSendError(null);
     setBrokenImages({});
     setCopied(false);
+    setCommandExpanded(false);
+    setCommandCopied(false);
+    setHasUnseenOutput(false);
+    isNearBottomRef.current = true;
     if (copyTimerRef.current !== null) {
       window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = null;
     }
+    if (cmdCopyTimerRef.current !== null) {
+      window.clearTimeout(cmdCopyTimerRef.current);
+      cmdCopyTimerRef.current = null;
+    }
   }, [node.id, runtime?.runId]);
 
   useEffect(() => {
-    if (outputRef.current) {
-      outputRef.current.scrollTop = outputRef.current.scrollHeight;
+    if (!isActive || !runtime?.startedAt || runtime?.endedAt) return;
+    setNowMs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isActive, runtime?.startedAt, runtime?.endedAt]);
+
+  useEffect(() => {
+    const el = outputRef.current;
+    if (!el) return;
+    const targetKey = `${node.id}:${runtime?.runId ?? ''}`;
+    const switchedTarget = prevTargetKeyRef.current !== targetKey;
+    prevTargetKeyRef.current = targetKey;
+
+    if (switchedTarget || isNearBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+      isNearBottomRef.current = true;
+      setHasUnseenOutput(false);
+    } else if (outputText) {
+      setHasUnseenOutput(true);
     }
-  }, [runtime?.output]);
+  }, [outputText, node.id, runtime?.runId]);
 
   useEffect(() => {
     if (
@@ -153,6 +202,25 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
     el.style.height = 'auto';
     el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
   }, [draft]);
+
+  const handleOutputScroll = () => {
+    const el = outputRef.current;
+    if (!el) return;
+    const distanceToBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distanceToBottom <= 48;
+    isNearBottomRef.current = nearBottom;
+    if (nearBottom) {
+      setHasUnseenOutput(false);
+    }
+  };
+
+  const scrollToBottom = () => {
+    const el = outputRef.current;
+    if (!el) return;
+    el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' });
+    isNearBottomRef.current = true;
+    setHasUnseenOutput(false);
+  };
 
   const handleUploadFiles = async (rawFiles: File[]) => {
     if (isRunning || sending || rawFiles.length === 0) return;
@@ -307,101 +375,176 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
     }, 1800);
   };
 
+  const handleCopyCommand = async (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!runtime?.command) return;
+    const ok = await copyTextToClipboard(runtime.command);
+    if (!mountedRef.current || !ok) return;
+    setCommandCopied(true);
+    if (cmdCopyTimerRef.current !== null) {
+      window.clearTimeout(cmdCopyTimerRef.current);
+    }
+    cmdCopyTimerRef.current = window.setTimeout(() => {
+      cmdCopyTimerRef.current = null;
+      if (mountedRef.current) {
+        setCommandCopied(false);
+      }
+    }, 1800);
+  };
+
   return (
-    <aside className="output-drawer">
-      <div className="drawer-header">
-        <h2
-          className="drawer-title"
-          title={displayDetail ? `${displayTitle} · ${displayDetail}` : displayTitle}
-        >
-          <span>{displayTitle}</span>
-          {displayDetail && <span className="drawer-title-detail">{displayDetail}</span>}
-        </h2>
-        <div className="drawer-actions">
-          {treeViewFile && onOpenTreeView && (
-            <button
-              type="button"
-              className="node-action-btn accent"
-              title="打开导图视图"
-              onClick={onOpenTreeView}
+    <aside className="output-drawer" aria-label="节点日志">
+      {drawerModeBar}
+
+      <div className="drawer-header drawer-header--stacked">
+        <div className="drawer-header-main">
+          <div className="drawer-title-row">
+            <span className={`status-dot ${status}`} aria-hidden="true" />
+            <h2
+              className="drawer-title"
+              title={displayDetail ? `${displayTitle} · ${displayDetail}` : displayTitle}
             >
-              <Icon name="hierarchy" color="#0071E3" />
-            </button>
-          )}
-          {externalUrl && onOpenExternal && !isWaiting && (
-            <button
-              type="button"
-              className="node-action-btn"
-              title="外部打开"
-              onClick={() => onOpenExternal(externalUrl)}
-            >
-              <Icon name="external" />
-            </button>
-          )}
-          {showHeaderContinue && (
-            <button
-              type="button"
-              className="node-action-btn"
-              title={status === 'success' || status === 'ready' ? '继续下游' : '从此继续'}
-              onClick={onContinue}
-            >
-              <Icon name="continue" />
-            </button>
-          )}
-          {showHeaderCleanup && onCleanup && (
-            <button
-              type="button"
-              className="node-action-btn"
-              title="清理资源"
-              disabled={isCleaning}
-              onClick={onCleanup}
-            >
-              <Icon name="cleanup" />
-            </button>
-          )}
-          {onPromoteToQuickNode && (
-            <button
-              type="button"
-              className={`node-action-btn ${isPromoted ? '' : 'accent'}`}
-              title={
-                isPromoted
-                  ? '已转为手动节点'
-                  : promoteTargetLabel
-                    ? `转为「${promoteTargetLabel}」下的手动节点`
-                    : '转为手动节点'
-              }
-              aria-label={isPromoted ? '已转为手动节点' : '转为手动节点'}
-              disabled={isPromoted}
-              onClick={onPromoteToQuickNode}
-            >
-              <Icon
-                name={isPromoted ? 'check' : 'bookmark-add'}
-                color={isPromoted ? '#248A3D' : '#0071E3'}
-              />
-            </button>
-          )}
-          {canEdit && onEdit && (
-            <button type="button" className="node-action-btn" title="编辑参数" onClick={onEdit}>
-              <Icon name="edit" />
-            </button>
-          )}
-          {node.kind === 'tool' &&
-            (isActive ? (
-              <button type="button" className="node-action-btn" title="停止" onClick={onStop}>
-                <Icon name="stop" />
+              {displayTitle}
+            </h2>
+          </div>
+          <div className="drawer-actions">
+            {treeViewFile && onOpenTreeView && (
+              <button
+                type="button"
+                className="node-action-btn accent"
+                title="打开导图视图"
+                onClick={onOpenTreeView}
+              >
+                <Icon name="hierarchy" color="#0071E3" />
               </button>
-            ) : (
-              <button type="button" className="node-action-btn" title="重新执行" onClick={onRun}>
-                <Icon name="play" />
+            )}
+            {externalUrl && onOpenExternal && !isWaiting && (
+              <button
+                type="button"
+                className="node-action-btn"
+                title="外部打开"
+                onClick={() => onOpenExternal(externalUrl)}
+              >
+                <Icon name="external" />
               </button>
-            ))}
-          <button type="button" className="node-action-btn" title="关闭" onClick={onClose}>
-            <Icon name="close" />
-          </button>
+            )}
+            {showHeaderContinue && (
+              <button
+                type="button"
+                className="node-action-btn"
+                title={status === 'success' || status === 'ready' ? '继续下游' : '从此继续'}
+                onClick={onContinue}
+              >
+                <Icon name="continue" />
+              </button>
+            )}
+            {showHeaderCleanup && onCleanup && (
+              <button
+                type="button"
+                className="node-action-btn"
+                title="清理资源"
+                disabled={isCleaning}
+                onClick={onCleanup}
+              >
+                <Icon name="cleanup" />
+              </button>
+            )}
+            {onPromoteToQuickNode && (
+              <button
+                type="button"
+                className={`node-action-btn ${isPromoted ? '' : 'accent'}`}
+                title={
+                  isPromoted
+                    ? '已转为手动节点'
+                    : promoteTargetLabel
+                      ? `转为「${promoteTargetLabel}」下的手动节点`
+                      : '转为手动节点'
+                }
+                aria-label={isPromoted ? '已转为手动节点' : '转为手动节点'}
+                disabled={isPromoted}
+                onClick={onPromoteToQuickNode}
+              >
+                <Icon
+                  name={isPromoted ? 'check' : 'bookmark-add'}
+                  color={isPromoted ? '#248A3D' : '#0071E3'}
+                />
+              </button>
+            )}
+            {canEdit && onEdit && (
+              <button type="button" className="node-action-btn" title="编辑参数" onClick={onEdit}>
+                <Icon name="edit" />
+              </button>
+            )}
+            {node.kind === 'tool' &&
+              (isActive ? (
+                <button type="button" className="node-action-btn" title="停止" onClick={onStop}>
+                  <Icon name="stop" />
+                </button>
+              ) : (
+                <button type="button" className="node-action-btn" title="重新执行" onClick={onRun}>
+                  <Icon name="play" />
+                </button>
+              ))}
+            {!drawerModeBar && (
+              <button type="button" className="node-action-btn" title="关闭" onClick={onClose}>
+                <Icon name="close" />
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="drawer-meta-line">
+          <span className={`drawer-meta-status is-${status}`}>{statusLabel}</span>
+          {durationText && (
+            <>
+              <span className="drawer-meta-sep" aria-hidden="true">·</span>
+              <span className="drawer-meta-num">{durationText}</span>
+            </>
+          )}
+          {showExitCode && (
+            <>
+              <span className="drawer-meta-sep" aria-hidden="true">·</span>
+              <span className="drawer-meta-danger">exit {runtime.exitCode}</span>
+            </>
+          )}
+          {displayDetail && (
+            <>
+              <span className="drawer-meta-sep" aria-hidden="true">·</span>
+              <span className="drawer-meta-detail" title={displayDetail}>
+                {displayDetail}
+              </span>
+            </>
+          )}
         </div>
       </div>
 
-      {runtime?.command && <div className="drawer-command">$ {runtime.command}</div>}
+      {runtime?.command && (
+        <div
+          className={`drawer-command-bar ${commandExpanded ? 'is-expanded' : ''}`}
+          role="button"
+          tabIndex={0}
+          aria-expanded={commandExpanded}
+          title={commandExpanded ? '点击收起命令' : '点击展开完整命令'}
+          onClick={() => setCommandExpanded((v) => !v)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              setCommandExpanded((v) => !v);
+            }
+          }}
+        >
+          <code className="drawer-command-text">$ {runtime.command}</code>
+          <button
+            type="button"
+            className={`node-action-btn drawer-command-copy${commandCopied ? ' is-copied' : ''}`}
+            title={commandCopied ? '已复制命令' : '复制命令'}
+            aria-label={commandCopied ? '已复制命令' : '复制命令'}
+            onClick={(e) => void handleCopyCommand(e)}
+          >
+            <Icon name={commandCopied ? 'check' : 'copy'} color={commandCopied ? '#248A3D' : undefined} />
+          </button>
+        </div>
+      )}
 
       {visibleImages.length > 0 && (
         <div
@@ -435,7 +578,7 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
 
       {outputText ? (
         <div className="drawer-output-wrap">
-          <pre ref={outputRef} className="drawer-output">
+          <pre ref={outputRef} className="drawer-output" onScroll={handleOutputScroll}>
             {outputTokens.map((token, idx) =>
               token.type === 'url' ? (
                 <a
@@ -459,18 +602,30 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
             aria-label={copied ? '已复制' : '复制日志'}
             onClick={() => void handleCopyOutput()}
           >
-            <Icon name={copied ? 'check' : 'copy'} color={copied ? '#248a3d' : undefined} />
+            <Icon name={copied ? 'check' : 'copy'} color={copied ? '#248A3D' : undefined} />
           </button>
+          {hasUnseenOutput && (
+            <button
+              type="button"
+              className="drawer-scroll-bottom-btn"
+              onClick={scrollToBottom}
+            >
+              <Icon name="chevron-down" color="#0071E3" />
+              <span>回到底部</span>
+            </button>
+          )}
         </div>
       ) : runtime?.error ? (
         <div className="drawer-body">
-          <div className="error-text">{runtime.error}</div>
+          <div className="drawer-error-block">{runtime.error}</div>
         </div>
       ) : (
-        <div className="drawer-empty">无输出</div>
+        <div className="drawer-empty">
+          {isRunning ? '执行中，等待输出…' : '暂无日志输出'}
+        </div>
       )}
 
-      {sendError && <div className="error-text">{sendError}</div>}
+      {sendError && <div className="error-text drawer-send-error">{sendError}</div>}
 
       {isWaiting && (
         <div className="drawer-continue-bar">

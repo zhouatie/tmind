@@ -1,5 +1,7 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { GlobalRunItem } from '../types';
+import { copyTextToClipboard } from '../clipboard';
+import { formatGlobalRunItemReference } from '../run-reference';
 import {
   filterGlobalRuns,
   formatRelativeTime,
@@ -56,6 +58,37 @@ export const RunsSidebar: React.FC<RunsSidebarProps> = ({
   const [archivedExpanded, setArchivedExpanded] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const [copiedItemKey, setCopiedItemKey] = useState<string | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleCopyItemReference = async (itemKey: string, item: GlobalRunItem) => {
+    const text = formatGlobalRunItemReference(item);
+    if (!text) return;
+    const ok = await copyTextToClipboard(text);
+    if (!mountedRef.current || !ok) return;
+    setCopiedItemKey(itemKey);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = window.setTimeout(() => {
+      copyTimerRef.current = null;
+      if (mountedRef.current) {
+        setCopiedItemKey(null);
+      }
+    }, 1800);
+  };
 
   const filteredItems = useMemo(
     () => filterGlobalRuns(items, searchQuery),
@@ -223,11 +256,14 @@ export const RunsSidebar: React.FC<RunsSidebarProps> = ({
                   {!collapsed && (
                     <div className="runs-sidebar-list">
                       {group.runs.map((item) => {
+                        const itemKey = `${item.workflowId}:${item.id}`;
                         const selected = isSelectedItem(item);
+                        const isCopied = copiedItemKey === itemKey;
+                        const canCopy = Boolean(formatGlobalRunItemReference(item));
                         const canStop = item.status === 'running' || item.status === 'ready';
                         const canCleanup = (item.cleanableCount || 0) > 0;
                         const canArchive = !item.isBlueprint;
-                        const hasActions = canStop || canCleanup || canArchive;
+                        const hasActions = canCopy || canStop || canCleanup || canArchive;
                         const showStatusText = shouldShowRunStatusLabel(item.status);
                         const statusLabel = getRunStatusLabel(item.status);
                         const relTime = formatRelativeTime(
@@ -240,14 +276,19 @@ export const RunsSidebar: React.FC<RunsSidebarProps> = ({
                           item.toolName !== item.name
                             ? `${item.toolName} · ${item.name}`
                             : item.name;
+                        const copyTitle = isCopied
+                          ? '已复制'
+                          : item.isBlueprint
+                            ? '复制流水线信息'
+                            : '复制流水线与运行时信息';
                         return (
                           <div
-                            key={`${item.workflowId}:${item.id}`}
+                            key={itemKey}
                             role="button"
                             tabIndex={0}
                             className={`runs-sidebar-item ${selected ? 'is-selected' : ''} ${
                               hasActions ? 'has-hover-action' : ''
-                            }`}
+                            } ${isCopied ? 'is-copied-item' : ''}`}
                             onClick={() => onSelectRun(item)}
                             onKeyDown={(e) => {
                               if (e.key === 'Enter' || e.key === ' ') {
@@ -285,6 +326,23 @@ export const RunsSidebar: React.FC<RunsSidebarProps> = ({
                               )}
                               {hasActions && (
                                 <span className="runs-sidebar-item-actions">
+                                  {canCopy && (
+                                    <button
+                                      type="button"
+                                      className={`node-action-btn${isCopied ? ' is-copied' : ''}`}
+                                      title={copyTitle}
+                                      aria-label={`${copyTitle} ${item.name}`}
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        void handleCopyItemReference(itemKey, item);
+                                      }}
+                                    >
+                                      <Icon
+                                        name={isCopied ? 'check' : 'copy'}
+                                        color={isCopied ? '#248A3D' : undefined}
+                                      />
+                                    </button>
+                                  )}
                                   {canCleanup && (
                                     <button
                                       type="button"
@@ -368,19 +426,23 @@ export const RunsSidebar: React.FC<RunsSidebarProps> = ({
           {(archivedExpanded || (hasSearch && archivedRuns.length > 0)) && (
             <div className="runs-sidebar-history-list">
               {archivedRuns.map((item) => {
+                const itemKey = `${item.workflowId}:${item.id}`;
                 const selected = isSelectedItem(item);
+                const isCopied = copiedItemKey === itemKey;
+                const canCopy = Boolean(formatGlobalRunItemReference(item));
                 const relTime = formatRelativeTime(
                   item.archivedAt || item.endedAt || item.updatedAt,
                   nowMs
                 );
+                const copyTitle = isCopied ? '已复制' : '复制流水线与运行时信息';
                 return (
                   <div
-                    key={`${item.workflowId}:${item.id}`}
+                    key={itemKey}
                     role="button"
                     tabIndex={0}
                     className={`runs-sidebar-item is-history has-hover-action ${
                       selected ? 'is-selected' : ''
-                    }`}
+                    } ${isCopied ? 'is-copied-item' : ''}`}
                     onClick={() => onSelectRun(item)}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
@@ -416,6 +478,23 @@ export const RunsSidebar: React.FC<RunsSidebarProps> = ({
                     <span className="runs-sidebar-item-trailing">
                       <span className="runs-sidebar-item-time">{relTime}</span>
                       <span className="runs-sidebar-item-actions">
+                        {canCopy && (
+                          <button
+                            type="button"
+                            className={`node-action-btn${isCopied ? ' is-copied' : ''}`}
+                            title={copyTitle}
+                            aria-label={`${copyTitle} ${item.name}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleCopyItemReference(itemKey, item);
+                            }}
+                          >
+                            <Icon
+                              name={isCopied ? 'check' : 'copy'}
+                              color={isCopied ? '#248A3D' : undefined}
+                            />
+                          </button>
+                        )}
                         {(item.cleanableCount || 0) > 0 && (
                           <button
                             type="button"

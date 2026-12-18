@@ -74,6 +74,13 @@ import { OutputDrawer } from './components/OutputDrawer';
 import { WorkflowInputsDrawer } from './components/WorkflowInputsDrawer';
 import { WorkflowMemoDrawer } from './components/WorkflowMemoDrawer';
 import { SupervisorDrawer, formatSupervisorStatusLabel } from './components/SupervisorDrawer';
+import { DrawerModeBar } from './components/DrawerModeBar';
+import {
+  getNodeTabDot,
+  getSupervisorTabDot,
+  resolveNodeLogTabTarget,
+  type RightDrawerTab,
+} from './right-drawer';
 import { NodeSupervisorModal } from './components/NodeSupervisorModal';
 import { RunsSidebar } from './components/RunsSidebar';
 import { ToolsModal } from './components/ToolsModal';
@@ -153,6 +160,7 @@ import {
 } from './workflow-memo';
 import {
   buildClipboardEnvelope,
+  copyTextToClipboard,
   parseClipboardEnvelope,
   readClipboardStorage,
   resolvePasteTargetParentId,
@@ -161,6 +169,7 @@ import {
   writeSystemClipboard,
   type NodeClipboardEnvelope,
 } from './clipboard';
+import { formatWorkflowRunReference } from './run-reference';
 import {
   decodeMemoScopeKey,
   encodeMemoScopeKey,
@@ -245,6 +254,8 @@ const WorkspaceCanvas: React.FC = () => {
     readClipboardStorage()
   );
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [copiedRunRef, setCopiedRunRef] = useState(false);
+  const copiedRunRefTimerRef = useRef<number | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [nodePicker, setNodePicker] = useState<NodePickerState | null>(null);
   const [pendingTool, setPendingTool] = useState<PendingToolState | null>(null);
@@ -425,6 +436,7 @@ const WorkspaceCanvas: React.FC = () => {
       return;
     }
     setShowMemoDrawer(false);
+    setShowSupervisorDrawer(false);
     setActiveToolRun(null);
     activeToolRunIdRef.current = null;
     setSelectedNodeIds((prev) =>
@@ -2677,6 +2689,7 @@ const WorkspaceCanvas: React.FC = () => {
     (run: ToolRun) => {
       viewSwitchGuardRef.current.begin();
       setShowMemoDrawer(false);
+      setShowSupervisorDrawer(false);
       setContextMenu(null);
       setNodePicker(null);
       setPinnedParamId(null);
@@ -3012,6 +3025,7 @@ const WorkspaceCanvas: React.FC = () => {
     setNodePicker(null);
     setPinnedParamId(null);
     setHoveredParamId(null);
+    setShowSupervisorDrawer(false);
     setActiveToolRun(null);
     activeToolRunIdRef.current = null;
     clearSelection();
@@ -4216,6 +4230,13 @@ const WorkspaceCanvas: React.FC = () => {
         return;
       }
 
+      if (e.key === 'Escape' && !isEditable && !hasOpenDropdown && showSupervisorDrawer) {
+        e.preventDefault();
+        e.stopPropagation();
+        setShowSupervisorDrawer(false);
+        return;
+      }
+
       if (e.key === 'Escape' && !isEditable && !hasOpenDropdown && activeToolRun) {
         e.preventDefault();
         e.stopPropagation();
@@ -4360,11 +4381,15 @@ const WorkspaceCanvas: React.FC = () => {
         return;
       }
 
-      if (e.key === 'Escape' && (selectedNodeIds.size > 0 || pinnedParamId || showMemoDrawer)) {
+      if (
+        e.key === 'Escape' &&
+        (selectedNodeIds.size > 0 || pinnedParamId || showMemoDrawer || showSupervisorDrawer)
+      ) {
         e.preventDefault();
         e.stopPropagation();
         setPinnedParamId(null);
         setShowMemoDrawer(false);
+        setShowSupervisorDrawer(false);
         clearSelection();
         return;
       }
@@ -4457,6 +4482,7 @@ const WorkspaceCanvas: React.FC = () => {
     cleanupConfirm,
     showInputsModal,
     showMemoDrawer,
+    showSupervisorDrawer,
     showStartRunModal,
     showNewWorkflowModal,
     deletingWorkflow,
@@ -4594,6 +4620,59 @@ const WorkspaceCanvas: React.FC = () => {
     return Boolean(runs.find((r) => r.id === activeRunId)?.archivedAt);
   }, [activeRun, activeRunId, runs]);
 
+  const activeRunName = useMemo(() => {
+    if (!activeRunId) return null;
+    if (activeRun && activeRun.id === activeRunId) {
+      return activeRun.name;
+    }
+    return runs.find((r) => r.id === activeRunId)?.name ?? null;
+  }, [activeRun, activeRunId, runs]);
+
+  const activeRunReferenceText = useMemo(() => {
+    if (!activeWorkflow) return '';
+    return formatWorkflowRunReference({
+      workflowId: activeWorkflow.id,
+      workflowName: activeWorkflow.name,
+      runId: activeRunId,
+      runName: activeRunName,
+    });
+  }, [activeWorkflow, activeRunId, activeRunName]);
+
+  useEffect(() => {
+    setCopiedRunRef(false);
+    if (copiedRunRefTimerRef.current !== null) {
+      window.clearTimeout(copiedRunRefTimerRef.current);
+      copiedRunRefTimerRef.current = null;
+    }
+  }, [activeWorkflow?.id, activeRunId]);
+
+  useEffect(
+    () => () => {
+      if (copiedRunRefTimerRef.current !== null) {
+        window.clearTimeout(copiedRunRefTimerRef.current);
+        copiedRunRefTimerRef.current = null;
+      }
+    },
+    []
+  );
+
+  const handleCopyActiveRunReference = useCallback(async () => {
+    if (!activeRunReferenceText) return;
+    const ok = await copyTextToClipboard(activeRunReferenceText);
+    if (!ok) {
+      showToast('复制失败');
+      return;
+    }
+    setCopiedRunRef(true);
+    if (copiedRunRefTimerRef.current !== null) {
+      window.clearTimeout(copiedRunRefTimerRef.current);
+    }
+    copiedRunRefTimerRef.current = window.setTimeout(() => {
+      copiedRunRefTimerRef.current = null;
+      setCopiedRunRef(false);
+    }, 1800);
+  }, [activeRunReferenceText, showToast]);
+
   const globalSummary = useMemo(() => summarizeGlobalRuns(globalRuns), [globalRuns]);
   const openToolsShortcutLabel = useMemo(() => getOpenToolsShortcutLabel(), []);
   const globalRunsTooltip = useMemo(
@@ -4607,6 +4686,71 @@ const WorkspaceCanvas: React.FC = () => {
       activeToolRun ||
       (selectedNode && displayWorkflow)
   );
+  const canShowRunDrawerTabs = Boolean(activeWorkflow && activeRunId);
+  const supervisorTabDot = useMemo(
+    () => getSupervisorTabDot(supervisorSessions, activeSupervisorIds),
+    [supervisorSessions, activeSupervisorIds]
+  );
+  const nodeTabDot = useMemo(() => {
+    if (activeToolRun) return getNodeTabDot(activeToolRun.state.status);
+    if (selectedNode?.kind === 'tool') return getNodeTabDot(states[selectedNode.id]?.status);
+    return null;
+  }, [activeToolRun, selectedNode, states]);
+
+  const handleCloseRightDrawer = useCallback(() => {
+    setShowSupervisorDrawer(false);
+    setShowMemoDrawer(false);
+    setActiveToolRun(null);
+    activeToolRunIdRef.current = null;
+    setPinnedParamId(null);
+    setHoveredParamId(null);
+    clearSelection();
+  }, [clearSelection]);
+
+  const handleSelectRightDrawerTab = useCallback(
+    (tab: RightDrawerTab) => {
+      setShowMemoDrawer(false);
+      if (tab === 'supervisor') {
+        setShowSupervisorDrawer(true);
+        return;
+      }
+      setShowSupervisorDrawer(false);
+      const fallbackNodeId = resolveNodeLogTabTarget({
+        workflow: displayWorkflow,
+        hasActiveToolRun: Boolean(activeToolRun),
+        selectedNode,
+        states,
+        activeSupervisorSession,
+        activeSupervisorEvents,
+      });
+      if (fallbackNodeId) {
+        selectSingleNode(fallbackNodeId);
+        ensureNodeVisible(fallbackNodeId, true);
+      }
+    },
+    [
+      activeSupervisorEvents,
+      activeSupervisorSession,
+      activeToolRun,
+      displayWorkflow,
+      ensureNodeVisible,
+      selectSingleNode,
+      selectedNode,
+      states,
+    ]
+  );
+
+  const renderRunDrawerModeBar = (activeTab: RightDrawerTab) =>
+    canShowRunDrawerTabs ? (
+      <DrawerModeBar
+        activeTab={activeTab}
+        onSelectTab={handleSelectRightDrawerTab}
+        nodeDot={nodeTabDot}
+        supervisorDot={supervisorTabDot}
+        onClose={handleCloseRightDrawer}
+      />
+    ) : undefined;
+
   const isSingleToolSelection = selectedNodeIds.size === 1 && selectedToolNodeIds.length === 1;
 
   const hasWaiting = waitingNodeIds.length > 0;
@@ -4720,6 +4864,35 @@ const WorkspaceCanvas: React.FC = () => {
                 variant="topbar"
               />
             </>
+          )}
+
+          {activeWorkflow && activeRunReferenceText && (
+            <button
+              type="button"
+              className={`icon-btn icon-btn--ghost icon-btn-square topbar-copy-ref-btn${
+                copiedRunRef ? ' is-copied' : ''
+              }`}
+              title={
+                copiedRunRef
+                  ? '已复制'
+                  : activeRunId
+                    ? '复制当前流水线与运行时信息'
+                    : '复制当前流水线信息'
+              }
+              aria-label={
+                copiedRunRef
+                  ? '已复制'
+                  : activeRunId
+                    ? '复制当前流水线与运行时信息'
+                    : '复制当前流水线信息'
+              }
+              onClick={() => void handleCopyActiveRunReference()}
+            >
+              <Icon
+                name={copiedRunRef ? 'check' : 'copy'}
+                color={copiedRunRef ? '#248A3D' : undefined}
+              />
+            </button>
           )}
         </div>
 
@@ -4865,8 +5038,9 @@ const WorkspaceCanvas: React.FC = () => {
                 type="button"
                 className={`icon-btn icon-btn--ghost supervisor-topbar-btn ${
                   isActive ? 'is-active' : anyEscalated ? 'is-escalated' : ''
-                }`}
+                } ${showSupervisorDrawer ? 'is-open' : ''}`}
                 title={label}
+                aria-pressed={showSupervisorDrawer}
                 onClick={() => {
                   setShowMemoDrawer(false);
                   setShowSupervisorDrawer((prev) => !prev);
@@ -5350,6 +5524,12 @@ const WorkspaceCanvas: React.FC = () => {
               ? `${firstSelectedNode?.title || '选中分支'} (${canvasSelectionScope.includedNodeIds.length})`
               : `选中 ${selectedToolNodeIds.length} 项 (${canvasSelectionScope.includedNodeIds.length})`
             : undefined;
+        const nodeTitleById = new Map<string, string>(
+          (displayWorkflow?.nodes || []).map((n) => [
+            n.id,
+            n.title || states[n.id]?.resolvedTitle || n.resolvedTitle || n.id,
+          ])
+        );
         return (
           <SupervisorDrawer
             sessions={supervisorSessions}
@@ -5360,6 +5540,8 @@ const WorkspaceCanvas: React.FC = () => {
             selectedScopeNodeIds={canvasSelectionScope?.includedNodeIds}
             selectedScopeTargetIds={selectedToolNodeIds.length > 0 ? selectedToolNodeIds : undefined}
             selectedScopeLabel={selectedScopeLabel}
+            nodeTitleById={nodeTitleById}
+            drawerModeBar={renderRunDrawerModeBar('supervisor')}
             onStart={async (cfg) => {
               const res = await api.startRunSupervisor(activeWorkflow.id, activeRunId, cfg);
               const sid = res.state.id || 'default';
@@ -5479,7 +5661,7 @@ const WorkspaceCanvas: React.FC = () => {
               handleFocusNode(nodeId);
             }}
             onOpenExternal={handleOpenExternal}
-            onClose={() => setShowSupervisorDrawer(false)}
+            onClose={handleCloseRightDrawer}
           />
         );
       })()}
@@ -5517,6 +5699,7 @@ const WorkspaceCanvas: React.FC = () => {
               canEdit={Boolean(standaloneInstalled)}
               followUp={standaloneFollowUp.config}
               canFollowUp={standaloneFollowUp.canFollowUp}
+              drawerModeBar={renderRunDrawerModeBar('node')}
               onPromoteToQuickNode={
                 promoteOriginParent
                   ? () => void handlePromoteToolRunToQuickNode(activeToolRun)
@@ -5590,6 +5773,7 @@ const WorkspaceCanvas: React.FC = () => {
           activeRun={activeRunId ? activeRun : null}
           runActionLabel={runActionLabel}
           pinnedParamId={pinnedParamId}
+          drawerModeBar={renderRunDrawerModeBar('node')}
           onHoverParam={handleHoverRootParam}
           onFocusNode={handleFocusNode}
           onRenameWorkflow={activeRunId ? undefined : handleOpenRenameActiveWorkflow}
@@ -5628,6 +5812,7 @@ const WorkspaceCanvas: React.FC = () => {
               canEdit={canEditNode(selectedNode)}
               followUp={selectedNodeFollowUp.config}
               canFollowUp={selectedNodeFollowUp.canFollowUp}
+              drawerModeBar={renderRunDrawerModeBar('node')}
               onEdit={() => handleStartEditNode(selectedNode)}
               onRun={() => void handleRunNode(selectedNode.id)}
               onContinue={() => void handleContinueNode(selectedNode.id)}
