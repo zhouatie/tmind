@@ -1602,3 +1602,105 @@ test('runCli start preserves early-discovered thread link even if t3 thread star
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('config write-form / read-form maps pi driver to thinking and avoids effort fallback on unknown T3 providers', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-cli-pi-options-'));
+  const configPath = path.join(tmpDir, 'config.json');
+  const t3UserdataDir = path.join(tmpDir, 't3-userdata');
+  fs.mkdirSync(t3UserdataDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(t3UserdataDir, 'settings.json'),
+    JSON.stringify({
+      providerInstances: {
+        pi: { driver: 'pi', enabled: true },
+        custom_pi: { driver: 'pi', enabled: true },
+        kiro: { driver: 'kiro', enabled: true },
+      },
+    }),
+    'utf-8'
+  );
+
+  try {
+    let writeOut = '';
+    const writeCode = await runCli(['config', 'write-form', '--stdin'], {
+      configPath,
+      t3UserdataDir,
+      readStdin: async () =>
+        JSON.stringify({
+          profiles: {
+            fast: {
+              backend: 't3',
+              model: 'custom_pi/deepseek-flash',
+              level: 'low',
+            },
+          },
+          callers: {
+            't3-autotest': {
+              mode: 'custom',
+              backend: 't3',
+              model: 'pi/magpie/langbase/deepseek-flash',
+              level: 'high',
+            },
+            'kiro-caller': {
+              mode: 'custom',
+              backend: 't3',
+              model: 'kiro/default',
+              level: 'high',
+            },
+          },
+        }),
+      stdoutWrite: (s) => {
+        writeOut += s;
+      },
+      stderrWrite: () => {},
+    });
+    assert.equal(writeCode, 0);
+    const written = JSON.parse(writeOut);
+    assert.equal(written.ok, true);
+    assert.deepEqual(written.config.profiles.fast.options, { thinking: 'low' });
+    assert.deepEqual(written.config.callerOverrides['t3-autotest'], {
+      backend: 't3',
+      provider: 'pi',
+      model: 'magpie/langbase/deepseek-flash',
+      options: { thinking: 'high' },
+    });
+    assert.deepEqual(written.config.callerOverrides['kiro-caller'], {
+      backend: 't3',
+      provider: 'kiro',
+      model: 'default',
+    });
+
+    let readCallerOut = '';
+    const readCallerCode = await runCli(['config', 'read-form', '--caller', 't3-autotest'], {
+      configPath,
+      t3UserdataDir,
+      stdoutWrite: (s) => {
+        readCallerOut += s;
+      },
+      stderrWrite: () => {},
+    });
+    assert.equal(readCallerCode, 0);
+    assert.deepEqual(JSON.parse(readCallerOut), {
+      profile: 'balanced',
+      model: 'pi/magpie/langbase/deepseek-flash',
+      level: 'high',
+    });
+
+    let resolveOut = '';
+    const resolveCode = await runCli(['resolve', '--caller', 't3-autotest', '--json'], {
+      configPath,
+      checkBinary: async () => true,
+      stdoutWrite: (s) => {
+        resolveOut += s;
+      },
+      stderrWrite: () => {},
+    });
+    assert.equal(resolveCode, 0);
+    const resolved = JSON.parse(resolveOut);
+    assert.equal(resolved.provider, 'pi');
+    assert.equal(resolved.model, 'magpie/langbase/deepseek-flash');
+    assert.deepEqual(resolved.options, { thinking: 'high' });
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

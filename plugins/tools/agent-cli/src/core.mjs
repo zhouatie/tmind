@@ -1690,19 +1690,64 @@ function formatRowModelValue(entry, rowBackend) {
 function extractProfileLevel(profile) {
   const opts = profile?.options;
   if (!opts || typeof opts !== 'object') return '';
-  return String(opts.thought_level || opts.effort || opts.reasoningEffort || '').trim();
+  return String(
+    opts.thought_level || opts.thinking || opts.effort || opts.reasoningEffort || ''
+  ).trim();
 }
 
-function inferOptionKeyForProfile(backend, provider, registeredBackends = {}) {
+function readT3ProviderDrivers(deps = {}) {
+  const fsImpl = deps.fs || fs;
+  const env = deps.env || process.env;
+  const homeDir = deps.homeDir || os.homedir();
+  const userdataDir = deps.t3UserdataDir || getT3UserdataDir(env, homeDir);
+  const settings = readJsonSilent(path.join(userdataDir, 'settings.json'), fsImpl);
+  const instances =
+    settings?.providerInstances && typeof settings.providerInstances === 'object'
+      ? settings.providerInstances
+      : {};
+  const drivers = {};
+  for (const [id, inst] of Object.entries(instances)) {
+    const driver = typeof inst?.driver === 'string' ? inst.driver.trim().toLowerCase() : '';
+    if (driver) drivers[id.toLowerCase()] = driver;
+  }
+  return drivers;
+}
+
+function inferOptionKeyForProfile(
+  backend,
+  provider,
+  registeredBackends = {},
+  providerDrivers = {}
+) {
   const b = String(backend || '').toLowerCase();
   const p = String(provider || '').toLowerCase();
   if (registeredBackends && registeredBackends[b]?.optionKey) {
     return registeredBackends[b].optionKey;
   }
-  if (b === 'claude' || p.startsWith('claude')) return 'effort';
-  if (b === 'codex' || p.startsWith('codex')) return 'reasoningEffort';
-  if (p.startsWith('antigravity')) return 'thought_level';
+  const driver = p ? String(providerDrivers?.[p] || '').toLowerCase() : '';
+  const effective = driver || p;
+  if (b === 'claude' || effective.startsWith('claude')) return 'effort';
+  if (b === 'codex' || effective.startsWith('codex')) return 'reasoningEffort';
+  if (effective.startsWith('antigravity')) return 'thought_level';
+  if (effective === 'pi' || effective.startsWith('pi_') || effective.startsWith('pi-')) {
+    return 'thinking';
+  }
+  if (effective === 'fx' || effective.startsWith('fx_') || effective.startsWith('fx-')) {
+    return 'effort';
+  }
   return '';
+}
+
+function resolveOptionKeyWithAutoFallback(
+  backend,
+  provider,
+  registeredBackends = {},
+  providerDrivers = {}
+) {
+  const optKey = inferOptionKeyForProfile(backend, provider, registeredBackends, providerDrivers);
+  if (optKey) return optKey;
+  const b = String(backend || '').toLowerCase();
+  return !b || b === 'auto' ? 'effort' : '';
 }
 
 function applyFormProfileUpdate(
@@ -1710,7 +1755,8 @@ function applyFormProfileUpdate(
   rawModelSpec,
   rawLevel,
   rawBackend = undefined,
-  registeredBackends = {}
+  registeredBackends = {},
+  providerDrivers = {}
 ) {
   const modelSpec = String(rawModelSpec ?? '').trim();
   const level = String(rawLevel ?? '').trim().toLowerCase();
@@ -1724,8 +1770,15 @@ function applyFormProfileUpdate(
         : 'auto';
     const nextOptions = {};
     if (level && level !== 'default') {
-      const optKey = inferOptionKeyForProfile(nextBackend, '', registeredBackends) || 'effort';
-      nextOptions[optKey] = level;
+      const optKey = resolveOptionKeyWithAutoFallback(
+        nextBackend,
+        '',
+        registeredBackends,
+        providerDrivers
+      );
+      if (optKey) {
+        nextOptions[optKey] = level;
+      }
     }
     return {
       ...existing,
@@ -1746,7 +1799,12 @@ function applyFormProfileUpdate(
 
   const nextOptions = {};
   if (level && level !== 'default') {
-    const optKey = inferOptionKeyForProfile(nextBackend, nextProvider, registeredBackends);
+    const optKey = inferOptionKeyForProfile(
+      nextBackend,
+      nextProvider,
+      registeredBackends,
+      providerDrivers
+    );
     if (optKey) {
       nextOptions[optKey] = level;
     }
@@ -1767,7 +1825,8 @@ function applyCallerOverrideUpdate(
   rawModelSpec,
   rawLevel,
   rawBackend = undefined,
-  registeredBackends = {}
+  registeredBackends = {},
+  providerDrivers = {}
 ) {
   const modelSpec = String(rawModelSpec ?? '').trim();
   const level = String(rawLevel ?? '').trim().toLowerCase();
@@ -1789,10 +1848,15 @@ function applyCallerOverrideUpdate(
         : targetProfile?.provider || '';
     const nextOptions = {};
     if (hasLevel) {
-      const optKey =
-        inferOptionKeyForProfile(effectiveBackend, effectiveProvider, registeredBackends) ||
-        'effort';
-      nextOptions[optKey] = level;
+      const optKey = resolveOptionKeyWithAutoFallback(
+        effectiveBackend,
+        effectiveProvider,
+        registeredBackends,
+        providerDrivers
+      );
+      if (optKey) {
+        nextOptions[optKey] = level;
+      }
     }
     return {
       ...(explicitBackend ? { backend: explicitBackend } : {}),
@@ -1810,8 +1874,15 @@ function applyCallerOverrideUpdate(
   const nextModel = parsed.model || '';
   const nextOptions = {};
   if (hasLevel) {
-    const optKey = inferOptionKeyForProfile(nextBackend, nextProvider, registeredBackends) || 'effort';
-    nextOptions[optKey] = level;
+    const optKey = inferOptionKeyForProfile(
+      nextBackend,
+      nextProvider,
+      registeredBackends,
+      providerDrivers
+    );
+    if (optKey) {
+      nextOptions[optKey] = level;
+    }
   }
 
   return {
@@ -2675,6 +2746,7 @@ async function handleConfig(parsedArgs, deps) {
 
   if (action === 'write-form') {
     const nextConfig = mergeWithBuiltinConfig(loaded.config, loaded.registeredBackends);
+    const providerDrivers = readT3ProviderDrivers(deps);
 
     if (flags.stdin) {
       const readStdin = deps.readStdin || defaultReadStdin;
@@ -2704,7 +2776,8 @@ async function handleConfig(parsedArgs, deps) {
             row.model ?? '',
             row.level ?? '',
             row.backend ?? 'auto',
-            loaded.registeredBackends
+            loaded.registeredBackends,
+            providerDrivers
           );
         }
       }
@@ -2765,7 +2838,8 @@ async function handleConfig(parsedArgs, deps) {
             row.model ?? '',
             row.level ?? '',
             rowBackend,
-            loaded.registeredBackends
+            loaded.registeredBackends,
+            providerDrivers
           );
           if (updatedOverride) {
             nextConfig.callerOverrides[id] = updatedOverride;
@@ -2819,7 +2893,8 @@ async function handleConfig(parsedArgs, deps) {
         nextModelSpec,
         nextLevel,
         nextBackend,
-        loaded.registeredBackends
+        loaded.registeredBackends,
+        providerDrivers
       );
       nextConfig.callerOverrides = { ...(nextConfig.callerOverrides || {}) };
       if (updatedOverride) {
@@ -2852,7 +2927,8 @@ async function handleConfig(parsedArgs, deps) {
           formatProfileModelValue(nextConfig.profiles.coding, loaded.registeredBackends),
         flags['coding-level'] ?? extractProfileLevel(nextConfig.profiles.coding),
         undefined,
-        loaded.registeredBackends
+        loaded.registeredBackends,
+        providerDrivers
       );
     }
     if (flags['balanced-model'] !== undefined || flags['balanced-level'] !== undefined) {
@@ -2862,7 +2938,8 @@ async function handleConfig(parsedArgs, deps) {
           formatProfileModelValue(nextConfig.profiles.balanced, loaded.registeredBackends),
         flags['balanced-level'] ?? extractProfileLevel(nextConfig.profiles.balanced),
         undefined,
-        loaded.registeredBackends
+        loaded.registeredBackends,
+        providerDrivers
       );
     }
     if (flags['fast-model'] !== undefined || flags['fast-level'] !== undefined) {
@@ -2872,7 +2949,8 @@ async function handleConfig(parsedArgs, deps) {
           formatProfileModelValue(nextConfig.profiles.fast, loaded.registeredBackends),
         flags['fast-level'] ?? extractProfileLevel(nextConfig.profiles.fast),
         undefined,
-        loaded.registeredBackends
+        loaded.registeredBackends,
+        providerDrivers
       );
     }
     const saved = saveConfig(loaded.configPath, nextConfig, fsImpl, loaded.registeredBackends);
