@@ -143,6 +143,7 @@ export interface ToolCleanupConfig {
 
 export interface ToolConfigureConfig {
   title?: string;
+  order?: number;
   tabs?: ToolConfigTab[];
   params?: ToolParamField[];
   readCommand?: string;

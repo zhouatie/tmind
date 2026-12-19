@@ -226,11 +226,16 @@ export function validateToolManifest(raw: unknown): ToolManifest {
           ? 'template'
           : undefined;
     const tabs = normalizeConfigTabs(rawCfg.tabs);
+    const order =
+      typeof rawCfg.order === 'number' && Number.isFinite(rawCfg.order)
+        ? rawCfg.order
+        : undefined;
     configure = {
       title:
         typeof rawCfg.title === 'string' && rawCfg.title.trim()
           ? rawCfg.title.trim()
           : undefined,
+      ...(order !== undefined ? { order } : {}),
       ...(tabs ? { tabs } : {}),
       params,
       readCommand,

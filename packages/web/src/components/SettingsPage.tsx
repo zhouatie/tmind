@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { api } from '../api';
 import type { InstalledTool } from '../types';
 import { useModalEscape } from '../use-modal-escape';
+import { groupSettingsTools } from '../settings-nav';
 import { Icon } from './Icon';
 import { ToolConfigForm } from './ToolConfigForm';
 
@@ -48,24 +49,9 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     void load();
   }, []);
 
-  const configurableTools = useMemo(
-    () => tools.filter((t) => Boolean(t.manifest.configure)),
+  const { globalTools, pluginTools, orderedTools } = useMemo(
+    () => groupSettingsTools(tools),
     [tools]
-  );
-
-  const globalTools = useMemo(
-    () => configurableTools.filter((t) => t.manifest.mode === 'config'),
-    [configurableTools]
-  );
-
-  const pluginTools = useMemo(
-    () => configurableTools.filter((t) => t.manifest.mode !== 'config'),
-    [configurableTools]
-  );
-
-  const orderedTools = useMemo(
-    () => [...globalTools, ...pluginTools],
-    [globalTools, pluginTools]
   );
 
   useEffect(() => {

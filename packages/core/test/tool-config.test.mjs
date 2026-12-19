@@ -283,3 +283,33 @@ test('readToolConfig preserves static and dynamic configure sub-tabs', async () 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('validateToolManifest preserves finite configure.order and ignores non-numeric values', () => {
+  const ordered = validateToolManifest({
+    id: 'ordered-tool',
+    name: 'Ordered Tool',
+    category: 'Test',
+    mode: 'oneshot',
+    command: 'echo ok',
+    configure: {
+      order: 100,
+      params: [{ key: 'k', label: 'K', type: 'text' }],
+      saveCommand: 'echo ok',
+    },
+  });
+  assert.equal(ordered.configure?.order, 100);
+
+  const invalidOrder = validateToolManifest({
+    id: 'invalid-order-tool',
+    name: 'Invalid Order Tool',
+    category: 'Test',
+    mode: 'oneshot',
+    command: 'echo ok',
+    configure: {
+      order: 'last',
+      params: [{ key: 'k', label: 'K', type: 'text' }],
+      saveCommand: 'echo ok',
+    },
+  });
+  assert.equal(invalidOrder.configure?.order, undefined);
+});

@@ -462,6 +462,7 @@
   "installCommand": "if [ -d ./plugins/tools/midscene-cli ]; then npm install -g ./plugins/tools/midscene-cli && (which midscene >/dev/null 2>&1 || npm install -g @midscene/cli); else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/midscene-cli && npm install -g @midscene/cli' >&2; exit 1; fi",
   "configure": {
     "title": "Midscene 视觉模型与默认配置",
+    "order": 100,
     "readCommand": "midscene-cli config read-form",
     "saveCommand": "midscene-cli config write-form --model-base-url {{shell:params.modelBaseUrl}} --model-api-key {{shell:params.modelApiKey}} --model-name {{shell:params.modelName}} --model-family {{shell:params.modelFamily}} --default-runner {{shell:params.defaultRunner}} --default-headed {{shell:params.defaultHeaded}} --default-cache {{shell:params.defaultCache}} --default-open-report {{shell:params.defaultOpenReport}} --extra-env {{shell:params.extraEnv}}",
     "params": [
