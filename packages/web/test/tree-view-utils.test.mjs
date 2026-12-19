@@ -218,3 +218,150 @@ test('computeTreeViewDiff detects added/modified/removed nodes and collects ance
     '[popo-testcase] 正在增量更新...'
   );
 });
+
+test('runner metadata displays at case level, collects concurrent active runners, and preserves zero graph overlap', async () => {
+  const { buildTreeViewGraph, collectActiveRunners, TREE_NODE_HEIGHT } = await loadTreeUtils();
+  const noop = () => {};
+
+  const multiRunnerDoc = {
+    version: 1,
+    title: '多模拟器并行测试',
+    root: {
+      id: 'root',
+      kind: 'root',
+      title: '多模拟器并行测试',
+      status: 'running',
+      enabled: true,
+      children: [
+        {
+          id: 'e1',
+          kind: 'entry',
+          title: '发布器入口',
+          status: 'running',
+          enabled: true,
+          children: [
+            {
+              id: 'c1',
+              kind: 'case',
+              title: '场景一：@用户高亮',
+              status: 'running',
+              runner: 'MBP · iPhone 16 Pro',
+              runnerUrl: 't3://thread/w1',
+              enabled: true,
+              children: [
+                {
+                  id: 'c1-s1',
+                  kind: 'step',
+                  title: '输入中文正文',
+                  status: 'passed',
+                  runner: 'MBP · iPhone 16 Pro',
+                  enabled: true,
+                },
+                {
+                  id: 'c1-s2',
+                  kind: 'step',
+                  title: '输入 @ 并选择用户',
+                  status: 'running',
+                  enabled: true,
+                },
+              ],
+            },
+            {
+              id: 'c2',
+              kind: 'case',
+              title: '场景二：中间插入 @用户',
+              status: 'running',
+              runner: 'Mac mini · Pixel 9',
+              runnerUrl: 't3://thread/w2',
+              enabled: true,
+              children: [
+                {
+                  id: 'c2-s1',
+                  kind: 'step',
+                  title: '输入初始正文',
+                  status: 'pending',
+                  enabled: true,
+                },
+              ],
+            },
+            {
+              id: 'c3',
+              kind: 'case',
+              title: '场景三：仅叶节点带执行器',
+              enabled: true,
+              children: [
+                {
+                  id: 'c3-s1',
+                  kind: 'step',
+                  title: '已完成步骤',
+                  status: 'passed',
+                  runner: 'Mac mini · iPhone 15',
+                  enabled: true,
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    },
+  };
+
+  const graph = buildTreeViewGraph(multiRunnerDoc, {
+    selectedId: null,
+    collapsedIds: new Set(),
+    onlyEnabled: true,
+    showCheckboxes: false,
+    onSelect: noop,
+    onToggleEnabled: noop,
+    onToggleCollapse: noop,
+  });
+
+  // Entry should NOT claim a single runner when children use different simulators
+  assert.equal(graph.metaById.get('e1').showRunnerBadge, false);
+  assert.equal(graph.metaById.get('e1').runner, undefined);
+
+  // Case 1 shows badge; child steps do NOT duplicate badge, but inherit runner for detail view
+  assert.equal(graph.metaById.get('c1').showRunnerBadge, true);
+  assert.equal(graph.metaById.get('c1').runner, 'MBP · iPhone 16 Pro');
+  assert.equal(graph.metaById.get('c1-s1').showRunnerBadge, false);
+  assert.equal(graph.metaById.get('c1-s1').runner, 'MBP · iPhone 16 Pro');
+  assert.equal(graph.metaById.get('c1-s2').showRunnerBadge, false);
+  assert.equal(graph.metaById.get('c1-s2').runner, 'MBP · iPhone 16 Pro');
+
+  // Case 2 is claimed running with all leaves still pending -> still on runningPath & activeRunners!
+  assert.equal(graph.metaById.get('c2').derivedStatus, 'running');
+  assert.equal(graph.metaById.get('c2').showRunnerBadge, true);
+  assert.equal(graph.runningPathIds.has('c2'), true);
+
+  // Case 3 rolls up single leaf runner to case level
+  assert.equal(graph.metaById.get('c3').showRunnerBadge, true);
+  assert.equal(graph.metaById.get('c3').runner, 'Mac mini · iPhone 15');
+  assert.equal(graph.metaById.get('c3-s1').showRunnerBadge, false);
+
+  // Active runners list contains both concurrent running simulators
+  const activeRunners = collectActiveRunners(graph.metaById, true);
+  assert.deepEqual(
+    activeRunners.map((r) => ({ runner: r.runner, nodeId: r.nodeId })),
+    [
+      { runner: 'MBP · iPhone 16 Pro', nodeId: 'c1' },
+      { runner: 'Mac mini · Pixel 9', nodeId: 'c2' },
+    ]
+  );
+
+  // Zero bounding-box overlap even with wider runner-badged nodes
+  for (let i = 0; i < graph.nodes.length; i += 1) {
+    const a = graph.nodes[i];
+    const ax1 = a.position.x;
+    const ay1 = a.position.y;
+    const ax2 = ax1 + a.data.width;
+    const ay2 = ay1 + (a.data.height || TREE_NODE_HEIGHT);
+    for (let j = i + 1; j < graph.nodes.length; j += 1) {
+      const b = graph.nodes[j];
+      const bx1 = b.position.x;
+      const by1 = b.position.y;
+      const bx2 = bx1 + b.data.width;
+      const by2 = by1 + (b.data.height || TREE_NODE_HEIGHT);
+      assert.equal(ax1 < bx2 && bx1 < ax2 && ay1 < by2 && by1 < ay2, false);
+    }
+  }
+});

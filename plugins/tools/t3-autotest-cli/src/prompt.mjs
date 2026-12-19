@@ -62,20 +62,21 @@ export function buildCoreCapabilityGuide({
 ${parallelWorker ? '6' : '5'}. **前置阻塞快速止损红线**：若登录或环境前置遇到**人工安全门禁**（滑块/图形验证码、短信/邮箱二次验证、扫码/原设备确认、MFA/人机校验）或连续 2 次尝试仍无法完成登录/环境准备，**严禁手搓验证码或无休止重试**，必须立即将当前场景标为 \`blocked\`（说明具体阻塞原因与截图路径）并结束本轮回复，以便外层熔断该设备槽位并交由其他健康设备接管。`;
 }
 
-export function buildTreeMarkGuide(treeFile, activeCase = null) {
+export function buildTreeMarkGuide(treeFile, activeCase = null, runnerLabel = '') {
   if (!treeFile) return '';
   const caseIdHint = activeCase?.id || '<caseId>';
   const leafHint = activeCase?.leafIds?.[0] || '<nodeId>';
+  const runnerFlag = runnerLabel ? ` --runner "${runnerLabel.replace(/"/g, '\\"')}"` : '';
   return `## 实时进度导图回写（必须实时执行，禁止拖到最后统一补写）
 本轮测试已关联实时导图文件 \`${treeFile}\`（tmind 会实时监听并点亮对应节点）：
 - **开始每个步骤/断言前标记进行中**：
-  \`t3-autotest-cli tree mark --file "${treeFile}" --node "${leafHint}" --status running\`
+  \`t3-autotest-cli tree mark --file "${treeFile}" --node "${leafHint}" --status running${runnerFlag}\`
 - **验证通过后立刻标记通过**：
-  \`t3-autotest-cli tree mark --file "${treeFile}" --node "${leafHint}" --status passed --note "<简短证据>"\`
+  \`t3-autotest-cli tree mark --file "${treeFile}" --node "${leafHint}" --status passed${runnerFlag} --note "<简短证据>"\`
 - **失败或阻塞时立刻标记并附原因/截图**：
-  \`t3-autotest-cli tree mark --file "${treeFile}" --node "${leafHint}" --status failed --error "<失败原因>" --screenshot "<截图绝对路径>"\`（阻塞用 \`--status blocked\`）
+  \`t3-autotest-cli tree mark --file "${treeFile}" --node "${leafHint}" --status failed${runnerFlag} --error "<失败原因>" --screenshot "<截图绝对路径>"\`（阻塞用 \`--status blocked\`）
 - **批量回写**：
-  \`t3-autotest-cli tree mark-batch --file "${treeFile}" --nodes "id1,id2" --status passed\`
+  \`t3-autotest-cli tree mark-batch --file "${treeFile}" --nodes "id1,id2" --status passed${runnerFlag}\`
 - **回复末尾必须附一行结构化兜底标签**（供外层精确校验与补齐）：
   \`<!-- T3_AUTOTEST_CASE_RESULT {"caseId":"${caseIdHint}","status":"passed|failed|blocked","nodes":{"${leafHint}":"passed"}} -->\``;
 }
@@ -278,7 +279,7 @@ export function buildInitialTestPrompt(ctx, deps = {}) {
 
   // 5. Tree mark instructions
   if (hasTree && ctx.treeViewFile) {
-    sections.push(buildTreeMarkGuide(ctx.treeViewFile, activeCase));
+    sections.push(buildTreeMarkGuide(ctx.treeViewFile, activeCase, ctx.deviceLabel || ctx.device || ''));
   }
 
   // 6. Deliverables
@@ -321,7 +322,7 @@ export function buildCaseContinuePrompt({
 ## 本轮唯一执行范围
 ${activeCase.lines.join('\n')}
 
-${buildTreeMarkGuide(treeViewFile, activeCase)}
+${buildTreeMarkGuide(treeViewFile, activeCase, deviceLabel || device || '')}
 
 ## 本场景要求
 1. 严格仅执行本场景的 ${activeCase.leafIds.length} 个步骤与断言（勿提前执行后续场景）。

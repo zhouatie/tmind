@@ -52,6 +52,12 @@ function normalizeNode(raw: unknown, fallbackId: string): TreeViewNode {
   if (typeof obj.description === 'string' && obj.description.trim()) {
     node.description = obj.description.trim();
   }
+  if (typeof obj.runner === 'string' && obj.runner.trim()) {
+    node.runner = obj.runner.trim();
+  }
+  if (typeof obj.runnerUrl === 'string' && obj.runnerUrl.trim()) {
+    node.runnerUrl = obj.runnerUrl.trim();
+  }
   if (typeof obj.durationMs === 'number' && Number.isFinite(obj.durationMs) && obj.durationMs >= 0) {
     node.durationMs = obj.durationMs;
   }
@@ -620,6 +626,12 @@ export function settleRunningTreeViewNodes(filePath: string): {
         if ('startedAt' in node) {
           delete node.startedAt;
         }
+        if ('runner' in node) {
+          delete node.runner;
+        }
+        if ('runnerUrl' in node) {
+          delete node.runnerUrl;
+        }
         changed = true;
         return { status: nextStatus, subtreeChanged: true };
       }
@@ -649,6 +661,21 @@ export function settleRunningTreeViewNodes(filePath: string): {
       if (nextStatus !== 'running' && 'startedAt' in node) {
         delete node.startedAt;
         nodeChanged = true;
+      }
+      if (nextStatus === 'pending' && currentStatus === 'running') {
+        const anyExecutedChild = childStatuses.some(
+          (st) => st === 'passed' || st === 'failed' || st === 'blocked'
+        );
+        if (!anyExecutedChild) {
+          if ('runner' in node) {
+            delete node.runner;
+            nodeChanged = true;
+          }
+          if ('runnerUrl' in node) {
+            delete node.runnerUrl;
+            nodeChanged = true;
+          }
+        }
       }
       if (nodeChanged) {
         changed = true;

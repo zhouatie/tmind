@@ -102,17 +102,22 @@ function syncNodeRollup(node, ancestorEnabled = true) {
     node.status = 'skipped';
     return node.status;
   }
+  const allCompleted = enabledChildren.every(
+    (c) => c.status === 'passed' || c.status === 'skipped'
+  );
+  const hasPassed = enabledChildren.some((c) => c.status === 'passed');
+  const hasPending = enabledChildren.some((c) => c.status === 'pending');
+
   if (childStatuses.includes('running')) {
     node.status = 'running';
   } else if (childStatuses.includes('blocked')) {
     node.status = 'blocked';
   } else if (childStatuses.includes('failed')) {
     node.status = 'failed';
-  } else if (
-    enabledChildren.every((c) => c.status === 'passed' || c.status === 'skipped') &&
-    enabledChildren.some((c) => c.status === 'passed')
-  ) {
+  } else if (allCompleted && hasPassed) {
     node.status = 'passed';
+  } else if (node.status === 'running' && node.runner && hasPending) {
+    node.status = 'running';
   } else {
     node.status = 'pending';
   }
@@ -148,7 +153,7 @@ function collectEnabledLeaves(node, ancestorEnabled = true, out = []) {
 
 function applyStatusToNode(
   target,
-  { status, error, screenshotPath, reportPath, note, durationMs } = {},
+  { status, error, screenshotPath, reportPath, note, durationMs, runner, runnerUrl } = {},
   nowIso = new Date().toISOString()
 ) {
   target.status = status;
@@ -174,6 +179,8 @@ function applyStatusToNode(
     delete target.finishedAt;
     delete target.durationMs;
     delete target.error;
+    delete target.runner;
+    delete target.runnerUrl;
   }
 
   if (typeof error === 'string') {
@@ -188,6 +195,12 @@ function applyStatusToNode(
   }
   if (typeof note === 'string' && note.trim()) {
     target.note = note.trim();
+  }
+  if (typeof runner === 'string' && runner.trim()) {
+    target.runner = runner.trim();
+  }
+  if (typeof runnerUrl === 'string' && runnerUrl.trim()) {
+    target.runnerUrl = runnerUrl.trim();
   }
 }
 
@@ -209,6 +222,8 @@ export function resetTreeStatuses(filePath, fsImpl = fs) {
         delete node.screenshotPath;
         delete node.reportPath;
         delete node.note;
+        delete node.runner;
+        delete node.runnerUrl;
         node.status = effectiveEnabled ? 'pending' : 'skipped';
         if (Array.isArray(node.children)) {
           for (const child of node.children) {
@@ -239,6 +254,8 @@ export function prepareIsolatedRunTree(sourceTreeFile, runDir, fsImpl = fs) {
     delete node.screenshotPath;
     delete node.reportPath;
     delete node.note;
+    delete node.runner;
+    delete node.runnerUrl;
     node.status = effectiveEnabled ? 'pending' : 'skipped';
     if (Array.isArray(node.children)) {
       for (const child of node.children) {
@@ -255,7 +272,7 @@ export function prepareIsolatedRunTree(sourceTreeFile, runDir, fsImpl = fs) {
 export function markTreeNode(
   filePath,
   nodeId,
-  { status, error, screenshotPath, reportPath, note, durationMs, cascade = true } = {},
+  { status, error, screenshotPath, reportPath, note, durationMs, runner, runnerUrl, cascade = true } = {},
   fsImpl = fs
 ) {
   if (!VALID_TREE_STATUSES.has(status)) {
@@ -281,21 +298,143 @@ export function markTreeNode(
         for (const leaf of leaves) {
           applyStatusToNode(
             leaf,
-            { status, error, screenshotPath, reportPath, note, durationMs },
+            { status, error, screenshotPath, reportPath, note, durationMs, runner, runnerUrl },
             nowIso
           );
         }
         if (note && note.trim()) target.note = note.trim();
         if (screenshotPath && screenshotPath.trim()) target.screenshotPath = screenshotPath.trim();
         if (reportPath && reportPath.trim()) target.reportPath = reportPath.trim();
+        if (typeof runner === 'string' && runner.trim()) target.runner = runner.trim();
+        if (typeof runnerUrl === 'string' && runnerUrl.trim()) target.runnerUrl = runnerUrl.trim();
       } else {
         applyStatusToNode(
           target,
-          { status, error, screenshotPath, reportPath, note, durationMs },
+          { status, error, screenshotPath, reportPath, note, durationMs, runner, runnerUrl },
           nowIso
         );
       }
       syncNodeRollup(doc.root, true);
+      return writeTreeFileAtomic(filePath, doc, fsImpl);
+    },
+    fsImpl
+  );
+}
+
+export function markTreeCaseStarted(
+  filePath,
+  caseId,
+  { runner = '', runnerUrl = '', note = '', resetLeaves = false } = {},
+  fsImpl = fs
+) {
+  if (!filePath || !caseId) return null;
+  return withTreeLock(
+    filePath,
+    () => {
+      const doc = readTreeFile(filePath, fsImpl);
+      if (!doc) return null;
+      const target = findNodeById(doc.root, caseId);
+      if (!target) return null;
+      const nowIso = new Date().toISOString();
+      const children = Array.isArray(target.children) ? target.children : [];
+
+      if (resetLeaves && children.length > 0) {
+        for (const leaf of collectEnabledLeaves(target, true, [])) {
+          delete leaf.error;
+          delete leaf.durationMs;
+          delete leaf.startedAt;
+          delete leaf.finishedAt;
+          delete leaf.screenshotPath;
+          delete leaf.reportPath;
+          delete leaf.note;
+          delete leaf.runner;
+          delete leaf.runnerUrl;
+          leaf.status = 'pending';
+        }
+      }
+
+      target.status = 'running';
+      target.startedAt = nowIso;
+      delete target.finishedAt;
+      delete target.durationMs;
+      delete target.error;
+
+      if (typeof runner === 'string' && runner.trim()) {
+        target.runner = runner.trim();
+      }
+      if (typeof runnerUrl === 'string' && runnerUrl.trim()) {
+        target.runnerUrl = runnerUrl.trim();
+      } else if (resetLeaves) {
+        delete target.runnerUrl;
+      }
+      if (typeof note === 'string' && note.trim()) {
+        target.note = note.trim();
+      } else if (resetLeaves) {
+        delete target.note;
+      }
+
+      syncNodeRollup(doc.root, true);
+      return writeTreeFileAtomic(filePath, doc, fsImpl);
+    },
+    fsImpl
+  );
+}
+
+export function finalizeCaseTreeState(
+  filePath,
+  caseId,
+  { runner = '', runnerUrl = '' } = {},
+  fsImpl = fs
+) {
+  if (!filePath || !caseId) return null;
+  return withTreeLock(
+    filePath,
+    () => {
+      const doc = readTreeFile(filePath, fsImpl);
+      if (!doc) return null;
+      const target = findNodeById(doc.root, caseId);
+      if (!target) return null;
+      const nowIso = new Date().toISOString();
+      const children = Array.isArray(target.children) ? target.children : [];
+
+      if (typeof runner === 'string' && runner.trim()) {
+        target.runner = runner.trim();
+      }
+      if (typeof runnerUrl === 'string' && runnerUrl.trim()) {
+        target.runnerUrl = runnerUrl.trim();
+      }
+
+      if (children.length > 0) {
+        for (const leaf of collectEnabledLeaves(target, true, [])) {
+          if (leaf.status === 'running') {
+            leaf.status = 'pending';
+            delete leaf.startedAt;
+          }
+        }
+        if (target.status === 'running') {
+          target.status = 'pending';
+        }
+      } else if (target.status === 'running') {
+        target.status = 'pending';
+        delete target.startedAt;
+      }
+
+      syncNodeRollup(doc.root, true);
+
+      if (target.status === 'passed' || target.status === 'failed' || target.status === 'blocked') {
+        if (!target.finishedAt) {
+          target.finishedAt = nowIso;
+        }
+        if (target.durationMs === undefined && target.startedAt) {
+          const elapsed = Date.now() - Date.parse(target.startedAt);
+          if (Number.isFinite(elapsed) && elapsed >= 0) {
+            target.durationMs = elapsed;
+          }
+        }
+      } else if (target.status === 'pending') {
+        delete target.startedAt;
+      }
+
       return writeTreeFileAtomic(filePath, doc, fsImpl);
     },
     fsImpl
@@ -338,6 +477,12 @@ export function markTreeNodesBatch(
         if (children.length > 0 && opts.cascade !== false) {
           for (const leaf of collectEnabledLeaves(target, true, [])) {
             applyStatusToNode(leaf, opts, nowIso);
+          }
+          if (typeof opts.runner === 'string' && opts.runner.trim()) {
+            target.runner = opts.runner.trim();
+          }
+          if (typeof opts.runnerUrl === 'string' && opts.runnerUrl.trim()) {
+            target.runnerUrl = opts.runnerUrl.trim();
           }
         } else {
           applyStatusToNode(target, opts, nowIso);
@@ -534,10 +679,17 @@ export function parseCaseResultMarkers(replyText) {
   return results;
 }
 
-export function applyCaseResultFallback(filePath, replyText, activeCase = null, fsImpl = fs) {
+export function applyCaseResultFallback(
+  filePath,
+  replyText,
+  activeCase = null,
+  fsImpl = fs,
+  runnerMeta = {}
+) {
   if (!filePath || !fsImpl.existsSync(filePath)) return { updated: 0 };
   const markers = parseCaseResultMarkers(replyText);
   if (markers.length === 0) return { updated: 0 };
+  const { runner = '', runnerUrl = '' } = runnerMeta || {};
   return withTreeLock(
     filePath,
     () => {
@@ -572,6 +724,8 @@ export function applyCaseResultFallback(filePath, replyText, activeCase = null, 
                   note: typeof rawStatus === 'object' ? rawStatus.note : marker.note,
                   screenshotPath:
                     typeof rawStatus === 'object' ? rawStatus.screenshot : marker.screenshot,
+                  runner,
+                  runnerUrl,
                 },
                 nowIso
               );
@@ -585,6 +739,12 @@ export function applyCaseResultFallback(filePath, replyText, activeCase = null, 
         if (fallbackCaseId && VALID_TREE_STATUSES.has(caseStatus)) {
           const caseNode = findNodeById(doc.root, fallbackCaseId);
           if (caseNode) {
+            if (typeof runner === 'string' && runner.trim()) {
+              caseNode.runner = runner.trim();
+            }
+            if (typeof runnerUrl === 'string' && runnerUrl.trim()) {
+              caseNode.runnerUrl = runnerUrl.trim();
+            }
             for (const leaf of collectEnabledLeaves(caseNode, true, [])) {
               if (leaf.status === 'pending' || leaf.status === 'running' || !leaf.status) {
                 applyStatusToNode(
@@ -594,6 +754,8 @@ export function applyCaseResultFallback(filePath, replyText, activeCase = null, 
                     error: marker.error,
                     note: marker.note,
                     screenshotPath: marker.screenshot,
+                    runner,
+                    runnerUrl,
                   },
                   nowIso
                 );

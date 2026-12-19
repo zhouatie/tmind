@@ -414,3 +414,67 @@ test('ExecutionEngine.stopNode settles stale running treeView nodes and emits tr
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('readTreeViewFile preserves runner metadata and settleRunningTreeViewNodes clears unstarted runner', () => {
+  const tmpDir = makeTmpDir();
+  try {
+    const filePath = path.join(tmpDir, 'runners.tree.json');
+    fs.writeFileSync(
+      filePath,
+      JSON.stringify({
+        version: 1,
+        title: '多模拟器执行树',
+        root: {
+          id: 'root',
+          kind: 'root',
+          title: '多模拟器执行树',
+          status: 'running',
+          enabled: true,
+          children: [
+            {
+              id: 'case-1',
+              kind: 'case',
+              title: '场景一',
+              status: 'passed',
+              runner: 'MBP · iPhone 16 Pro',
+              runnerUrl: 't3://thread/t1',
+              enabled: true,
+              children: [
+                { id: 'c1-s1', kind: 'step', title: '步骤 1', status: 'passed', enabled: true },
+              ],
+            },
+            {
+              id: 'case-2',
+              kind: 'case',
+              title: '场景二（刚认领尚未跑完步骤）',
+              status: 'running',
+              startedAt: '2026-12-19T10:00:00.000Z',
+              runner: 'Mac mini · iPhone 16',
+              runnerUrl: 't3://thread/t2',
+              enabled: true,
+              children: [
+                { id: 'c2-s1', kind: 'step', title: '步骤 1', status: 'pending', enabled: true },
+              ],
+            },
+          ],
+        },
+      }),
+      'utf-8'
+    );
+
+    const loaded = readTreeViewFile(filePath);
+    assert.equal(loaded.tree.root.children[0].runner, 'MBP · iPhone 16 Pro');
+    assert.equal(loaded.tree.root.children[0].runnerUrl, 't3://thread/t1');
+    assert.equal(loaded.tree.root.children[1].runner, 'Mac mini · iPhone 16');
+
+    const settled = settleRunningTreeViewNodes(filePath);
+    assert.equal(settled.changed, true);
+    assert.equal(settled.tree.root.children[0].status, 'passed');
+    assert.equal(settled.tree.root.children[0].runner, 'MBP · iPhone 16 Pro');
+    assert.equal(settled.tree.root.children[1].status, 'pending');
+    assert.equal(settled.tree.root.children[1].runner, undefined);
+    assert.equal(settled.tree.root.children[1].runnerUrl, undefined);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

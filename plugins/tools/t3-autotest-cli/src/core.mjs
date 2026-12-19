@@ -44,9 +44,12 @@ import {
 } from './devices.mjs';
 import {
   applyCaseResultFallback,
+  finalizeCaseTreeState,
+  markTreeCaseStarted,
   markTreeNode,
   markTreeNodesBatch,
   prepareIsolatedRunTree,
+  readTreeFile,
   resetTreeStatuses,
   summarizeSelectedTree,
   summarizeTree,
@@ -469,11 +472,92 @@ async function invokeAgentCliT3(
   };
 }
 
-function buildRunReportMarkdown(summary) {
+export function formatDuration(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '-';
+  if (ms === 0) return '0s';
+  if (ms < 1000) return `${Math.round(ms)}ms`;
+  if (ms < 10_000) return `${(ms / 1000).toFixed(1)}s`;
+  const totalSec = Math.round(ms / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  const hours = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hours > 0) return `${hours}h ${mins}m ${secs}s`;
+  return `${mins}m ${secs}s`;
+}
+
+function formatPercent(partMs, totalMs) {
+  if (
+    typeof partMs !== 'number' ||
+    typeof totalMs !== 'number' ||
+    !Number.isFinite(partMs) ||
+    !Number.isFinite(totalMs) ||
+    totalMs <= 0
+  ) {
+    return '-';
+  }
+  return `${Math.round((Math.max(0, partMs) / totalMs) * 100)}%`;
+}
+
+function formatClockTime(iso) {
+  if (!iso || typeof iso !== 'string') return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function escapeMdCell(value) {
+  return String(value ?? '').replace(/\|/g, '\\|').replace(/\r?\n/g, ' ').trim() || '-';
+}
+
+function findTreeCaseStatus(filePath, caseId, fsImpl = fs) {
+  if (!filePath || !caseId) return '';
+  const doc = readTreeFile(filePath, fsImpl);
+  if (!doc?.root) return '';
+  const stack = [doc.root];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (!cur) continue;
+    if (cur.id === caseId) return String(cur.status || '');
+    if (Array.isArray(cur.children)) {
+      for (const child of cur.children) stack.push(child);
+    }
+  }
+  return '';
+}
+
+export function buildRunReportMarkdown(summary) {
+  const timing = summary.timing || null;
+  const totalMs =
+    typeof timing?.totalMs === 'number'
+      ? timing.totalMs
+      : typeof summary.durationMs === 'number'
+        ? summary.durationMs
+        : null;
+  const timeWindow =
+    timing?.startedAt && timing?.endedAt
+      ? `（${formatClockTime(timing.startedAt)} → ${formatClockTime(timing.endedAt)}）`
+      : '';
+
+  let knowledgeLine = '';
+  if (summary.knowledge && summary.knowledge.mode !== 'off') {
+    const k = summary.knowledge;
+    const parts = [`领域 \`${k.scope}\` (${k.mode})`];
+    if (k.injectedCount > 0) parts.push(`注入 ${k.injectedCount} 条`);
+    if (k.addedCount > 0) parts.push(`新增 ${k.addedCount} 条`);
+    if (k.mergedCount > 0) parts.push(`合并 ${k.mergedCount} 条`);
+    if (k.usedCount > 0) parts.push(`命中 ${k.usedCount} 条`);
+    if (k.invalidatedCount > 0) parts.push(`失效反馈 ${k.invalidatedCount} 条`);
+    if (k.pendingTotal > 0) parts.push(`待审核 ${k.pendingTotal} 条`);
+    knowledgeLine = `- **经验沉淀**: ${parts.join(' · ')}`;
+  }
+
   const lines = [
     `# T3 自动化测试报告`,
     '',
     `- **状态**: ${summary.status}`,
+    totalMs !== null ? `- **总耗时**: ${formatDuration(totalMs)}${timeWindow}` : '',
     `- **平台**: ${summary.platform}`,
     summary.device ? `- **设备**: ${summary.device}` : '',
     summary.parallel && Array.isArray(summary.workers)
@@ -486,31 +570,152 @@ function buildRunReportMarkdown(summary) {
     summary.treeStats?.found
       ? `- **导图进度**: ${summary.treeStats.passed}/${summary.treeStats.total} 通过 · ${summary.treeStats.failed} 失败 · ${summary.treeStats.blocked} 阻塞 · ${summary.treeStats.pending} 未执行`
       : '',
+    knowledgeLine,
   ].filter((line) => line !== '');
 
-  if (Array.isArray(summary.workers) && summary.workers.length > 0) {
-    lines.push('', '## 并行设备执行明细', '');
-    lines.push('| 设备 | 平台 | 场景通过 | 耗时 | 状态 | T3 会话 |');
-    lines.push('| :--- | :--- | :--- | :--- | :--- | :--- |');
-    for (const w of summary.workers) {
-      const sec = w.durationMs ? `${Math.round(w.durationMs / 1000)}s` : '-';
-      const linkCell = w.t3ThreadLink ? `[打开会话](${w.t3ThreadLink})` : w.t3ThreadId || '-';
+  if (timing && typeof timing.totalMs === 'number') {
+    const workers = Array.isArray(summary.workers) ? summary.workers : [];
+    const activeWorkers = workers.filter((w) => typeof w.activeDurationMs === 'number');
+    const bottleneckWorker =
+      activeWorkers.length > 0
+        ? activeWorkers.reduce((a, b) => (b.activeDurationMs > a.activeDurationMs ? b : a))
+        : null;
+    const execNote = summary.parallel
+      ? `${workers.length} 台并行${bottleneckWorker ? `，瓶颈设备：${bottleneckWorker.deviceLabel || bottleneckWorker.slotKey}` : ''}`
+      : Array.isArray(timing.cases) && timing.cases.length > 1
+        ? `单机顺序执行 ${timing.cases.length} 个场景`
+        : '单机执行';
+
+    const phases = [
+      {
+        name: '前置准备（导图/设备租借）',
+        ms: timing.setupMs || 0,
+        note: '读取配置、隔离导图与设备槽位准备',
+      },
+      {
+        name: summary.parallel ? '用例执行（并行墙钟）' : '用例执行',
+        ms: timing.casesWallMs || 0,
+        note: execNote,
+      },
+      ...(timing.finalizeMs > 0
+        ? [
+            {
+              name: '统一收尾（关闭设备会话）',
+              ms: timing.finalizeMs,
+              note: '释放设备面板占用与收尾汇总',
+            },
+          ]
+        : []),
+      ...(timing.knowledgeMs > 0
+        ? [
+            {
+              name: '经验沉淀（AI 提炼入库）',
+              ms: timing.knowledgeMs,
+              note: summary.knowledge?.scope ? `领域 ${summary.knowledge.scope}` : '提炼可复用经验',
+            },
+          ]
+        : []),
+    ];
+
+    lines.push('', '## 耗时拆解', '');
+    lines.push('| 阶段 | 耗时 | 占比 | 说明 |');
+    lines.push('| :--- | :--- | :--- | :--- |');
+    for (const p of phases) {
       lines.push(
-        `| ${w.deviceLabel || w.slotKey} | ${w.platform || '-'} | ${w.casesPassed}/${w.casesRun} | ${sec} | ${w.status} | ${linkCell} |`
+        `| ${p.name} | ${formatDuration(p.ms)} | ${formatPercent(p.ms, timing.totalMs)} | ${escapeMdCell(p.note)} |`
       );
+    }
+    lines.push(`| **合计** | **${formatDuration(timing.totalMs)}** | **100%** | |`);
+
+    // Actionable optimization hints derived strictly from measured timing
+    const hints = [];
+    if (summary.parallel && activeWorkers.length > 1) {
+      const fastestWorker = activeWorkers.reduce((a, b) =>
+        b.activeDurationMs < a.activeDurationMs ? b : a
+      );
+      const maxIdleWorker = activeWorkers.reduce((a, b) =>
+        (b.idleWaitMs || 0) > (a.idleWaitMs || 0) ? b : a
+      );
+      if (
+        bottleneckWorker &&
+        fastestWorker &&
+        bottleneckWorker.slotKey !== fastestWorker.slotKey &&
+        bottleneckWorker.activeDurationMs - fastestWorker.activeDurationMs >= 30_000
+      ) {
+        hints.push(
+          `并行负载不均：最慢设备 **${bottleneckWorker.deviceLabel || bottleneckWorker.slotKey}** 实测耗时 ${formatDuration(bottleneckWorker.activeDurationMs)}，比最快设备 **${fastestWorker.deviceLabel || fastestWorker.slotKey}**（${formatDuration(fastestWorker.activeDurationMs)}）多耗时 ${formatDuration(bottleneckWorker.activeDurationMs - fastestWorker.activeDurationMs)}${
+            (maxIdleWorker?.idleWaitMs || 0) >= 15_000
+              ? `，最快设备空等同步屏障 ${formatDuration(maxIdleWorker.idleWaitMs)}`
+              : ''
+          }。`
+        );
+      }
+    }
+    const retriedCases = Array.isArray(timing.cases)
+      ? timing.cases.filter((c) => Number(c.attempt) > 1)
+      : [];
+    if (retriedCases.length > 0) {
+      const retryMs = retriedCases.reduce((sum, c) => sum + (c.durationMs || 0), 0);
+      hints.push(`发生 ${retriedCases.length} 次换设备重试，额外耗时约 ${formatDuration(retryMs)}。`);
+    }
+    if ((timing.finalizeMs || 0) >= 15_000) {
+      hints.push(`统一收尾阶段耗时 ${formatDuration(timing.finalizeMs)}（占总耗时 ${formatPercent(timing.finalizeMs, timing.totalMs)}）。`);
+    }
+    if ((timing.knowledgeMs || 0) >= 15_000) {
+      hints.push(`AI 经验沉淀耗时 ${formatDuration(timing.knowledgeMs)}（占总耗时 ${formatPercent(timing.knowledgeMs, timing.totalMs)}）。`);
+    }
+    if (hints.length > 0) {
+      lines.push('', '**耗时关注点（可优先优化）**');
+      for (const h of hints) {
+        lines.push(`- ${h}`);
+      }
     }
   }
 
-  if (summary.knowledge && summary.knowledge.mode !== 'off') {
-    const k = summary.knowledge;
-    const parts = [`领域 \`${k.scope}\` (${k.mode})`];
-    if (k.injectedCount > 0) parts.push(`注入 ${k.injectedCount} 条`);
-    if (k.addedCount > 0) parts.push(`新增 ${k.addedCount} 条`);
-    if (k.mergedCount > 0) parts.push(`合并 ${k.mergedCount} 条`);
-    if (k.usedCount > 0) parts.push(`命中 ${k.usedCount} 条`);
-    if (k.invalidatedCount > 0) parts.push(`失效反馈 ${k.invalidatedCount} 条`);
-    if (k.pendingTotal > 0) parts.push(`待审核 ${k.pendingTotal} 条`);
-    lines.push(`- **经验沉淀**: ${parts.join(' · ')}`);
+  if (Array.isArray(summary.workers) && summary.workers.length > 0) {
+    const hasDetailedWorkerTiming = summary.workers.some(
+      (w) => typeof w.activeDurationMs === 'number'
+    );
+    lines.push('', '## 并行设备执行明细', '');
+    if (hasDetailedWorkerTiming) {
+      lines.push('| 设备 | 平台 | 场景通过 | 实际执行 | 等待同步 | 收尾耗时 | 总占用 | 状态 | T3 会话 |');
+      lines.push('| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |');
+      for (const w of summary.workers) {
+        const activeStr = formatDuration(w.activeDurationMs);
+        const idleStr = formatDuration(w.idleWaitMs ?? 0);
+        const finalizeStr = formatDuration(w.finalizeDurationMs ?? 0);
+        const totalStr = formatDuration(w.durationMs);
+        const linkCell = w.t3ThreadLink ? `[打开会话](${w.t3ThreadLink})` : w.t3ThreadId || '-';
+        lines.push(
+          `| ${escapeMdCell(w.deviceLabel || w.slotKey)} | ${w.platform || '-'} | ${w.casesPassed}/${w.casesRun} | ${activeStr} | ${idleStr} | ${finalizeStr} | ${totalStr} | ${w.status} | ${linkCell} |`
+        );
+      }
+    } else {
+      lines.push('| 设备 | 平台 | 场景通过 | 耗时 | 状态 | T3 会话 |');
+      lines.push('| :--- | :--- | :--- | :--- | :--- | :--- |');
+      for (const w of summary.workers) {
+        const sec = formatDuration(w.durationMs);
+        const linkCell = w.t3ThreadLink ? `[打开会话](${w.t3ThreadLink})` : w.t3ThreadId || '-';
+        lines.push(
+          `| ${escapeMdCell(w.deviceLabel || w.slotKey)} | ${w.platform || '-'} | ${w.casesPassed}/${w.casesRun} | ${sec} | ${w.status} | ${linkCell} |`
+        );
+      }
+    }
+  }
+
+  if (Array.isArray(timing?.cases) && timing.cases.length > 0) {
+    const sortedCases = [...timing.cases].sort(
+      (a, b) => (b.durationMs || 0) - (a.durationMs || 0)
+    );
+    lines.push('', '## 场景耗时明细（按耗时降序）', '');
+    lines.push('| 场景 | 执行设备 | 尝试 | 耗时 | 占执行阶段 | 状态 |');
+    lines.push('| :--- | :--- | :--- | :--- | :--- | :--- |');
+    for (const c of sortedCases) {
+      const attemptLabel = Number(c.attempt) > 1 ? `第 ${c.attempt} 次(重试)` : '第 1 次';
+      lines.push(
+        `| ${escapeMdCell(c.title || c.caseId)} | ${escapeMdCell(c.runner || c.platform || '-')} | ${attemptLabel} | ${formatDuration(c.durationMs)} | ${formatPercent(c.durationMs, timing.casesWallMs)} | ${c.status || '-'} |`
+      );
+    }
   }
 
   lines.push('', '## 执行结论', '', summary.reply || summary.error || '（无详细文本回复）', '');
@@ -740,6 +945,8 @@ async function handleTree(parsed, deps) {
           note: parsed.flags.note,
           screenshotPath: parsed.flags.screenshot || parsed.flags['screenshot-path'],
           reportPath: parsed.flags.report || parsed.flags['report-path'],
+          runner: parsed.flags.runner,
+          runnerUrl: parsed.flags['runner-url'],
           durationMs,
           cascade: !parsed.flags['no-cascade'],
         },
@@ -765,6 +972,8 @@ async function handleTree(parsed, deps) {
           error: parsed.flags.error,
           note: parsed.flags.note,
           screenshotPath: parsed.flags.screenshot || parsed.flags['screenshot-path'],
+          runner: parsed.flags.runner,
+          runnerUrl: parsed.flags['runner-url'],
           cascade: !parsed.flags['no-cascade'],
         },
         fsImpl
@@ -1273,6 +1482,7 @@ async function handleFollowUp(parsed, deps) {
 }
 
 async function handleRun(parsed, deps) {
+  const runStartedAtMs = Date.now();
   const fsImpl = deps.fs || fs;
   const env = deps.env || process.env;
   const homeDir = deps.homeDir || os.homedir();
@@ -1693,6 +1903,11 @@ async function handleRun(parsed, deps) {
     let workers = [];
     let externalLinks = [];
     const collectedReplies = [];
+    const execStartedAtMs = Date.now();
+    const setupMs = Math.max(0, execStartedAtMs - runStartedAtMs);
+    let casesWallMs = 0;
+    let finalizeMs = 0;
+    let caseTimings = [];
 
     if (canRunParallel) {
       stderrWrite(
@@ -1735,6 +1950,11 @@ async function handleRun(parsed, deps) {
       if (Array.isArray(parallelRes.collectedReplies)) {
         collectedReplies.push(...parallelRes.collectedReplies);
       }
+      if (parallelRes.timing) {
+        casesWallMs = parallelRes.timing.casesWallMs || 0;
+        finalizeMs = parallelRes.timing.finalizeWallMs || 0;
+        caseTimings = Array.isArray(parallelRes.timing.cases) ? parallelRes.timing.cases : [];
+      }
       threadId = parallelRes.primaryThreadId;
       threadLink = parallelRes.primaryThreadLink;
       threadTitle = parallelRes.primaryThreadTitle;
@@ -1746,6 +1966,27 @@ async function handleRun(parsed, deps) {
         `[t3-autotest] 启动 T3 Code 自动化测试会话（platform=${platform}${deviceSummaryLabel ? `, device=${deviceSummaryLabel}` : ''}${playbookSelection.id ? `, playbook=${playbookSelection.id}` : ''}${loadedKnowledge.count > 0 ? `, learned=${loadedKnowledge.count}` : ''}）...\n`
       );
 
+      const singleRunnerLabel =
+        effectiveDeviceLabel || device || (platform === 'web' ? 'Web 浏览器' : '');
+      const firstActiveCase =
+        selectedCases.length > 0 && (useOrchestratedTurns || selectedCases.length === 1)
+          ? selectedCases[0]
+          : null;
+
+      if (activeTreeFile && !pauseForChat && firstActiveCase && singleRunnerLabel) {
+        try {
+          markTreeCaseStarted(
+            activeTreeFile,
+            firstActiveCase.id,
+            { runner: singleRunnerLabel },
+            fsImpl
+          );
+        } catch {
+          // ignore
+        }
+      }
+
+      const firstCaseStartMs = Date.now();
       const firstRes = await invokeAgentCliT3(
         {
           action: pauseForChat ? 'create' : 'start',
@@ -1788,9 +2029,42 @@ async function handleRun(parsed, deps) {
         applyCaseResultFallback(
           activeTreeFile,
           firstRes.reply,
-          useOrchestratedTurns ? selectedCases[0] : null,
-          fsImpl
+          firstActiveCase,
+          fsImpl,
+          { runner: singleRunnerLabel, runnerUrl: threadLink }
         );
+        if (firstActiveCase) {
+          try {
+            finalizeCaseTreeState(
+              activeTreeFile,
+              firstActiveCase.id,
+              { runner: singleRunnerLabel, runnerUrl: threadLink },
+              fsImpl
+            );
+          } catch {
+            // ignore
+          }
+        }
+      }
+
+      const firstCaseEndMs = Date.now();
+      if (!pauseForChat) {
+        const firstStatus =
+          (firstActiveCase && activeTreeFile
+            ? findTreeCaseStatus(activeTreeFile, firstActiveCase.id, fsImpl)
+            : '') || (firstRes.waitingForInput ? 'waiting' : firstRes.ok ? 'passed' : 'failed');
+        caseTimings.push({
+          caseId: firstActiveCase?.id || 'run',
+          title: firstActiveCase?.title || title,
+          runner: singleRunnerLabel || platform,
+          slotKey: primarySlot?.key || '',
+          platform,
+          attempt: 1,
+          status: firstStatus,
+          startedAt: new Date(firstCaseStartMs).toISOString(),
+          endedAt: new Date(firstCaseEndMs).toISOString(),
+          durationMs: Math.max(0, firstCaseEndMs - firstCaseStartMs),
+        });
       }
 
       // Multi-case sequential orchestration in the same T3 Code thread
@@ -1800,6 +2074,19 @@ async function handleRun(parsed, deps) {
           stderrWrite(
             `[t3-autotest] 推进场景 ${i + 1}/${selectedCases.length}: ${nextCase.title}...\n`
           );
+          if (activeTreeFile && singleRunnerLabel) {
+            try {
+              markTreeCaseStarted(
+                activeTreeFile,
+                nextCase.id,
+                { runner: singleRunnerLabel, runnerUrl: threadLink },
+                fsImpl
+              );
+            } catch {
+              // ignore
+            }
+          }
+          const stepStartMs = Date.now();
           const contPrompt = buildCaseContinuePrompt({
             activeCase: nextCase,
             caseIndex: i,
@@ -1829,16 +2116,48 @@ async function handleRun(parsed, deps) {
           lastError = stepRes.error;
           waitingForInput = stepRes.waitingForInput;
           if (activeTreeFile) {
-            applyCaseResultFallback(activeTreeFile, stepRes.reply, nextCase, fsImpl);
+            applyCaseResultFallback(activeTreeFile, stepRes.reply, nextCase, fsImpl, {
+              runner: singleRunnerLabel,
+              runnerUrl: threadLink,
+            });
+            try {
+              finalizeCaseTreeState(
+                activeTreeFile,
+                nextCase.id,
+                { runner: singleRunnerLabel, runnerUrl: threadLink },
+                fsImpl
+              );
+            } catch {
+              // ignore
+            }
           }
+          const stepEndMs = Date.now();
+          const stepStatus =
+            (activeTreeFile ? findTreeCaseStatus(activeTreeFile, nextCase.id, fsImpl) : '') ||
+            (stepRes.waitingForInput ? 'waiting' : stepRes.ok ? 'passed' : 'failed');
+          caseTimings.push({
+            caseId: nextCase.id,
+            title: nextCase.title,
+            runner: singleRunnerLabel || platform,
+            slotKey: primarySlot?.key || '',
+            platform,
+            attempt: 1,
+            status: stepStatus,
+            startedAt: new Date(stepStartMs).toISOString(),
+            endedAt: new Date(stepEndMs).toISOString(),
+            durationMs: Math.max(0, stepEndMs - stepStartMs),
+          });
           if (!stepRes.ok || waitingForInput) {
             break;
           }
         }
 
+        casesWallMs = Math.max(0, Date.now() - execStartedAtMs);
+
         if (lastExitCode === 0 && !waitingForInput) {
           const progressStats = activeTreeFile ? summarizeTree(activeTreeFile, fsImpl) : null;
           stderrWrite(`[t3-autotest] 全部场景执行完成，发起统一收尾...\n`);
+          const finStartMs = Date.now();
           const finalRes = await invokeAgentCliT3(
             {
               action: 'send',
@@ -1854,6 +2173,7 @@ async function handleRun(parsed, deps) {
             },
             runDeps
           );
+          finalizeMs = Math.max(0, Date.now() - finStartMs);
           if (finalRes.threadLink) threadLink = finalRes.threadLink;
           if (finalRes.reply) {
             lastReply = finalRes.reply;
@@ -1865,11 +2185,15 @@ async function handleRun(parsed, deps) {
             waitingForInput = finalRes.waitingForInput;
           }
         }
+      } else {
+        casesWallMs = Math.max(0, Date.now() - execStartedAtMs);
       }
     }
 
     let knowledgeSummary = null;
+    let knowledgeMs = 0;
     if (knowledgeEnabled && !waitingForInput && collectedReplies.length > 0) {
+      const knowledgeStartMs = Date.now();
       knowledgeSummary = await processCapturedLearnings({
         replies: collectedReplies,
         scope: knowledgeScope,
@@ -1888,6 +2212,7 @@ async function handleRun(parsed, deps) {
         fsImpl,
         stderrWrite,
       });
+      knowledgeMs = Math.max(0, Date.now() - knowledgeStartMs);
     }
 
     const treeStats = activeTreeFile ? summarizeTree(activeTreeFile, fsImpl) : null;
@@ -1902,11 +2227,26 @@ async function handleRun(parsed, deps) {
           ? 'failed'
           : 'passed';
 
+    const runEndedAtMs = Date.now();
+    const totalMs = Math.max(0, runEndedAtMs - runStartedAtMs);
+    const timing = {
+      startedAt: new Date(runStartedAtMs).toISOString(),
+      endedAt: new Date(runEndedAtMs).toISOString(),
+      totalMs,
+      setupMs,
+      casesWallMs,
+      finalizeMs,
+      knowledgeMs,
+      ...(caseTimings.length > 0 ? { cases: caseTimings } : {}),
+    };
+
     const parallelTag = workers.length > 1 ? ` · ${workers.length}机并行` : '';
     const summary = {
       ok: status === 'passed',
       status,
       parallel: workers.length > 1,
+      durationMs: totalMs,
+      timing,
       summary: treeStats?.found
         ? `${threadTitle}${parallelTag}（${treeStats.passed}/${treeStats.total} 通过${treeStats.failed ? ` · ${treeStats.failed} 失败` : ''}${treeStats.blocked ? ` · ${treeStats.blocked} 阻塞` : ''}）`
         : `${threadTitle}${parallelTag}`,

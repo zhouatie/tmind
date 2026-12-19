@@ -1,6 +1,7 @@
 import {
   applyCaseResultFallback,
-  markTreeNode,
+  finalizeCaseTreeState,
+  markTreeCaseStarted,
   readTreeFile,
 } from './tree.mjs';
 import {
@@ -225,12 +226,18 @@ function getCaseNodeStatus(filePath, activeCase, fsImpl) {
 export function buildWorkerExternalLinks(workers) {
   return (workers || [])
     .filter((w) => w.t3ThreadLink)
-    .map((w) => ({
-      label: w.deviceLabel || w.deviceName || w.slotKey,
-      url: w.t3ThreadLink,
-      status: w.status,
-      meta: `${w.casesPassed}/${w.casesRun} 场景`,
-    }));
+    .map((w) => {
+      const activeTitle = w.status === 'running' ? String(w.inFlightTask?.caseItem?.title || '').trim() : '';
+      const shortActiveTitle = activeTitle
+        ? activeTitle.split(' / ').pop().trim()
+        : '';
+      return {
+        label: w.deviceLabel || w.deviceName || w.slotKey,
+        url: w.t3ThreadLink,
+        status: w.status,
+        meta: shortActiveTitle || `${w.casesPassed}/${w.casesRun} 场景`,
+      };
+    });
 }
 
 export function inferCasePlatform(caseItem) {
@@ -316,6 +323,7 @@ export async function runParallelCasePool({
   const activeSlots = slots.slice(0, Math.max(1, Math.min(slots.length, queue.length)));
   const allCaseTitles = cases.map((c) => c.title);
 
+  const poolStartedAtMs = Date.now();
   const workerStates = activeSlots.map((slot, idx) => ({
     workerIndex: idx,
     slotKey: slot.key,
@@ -336,9 +344,13 @@ export async function runParallelCasePool({
     consecutiveInfraErrors: 0,
     consecutiveBlocked: 0,
     inFlightTask: null,
-    startedAtMs: Date.now(),
+    startedAtMs: poolStartedAtMs,
     endedAtMs: 0,
+    lastCaseEndedAtMs: 0,
     durationMs: 0,
+    activeDurationMs: 0,
+    idleWaitMs: 0,
+    finalizeDurationMs: 0,
     lastReply: '',
     lastError: '',
   }));
@@ -397,9 +409,17 @@ export async function runParallelCasePool({
   }
 
   const collectedReplies = [];
+  const caseTimings = [];
   const runWorker = async (slot, workerState) => {
     const workerTag = `[worker ${workerState.workerIndex + 1} · ${workerState.deviceLabel}]`;
     stderrWrite(`[t3-autotest] ${workerTag} 启动并行执行槽位 (${slot.t3HostId}/${slot.deviceId})\n`);
+    let idleStartedAtMs = 0;
+    const flushIdleWait = () => {
+      if (idleStartedAtMs > 0) {
+        workerState.idleWaitMs += Math.max(0, Date.now() - idleStartedAtMs);
+        idleStartedAtMs = 0;
+      }
+    };
 
     while (true) {
       const task = claimNextTask(slot.key, workerState.platform);
@@ -424,38 +444,46 @@ export async function runParallelCasePool({
             (w) => w.slotKey !== slot.key && w.status === 'running'
           );
           if (anyOtherRunning) {
+            if (!idleStartedAtMs) idleStartedAtMs = Date.now();
             await new Promise((r) => setTimeout(r, 50));
             continue;
           }
         }
+        flushIdleWait();
         break;
       }
 
+      flushIdleWait();
       task.attempts += 1;
       workerState.inFlightTask = task;
       const activeCase = task.caseItem;
       const caseNo = task.originalIndex + 1;
+      const caseStartedAtMs = Date.now();
       stderrWrite(
         `[t3-autotest] ${workerTag} 执行场景 ${caseNo}/${cases.length}${
           task.attempts > 1 ? ' (换设备重试)' : ''
         }: ${activeCase.title}\n`
       );
 
-      if (activeTreeFile && task.attempts > 1) {
+      if (activeTreeFile) {
         try {
-          markTreeNode(
+          markTreeCaseStarted(
             activeTreeFile,
             activeCase.id,
             {
-              status: 'running',
-              note: `[${workerState.deviceLabel}] 换设备重试中`,
-              cascade: true,
+              runner: workerState.deviceLabel,
+              runnerUrl: workerState.t3ThreadLink,
+              note: task.attempts > 1 ? `[${workerState.deviceLabel}] 换设备重试中` : '',
+              resetLeaves: task.attempts > 1,
             },
             fsImpl
           );
         } catch {
           // ignore
         }
+      }
+      if (workerState.t3ThreadLink) {
+        emitWorkers();
       }
 
       let res;
@@ -530,7 +558,23 @@ export async function runParallelCasePool({
       if (res.error) workerState.lastError = res.error;
 
       if (activeTreeFile) {
-        applyCaseResultFallback(activeTreeFile, res.reply, activeCase, fsImpl);
+        applyCaseResultFallback(activeTreeFile, res.reply, activeCase, fsImpl, {
+          runner: workerState.deviceLabel,
+          runnerUrl: workerState.t3ThreadLink,
+        });
+        try {
+          finalizeCaseTreeState(
+            activeTreeFile,
+            activeCase.id,
+            {
+              runner: workerState.deviceLabel,
+              runnerUrl: workerState.t3ThreadLink,
+            },
+            fsImpl
+          );
+        } catch {
+          // ignore
+        }
       }
 
       const treeCaseStatus = activeTreeFile
@@ -546,6 +590,23 @@ export async function runParallelCasePool({
         isBlockedCase && isPreconditionBlocker(res.reply, treeCaseError);
       const caseFailed = !res.ok || treeCaseStatus === 'failed' || isBlockedCase;
       const isInfraError = (!res.ok && !res.reply) || isTimeoutError;
+
+      const caseEndedAtMs = Date.now();
+      const caseDurationMs = Math.max(0, caseEndedAtMs - caseStartedAtMs);
+      workerState.activeDurationMs += caseDurationMs;
+      workerState.lastCaseEndedAtMs = caseEndedAtMs;
+      caseTimings.push({
+        caseId: activeCase.id,
+        title: activeCase.title,
+        runner: workerState.deviceLabel,
+        slotKey: slot.key,
+        platform: workerState.platform,
+        attempt: task.attempts,
+        status: isBlockedCase ? 'blocked' : caseFailed ? 'failed' : 'passed',
+        startedAt: new Date(caseStartedAtMs).toISOString(),
+        endedAt: new Date(caseEndedAtMs).toISOString(),
+        durationMs: caseDurationMs,
+      });
 
       if (caseFailed) {
         workerState.casesFailed += 1;
@@ -609,6 +670,7 @@ export async function runParallelCasePool({
     }
 
     // Release T3 device session cleanly (shutdown: false keeps simulator warm)
+    const finalizeStartedAtMs = Date.now();
     try {
       if (finalizeCloseDevice && workerState.t3ThreadId && workerState.status !== 'failed') {
         try {
@@ -644,6 +706,7 @@ export async function runParallelCasePool({
 
     workerState.inFlightTask = null;
     workerState.endedAtMs = Date.now();
+    workerState.finalizeDurationMs = Math.max(0, workerState.endedAtMs - finalizeStartedAtMs);
     workerState.durationMs = Math.max(0, workerState.endedAtMs - workerState.startedAtMs);
     if (workerState.status === 'running') {
       workerState.status = workerState.casesFailed > 0 ? 'failed' : 'passed';
@@ -653,6 +716,21 @@ export async function runParallelCasePool({
 
   await Promise.all(activeSlots.map((slot, idx) => runWorker(slot, workerStates[idx])));
 
+  const poolEndedAtMs = Date.now();
+  const poolTotalMs = Math.max(0, poolEndedAtMs - poolStartedAtMs);
+  const latestCaseEndedAtMs = workerStates.reduce(
+    (mx, w) => Math.max(mx, w.lastCaseEndedAtMs || 0),
+    0
+  );
+  const casesWallMs =
+    latestCaseEndedAtMs > poolStartedAtMs
+      ? Math.max(0, latestCaseEndedAtMs - poolStartedAtMs)
+      : poolTotalMs;
+  const finalizeWallMs =
+    latestCaseEndedAtMs > poolStartedAtMs
+      ? Math.max(0, poolEndedAtMs - latestCaseEndedAtMs)
+      : 0;
+
   const externalLinks = buildWorkerExternalLinks(workerStates);
   const firstWithThread = workerStates.find((w) => w.t3ThreadId) || workerStates[0];
   const anyHardError = workerStates.every((w) => w.casesRun === 0 || (w.casesPassed === 0 && w.lastError));
@@ -661,6 +739,14 @@ export async function runParallelCasePool({
     workers: workerStates,
     externalLinks,
     collectedReplies,
+    timing: {
+      startedAt: new Date(poolStartedAtMs).toISOString(),
+      endedAt: new Date(poolEndedAtMs).toISOString(),
+      totalMs: poolTotalMs,
+      casesWallMs,
+      finalizeWallMs,
+      cases: caseTimings,
+    },
     primaryThreadId: firstWithThread?.t3ThreadId || '',
     primaryThreadLink: firstWithThread?.t3ThreadLink || '',
     primaryThreadTitle: firstWithThread?.t3ThreadTitle || title,

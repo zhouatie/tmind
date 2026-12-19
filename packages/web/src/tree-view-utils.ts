@@ -22,10 +22,20 @@ export interface TreeNodeMeta {
   effectiveEnabled: boolean;
   checkState: TreeCheckState;
   derivedStatus: TreeViewNodeStatus;
+  runner?: string;
+  runnerUrl?: string;
+  showRunnerBadge: boolean;
   leafCount: number;
   enabledLeafCount: number;
   passedLeafCount: number;
   failedLeafCount: number;
+}
+
+export interface TreeActiveRunner {
+  runner: string;
+  runnerUrl?: string;
+  nodeId: string;
+  nodeTitle: string;
 }
 
 export interface TreeGraphResult {
@@ -73,14 +83,30 @@ function computeNodeWidth(
   showCheckbox: boolean
 ): number {
   const titleW = estimateTextWidth(meta.node.title);
+  const runnerW =
+    meta.showRunnerBadge && meta.runner
+      ? Math.min(164, estimateTextWidth(meta.runner) + 26)
+      : 0;
   const chromeW =
     24 + // horizontal padding
     (showCheckbox ? 22 : 0) +
     22 + // status dot / step badge
+    runnerW +
     (hasChildren ? 48 : 38); // meta count/duration + optional collapse button
   const minW = meta.depth === 0 ? 156 : 168;
-  const maxW = hasChildren ? 248 : 300;
+  const maxW = runnerW > 0 ? (hasChildren ? 404 : 424) : hasChildren ? 248 : 300;
   return Math.round(Math.min(maxW, Math.max(minW, titleW + chromeW)));
+}
+
+function isCaseLikeBranch(node: TreeViewNode, depth: number): boolean {
+  const kind = (node.kind || '').toLowerCase();
+  if (kind === 'case' || kind === 'scenario') return true;
+  const children = node.children || [];
+  return (
+    depth >= 2 &&
+    children.length > 0 &&
+    children.every((c) => !c.children || c.children.length === 0)
+  );
 }
 
 export function computeTreeNodeMetaMap(root: TreeViewNode): Map<string, TreeNodeMeta> {
@@ -96,6 +122,9 @@ export function computeTreeNodeMetaMap(root: TreeViewNode): Map<string, TreeNode
     const selfEnabled = node.enabled !== false;
     const effectiveEnabled = ancestorEnabled && selfEnabled;
     const children = node.children || [];
+    const ownRunner = typeof node.runner === 'string' && node.runner.trim() ? node.runner.trim() : undefined;
+    const ownRunnerUrl =
+      typeof node.runnerUrl === 'string' && node.runnerUrl.trim() ? node.runnerUrl.trim() : undefined;
 
     if (children.length === 0) {
       const status: TreeViewNodeStatus = !effectiveEnabled
@@ -109,6 +138,9 @@ export function computeTreeNodeMetaMap(root: TreeViewNode): Map<string, TreeNode
         effectiveEnabled,
         checkState: effectiveEnabled ? 'checked' : 'unchecked',
         derivedStatus: status,
+        runner: ownRunner,
+        runnerUrl: ownRunnerUrl,
+        showRunnerBadge: false,
         leafCount: 1,
         enabledLeafCount: effectiveEnabled ? 1 : 0,
         passedLeafCount: status === 'passed' ? 1 : 0,
@@ -161,6 +193,33 @@ export function computeTreeNodeMetaMap(root: TreeViewNode): Map<string, TreeNode
       derivedStatus = 'pending';
     }
 
+    let runner = ownRunner;
+    let runnerUrl = ownRunnerUrl;
+    if (runner && !runnerUrl) {
+      const matchingChild = activeChildren.find((c) => c.runner === runner && c.runnerUrl);
+      if (matchingChild?.runnerUrl) {
+        runnerUrl = matchingChild.runnerUrl;
+      }
+    } else if (!runner && isCaseLikeBranch(node, depth)) {
+      const runningWithRunner = activeChildren.filter(
+        (c) => c.derivedStatus === 'running' && c.runner
+      );
+      const candidates =
+        runningWithRunner.length > 0
+          ? runningWithRunner
+          : activeChildren.filter(
+              (c) =>
+                c.derivedStatus !== 'pending' &&
+                c.derivedStatus !== 'skipped' &&
+                c.runner
+            );
+      const uniqueRunners = Array.from(new Set(candidates.map((c) => c.runner!)));
+      if (uniqueRunners.length === 1) {
+        runner = uniqueRunners[0];
+        runnerUrl = candidates.find((c) => c.runnerUrl)?.runnerUrl;
+      }
+    }
+
     const meta: TreeNodeMeta = {
       node,
       depth,
@@ -169,6 +228,9 @@ export function computeTreeNodeMetaMap(root: TreeViewNode): Map<string, TreeNode
       effectiveEnabled: enabledLeafCount > 0,
       checkState,
       derivedStatus,
+      runner,
+      runnerUrl,
+      showRunnerBadge: false,
       leafCount,
       enabledLeafCount,
       passedLeafCount,
@@ -179,7 +241,65 @@ export function computeTreeNodeMetaMap(root: TreeViewNode): Map<string, TreeNode
   };
 
   walk(root, 0, null, true);
+
+  // Top-down pass: show badge at the highest owning node (avoid repeating on every child step)
+  // while inheriting runner metadata onto executed child nodes for the detail panel.
+  const assignRunnerDisplay = (
+    node: TreeViewNode,
+    parentShownRunner?: string,
+    parentRunner?: string,
+    parentRunnerUrl?: string
+  ) => {
+    const meta = map.get(node.id);
+    if (!meta) return;
+    const isExecuted = meta.derivedStatus !== 'pending' && meta.derivedStatus !== 'skipped';
+    const ownOrRolledRunner = meta.runner;
+
+    if (meta.depth > 0 && isExecuted && ownOrRolledRunner && ownOrRolledRunner !== parentShownRunner) {
+      meta.showRunnerBadge = true;
+    }
+
+    if (!meta.runner && isExecuted && parentRunner) {
+      meta.runner = parentRunner;
+      if (!meta.runnerUrl && parentRunnerUrl) {
+        meta.runnerUrl = parentRunnerUrl;
+      }
+    }
+
+    const nextParentShown = meta.showRunnerBadge ? meta.runner : parentShownRunner;
+    const nextParentRunner = meta.runner || parentRunner;
+    const nextParentRunnerUrl = meta.runnerUrl || parentRunnerUrl;
+
+    for (const child of node.children || []) {
+      assignRunnerDisplay(child, nextParentShown, nextParentRunner, nextParentRunnerUrl);
+    }
+  };
+
+  assignRunnerDisplay(root);
   return map;
+}
+
+export function collectActiveRunners(
+  metaById: Map<string, TreeNodeMeta>,
+  onlyEnabled = false
+): TreeActiveRunner[] {
+  const result: TreeActiveRunner[] = [];
+  const seen = new Set<string>();
+  for (const meta of metaById.values()) {
+    if (!meta.showRunnerBadge || !meta.runner) continue;
+    if (meta.derivedStatus !== 'running') continue;
+    if (onlyEnabled && !meta.effectiveEnabled) continue;
+    const key = `${meta.runner}::${meta.node.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push({
+      runner: meta.runner,
+      ...(meta.runnerUrl ? { runnerUrl: meta.runnerUrl } : {}),
+      nodeId: meta.node.id,
+      nodeTitle: meta.node.title,
+    });
+  }
+  return result;
 }
 
 function collectAncestorChain(
@@ -230,14 +350,18 @@ export function buildTreeViewGraph(
 
   for (const [id, meta] of metaById.entries()) {
     const isLeaf = !meta.node.children || meta.node.children.length === 0;
-    if (!isLeaf) continue;
     if (options.onlyEnabled && !meta.effectiveEnabled) continue;
-    if (meta.derivedStatus === 'running') {
+    if (isLeaf) {
+      if (meta.derivedStatus === 'running') {
+        if (!firstRunningId) firstRunningId = id;
+        collectAncestorChain(id, metaById, runningPathIds);
+      } else if (meta.derivedStatus === 'blocked' || meta.derivedStatus === 'failed') {
+        if (!firstProblemId) firstProblemId = id;
+        collectAncestorChain(id, metaById, problemPathIds);
+      }
+    } else if (meta.derivedStatus === 'running' && meta.showRunnerBadge) {
       if (!firstRunningId) firstRunningId = id;
       collectAncestorChain(id, metaById, runningPathIds);
-    } else if (meta.derivedStatus === 'blocked' || meta.derivedStatus === 'failed') {
-      if (!firstProblemId) firstProblemId = id;
-      collectAncestorChain(id, metaById, problemPathIds);
     }
   }
 

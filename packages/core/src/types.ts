@@ -317,6 +317,8 @@ export interface TreeViewNode {
   description?: string;
   status?: TreeViewNodeStatus;
   enabled?: boolean;
+  runner?: string;
+  runnerUrl?: string;
   durationMs?: number;
   startedAt?: string;
   finishedAt?: string;

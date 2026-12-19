@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { main } from '../src/core.mjs';
+import { buildRunReportMarkdown, formatDuration, main } from '../src/core.mjs';
 import {
   formatDeviceOptions,
   inferPlatformFromDeviceId,
@@ -351,6 +351,13 @@ test('run orchestrates multi-case tree in a single T3 thread and updates progres
   assert.equal(out.treeStats.passed, 3);
   assert.equal(out.treeStats.skipped, 1);
   assert.ok(fs.existsSync(out.reportPath));
+  assert.equal(typeof out.durationMs, 'number');
+  assert.equal(typeof out.timing?.totalMs, 'number');
+  assert.equal(out.timing.cases.length, 2);
+  const singleReportMd = fs.readFileSync(out.reportPath, 'utf-8');
+  assert.match(singleReportMd, /- \*\*总耗时\*\*:/);
+  assert.match(singleReportMd, /## 耗时拆解/);
+  assert.match(singleReportMd, /## 场景耗时明细（按耗时降序）/);
 
   // Should have 3 calls: start (case-1), send (case-2), send (finalize)
   assert.equal(calls.length, 3);
@@ -570,6 +577,19 @@ test('run executes decoupled case groups in parallel across MBP and Mac mini dev
   // case-2 failed on its first worker and was retried on the OTHER worker!
   assert.equal(caseExecutedByThread['case-2'].length, 2);
   assert.notEqual(caseExecutedByThread['case-2'][0], caseExecutedByThread['case-2'][1]);
+  assert.equal(typeof out.durationMs, 'number');
+  assert.equal(typeof out.timing?.casesWallMs, 'number');
+  assert.ok(out.timing.cases.length >= 4);
+  for (const w of out.workers) {
+    assert.equal(typeof w.activeDurationMs, 'number');
+    assert.equal(typeof w.idleWaitMs, 'number');
+    assert.equal(typeof w.finalizeDurationMs, 'number');
+  }
+  const parallelReportMd = fs.readFileSync(out.reportPath, 'utf-8');
+  assert.match(parallelReportMd, /- \*\*总耗时\*\*:/);
+  assert.match(parallelReportMd, /## 耗时拆解/);
+  assert.match(parallelReportMd, /\| 设备 \| 平台 \| 场景通过 \| 实际执行 \| 等待同步 \| 收尾耗时 \| 总占用 \| 状态 \| T3 会话 \|/);
+  assert.match(parallelReportMd, /第 2 次\(重试\)/);
 
   const ctx = JSON.parse(fs.readFileSync(contextFile, 'utf-8'));
   const ctxLinks = JSON.parse(ctx.externalLinks);
@@ -1136,4 +1156,315 @@ test('parallel pool deterministically releases external device sessions even whe
   ]);
   assert.equal(res.code, 0, res.stderr);
   assert.deepEqual(externalReleased.sort(), ['macmini/DEV-FAIL', 'macmini/DEV-OK']);
+});
+
+test('parallel execution stamps live simulator runner on each case while running and updates runner on retry', async () => {
+  const tmp = makeTmpDir();
+  const treeFile = path.join(tmp, 'live-runner.tree.json');
+  fs.writeFileSync(
+    treeFile,
+    JSON.stringify({
+      version: 1,
+      title: '多设备实时标识',
+      root: {
+        id: 'root',
+        title: '多设备实时标识',
+        kind: 'root',
+        enabled: true,
+        status: 'pending',
+        children: [
+          {
+            id: 'e1',
+            title: '入口',
+            kind: 'entry',
+            enabled: true,
+            status: 'pending',
+            children: [
+              {
+                id: 'c1',
+                title: '场景 A',
+                kind: 'case',
+                enabled: true,
+                status: 'pending',
+                children: [
+                  { id: 'c1-s1', title: '步骤 1', kind: 'step', enabled: true, status: 'pending' },
+                  { id: 'c1-s2', title: '步骤 2', kind: 'assert', enabled: true, status: 'pending' },
+                ],
+              },
+              {
+                id: 'c2',
+                title: '场景 B',
+                kind: 'case',
+                enabled: true,
+                status: 'pending',
+                children: [
+                  { id: 'c2-s1', title: '步骤 1', kind: 'step', enabled: true, status: 'pending' },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    }),
+    'utf-8'
+  );
+
+  const leasedDevices = [
+    {
+      key: 'local/SIM-A',
+      hostId: 'local',
+      t3HostId: 'local',
+      hostLabel: 'MBP',
+      deviceId: 'SIM-A',
+      name: 'iPhone 16 Pro',
+      platform: 'ios',
+    },
+    {
+      key: 'macmini/SIM-B',
+      hostId: 'macmini',
+      t3HostId: 'host-mini',
+      hostLabel: 'Mac mini',
+      deviceId: 'SIM-B',
+      name: 'iPhone 17',
+      platform: 'ios',
+    },
+  ];
+
+  const liveObserved = [];
+  let c2Attempt = 0;
+
+  const findCaseInTree = (doc, id) => {
+    const walk = (n) => {
+      if (!n) return null;
+      if (n.id === id) return n;
+      for (const c of n.children || []) {
+        const hit = walk(c);
+        if (hit) return hit;
+      }
+      return null;
+    };
+    return walk(doc?.root);
+  };
+
+  const run = createRunner(tmp, {
+    execCmd: async (cmd, args, opts) => {
+      if (cmd !== 'agent-cli') return { code: 0, stdout: '{}', stderr: '' };
+      const msgIdx = args.indexOf('--message');
+      const prompt = opts?.stdinText || (msgIdx >= 0 ? args[msgIdx + 1] || '' : '');
+      if (prompt.includes('全部并行测试场景已执行完毕')) {
+        return { code: 0, stdout: JSON.stringify({ ok: true, reply: 'done' }), stderr: '' };
+      }
+      const treePathMatch = prompt.match(/`([^`]*progress\.tree\.json)`/);
+      const caseMatch = prompt.match(/\((c\d+)\)/);
+      const caseId = caseMatch ? caseMatch[1] : 'c1';
+      if (treePathMatch && fs.existsSync(treePathMatch[1])) {
+        const liveDoc = JSON.parse(fs.readFileSync(treePathMatch[1], 'utf-8'));
+        const liveCase = findCaseInTree(liveDoc, caseId);
+        liveObserved.push({
+          caseId,
+          status: liveCase?.status,
+          runner: liveCase?.runner,
+        });
+      }
+
+      const isSimA = prompt.includes('SIM-A') || args.includes('th-sim-a');
+      const tid = isSimA ? 'th-sim-a' : 'th-sim-b';
+      if (caseId === 'c2') {
+        c2Attempt += 1;
+        if (c2Attempt === 1) {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              threadId: tid,
+              threadLink: `t3://thread/${tid}`,
+              reply: `偶发失败\n<!-- T3_AUTOTEST_CASE_RESULT {"caseId":"c2","status":"failed"} -->`,
+            }),
+            stderr: '',
+          };
+        }
+      }
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          ok: true,
+          threadId: tid,
+          threadLink: `t3://thread/${tid}`,
+          reply: `通过\n<!-- T3_AUTOTEST_CASE_RESULT {"caseId":"${caseId}","status":"passed"} -->`,
+        }),
+        stderr: '',
+      };
+    },
+  });
+
+  const res = await run([
+    'run',
+    '--cwd',
+    tmp,
+    '--platform',
+    'ios',
+    '--playbook',
+    'none',
+    '--tree-file',
+    treeFile,
+    '--leased-devices-json',
+    JSON.stringify(leasedDevices),
+    '--no-learn',
+  ]);
+  assert.equal(res.code, 0, res.stderr);
+  const out = JSON.parse(res.stdout);
+
+  // Every case was stamped as running with its owning simulator BEFORE invokeT3 completed
+  const c1Live = liveObserved.find((e) => e.caseId === 'c1');
+  const c2Lives = liveObserved.filter((e) => e.caseId === 'c2');
+  assert.equal(c1Live?.status, 'running');
+  assert.equal(c1Live?.runner, 'MBP · iPhone 16 Pro');
+  assert.equal(c2Lives.length, 2);
+  assert.equal(c2Lives[0].status, 'running');
+  assert.equal(c2Lives[0].runner, 'Mac mini · iPhone 17');
+  assert.equal(c2Lives[1].status, 'running');
+  assert.equal(c2Lives[1].runner, 'MBP · iPhone 16 Pro');
+
+  // Final tree file retains final simulator runner + runnerUrl on each case
+  const finalDoc = JSON.parse(fs.readFileSync(out.treeViewFile, 'utf-8'));
+  const finalC1 = findCaseInTree(finalDoc, 'c1');
+  const finalC2 = findCaseInTree(finalDoc, 'c2');
+  assert.equal(finalC1.status, 'passed');
+  assert.equal(finalC1.runner, 'MBP · iPhone 16 Pro');
+  assert.equal(finalC1.runnerUrl, 't3://thread/th-sim-a');
+  assert.equal(finalC2.status, 'passed');
+  assert.equal(finalC2.runner, 'MBP · iPhone 16 Pro');
+  assert.equal(finalC2.runnerUrl, 't3://thread/th-sim-a');
+
+  // tree mark CLI supports --runner and --runner-url
+  const markRes = await run([
+    'tree',
+    'mark',
+    '--file',
+    out.treeViewFile,
+    '--node',
+    'c1-s1',
+    '--status',
+    'running',
+    '--runner',
+    'Mac mini · Pixel 9',
+    '--runner-url',
+    't3://thread/custom',
+  ]);
+  assert.equal(markRes.code, 0, markRes.stderr);
+  const afterMark = JSON.parse(fs.readFileSync(out.treeViewFile, 'utf-8'));
+  const markedLeaf = findCaseInTree(afterMark, 'c1-s1');
+  assert.equal(markedLeaf.runner, 'Mac mini · Pixel 9');
+  assert.equal(markedLeaf.runnerUrl, 't3://thread/custom');
+});
+
+test('formatDuration and buildRunReportMarkdown render phase breakdown, worker split, sorted cases, and optimization hints', () => {
+  assert.equal(formatDuration(0), '0s');
+  assert.equal(formatDuration(450), '450ms');
+  assert.equal(formatDuration(4200), '4.2s');
+  assert.equal(formatDuration(25_400), '25s');
+  assert.equal(formatDuration(59_600), '1m 0s');
+  assert.equal(formatDuration(642_300), '10m 42s');
+  assert.equal(formatDuration(3_725_000), '1h 2m 5s');
+
+  const md = buildRunReportMarkdown({
+    status: 'passed',
+    platform: 'ios',
+    device: 'Mac mini · iPhone 16 Pro, Mac mini · iPhone 16e',
+    parallel: true,
+    target: 'com.netease.cloudmusicdev',
+    playbook: 'cloudmusic',
+    durationMs: 642_300,
+    timing: {
+      startedAt: '2026-12-19T10:30:39.404Z',
+      endedAt: '2026-12-19T10:41:21.745Z',
+      totalMs: 642_300,
+      setupMs: 200,
+      casesWallMs: 598_100,
+      finalizeMs: 20_900,
+      knowledgeMs: 23_100,
+      cases: [
+        {
+          caseId: 'c1',
+          title: '1.1 切换云村页签',
+          runner: 'Mac mini · iPhone 16e',
+          platform: 'ios',
+          attempt: 1,
+          status: 'passed',
+          durationMs: 198_200,
+        },
+        {
+          caseId: 'c4',
+          title: '1.4 首页上下滑动',
+          runner: 'Mac mini · iPhone 16 Pro',
+          platform: 'ios',
+          attempt: 1,
+          status: 'passed',
+          durationMs: 595_300,
+        },
+        {
+          caseId: 'c2',
+          title: '1.2 搜索晴天',
+          runner: 'Mac mini · iPhone 16',
+          platform: 'ios',
+          attempt: 2,
+          status: 'passed',
+          durationMs: 120_000,
+        },
+      ],
+    },
+    workers: [
+      {
+        slotKey: 'macmini/16pro',
+        deviceLabel: 'Mac mini · iPhone 16 Pro',
+        platform: 'ios',
+        casesPassed: 1,
+        casesRun: 1,
+        activeDurationMs: 595_300,
+        idleWaitMs: 0,
+        finalizeDurationMs: 20_900,
+        durationMs: 616_200,
+        status: 'passed',
+        t3ThreadLink: 'https://app.t3.codes/threads/1/a',
+      },
+      {
+        slotKey: 'macmini/16e',
+        deviceLabel: 'Mac mini · iPhone 16e',
+        platform: 'ios',
+        casesPassed: 1,
+        casesRun: 1,
+        activeDurationMs: 198_200,
+        idleWaitMs: 398_400,
+        finalizeDurationMs: 9_200,
+        durationMs: 605_800,
+        status: 'passed',
+        t3ThreadLink: 'https://app.t3.codes/threads/1/b',
+      },
+    ],
+    knowledge: {
+      scope: 'cloudmusic',
+      mode: 'auto',
+      injectedCount: 7,
+      addedCount: 3,
+      mergedCount: 1,
+      usedCount: 1,
+    },
+    reply: '全部通过',
+  });
+
+  assert.match(md, /- \*\*总耗时\*\*: 10m 42s/);
+  assert.match(md, /\| 用例执行（并行墙钟） \| 9m 58s \| 93% \| 2 台并行，瓶颈设备：Mac mini · iPhone 16 Pro \|/);
+  assert.match(md, /\| 统一收尾（关闭设备会话） \| 21s \| 3% \|/);
+  assert.match(md, /\| 经验沉淀（AI 提炼入库） \| 23s \| 4% \|/);
+  assert.match(md, /\*\*耗时关注点（可优先优化）\*\*/);
+  assert.match(md, /并行负载不均：最慢设备 \*\*Mac mini · iPhone 16 Pro\*\*/);
+  assert.match(md, /空等同步屏障 6m 38s/);
+  assert.match(md, /发生 1 次换设备重试/);
+  assert.match(md, /\| Mac mini · iPhone 16e \| ios \| 1\/1 \| 3m 18s \| 6m 38s \| 9\.2s \| 10m 6s \| passed \|/);
+
+  // Cases table must be sorted by duration descending (c4 -> c1 -> c2)
+  const idxC4 = md.indexOf('1.4 首页上下滑动');
+  const idxC1 = md.indexOf('1.1 切换云村页签');
+  const idxC2 = md.indexOf('1.2 搜索晴天');
+  assert.ok(idxC4 > 0 && idxC1 > idxC4 && idxC2 > idxC1);
 });

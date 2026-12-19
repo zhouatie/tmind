@@ -26,6 +26,7 @@ import type {
 import {
   buildTreeNodePath,
   buildTreeViewGraph,
+  collectActiveRunners,
   computeOutlineChildLayout,
   computeTreeViewDiff,
   formatStepDuration,
@@ -153,7 +154,7 @@ const TreeStepNode: React.FC<NodeProps> = ({ data }) => {
   const durationLabel = formatStepDuration(node.durationMs);
   const isDirectProblem =
     !hasChildren && (derivedStatus === 'failed' || derivedStatus === 'blocked');
-  const isDirectRunning = !hasChildren && derivedStatus === 'running';
+  const isDirectRunning = derivedStatus === 'running' && (!hasChildren || meta.showRunnerBadge);
   const kindClass = node.kind ? `tv-kind-${node.kind}` : '';
 
   const handleCheckboxClick = (e: React.MouseEvent) => {
@@ -243,6 +244,16 @@ const TreeStepNode: React.FC<NodeProps> = ({ data }) => {
 
       <span className="tv-node-title-text">{node.title}</span>
 
+      {meta.showRunnerBadge && meta.runner && (
+        <span
+          className={`tv-runner-tag tv-node-runner ${derivedStatus === 'running' ? 'is-running' : ''}`}
+          title={meta.runner}
+        >
+          {derivedStatus === 'running' && <span className="tv-runner-dot" aria-hidden="true" />}
+          <span className="tv-runner-text">{meta.runner}</span>
+        </span>
+      )}
+
       {trailingMeta && <span className="tv-node-trailing">{trailingMeta}</span>}
 
       {hasChildren && (
@@ -316,6 +327,7 @@ interface OutlineBranchProps {
   onDeleteNode: (nodeId: string) => void;
   onMoveNode: (nodeId: string, direction: 'up' | 'down') => void;
   onFocusFollowUpForNode?: (nodeId: string) => void;
+  onOpenExternal?: (url: string) => void;
 }
 
 const OutlineBranch: React.FC<OutlineBranchProps> = ({
@@ -359,6 +371,7 @@ const OutlineBranch: React.FC<OutlineBranchProps> = ({
   onDeleteNode,
   onMoveNode,
   onFocusFollowUpForNode,
+  onOpenExternal,
 }) => {
   const meta = metaById.get(node.id);
   if (!meta) return null;
@@ -407,6 +420,7 @@ const OutlineBranch: React.FC<OutlineBranchProps> = ({
   return (
     <div className="tv-outline-group">
       <div
+        data-tree-node-id={node.id}
         className={[
           'tv-outline-row',
           depth === 0 ? 'is-root' : '',
@@ -558,6 +572,33 @@ const OutlineBranch: React.FC<OutlineBranchProps> = ({
                   {diffKind === 'added' ? '新增' : '已改'}
                 </span>
               )}
+              {meta.showRunnerBadge && meta.runner &&
+                (meta.runnerUrl && onOpenExternal ? (
+                  <button
+                    type="button"
+                    className={`tv-runner-tag is-link ${meta.derivedStatus === 'running' ? 'is-running' : ''}`}
+                    title={`打开执行会话 · ${meta.runner}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenExternal(meta.runnerUrl!);
+                    }}
+                  >
+                    {meta.derivedStatus === 'running' && (
+                      <span className="tv-runner-dot" aria-hidden="true" />
+                    )}
+                    <span className="tv-runner-text">{meta.runner}</span>
+                  </button>
+                ) : (
+                  <span
+                    className={`tv-runner-tag ${meta.derivedStatus === 'running' ? 'is-running' : ''}`}
+                    title={meta.runner}
+                  >
+                    {meta.derivedStatus === 'running' && (
+                      <span className="tv-runner-dot" aria-hidden="true" />
+                    )}
+                    <span className="tv-runner-text">{meta.runner}</span>
+                  </span>
+                ))}
               {countLabel && <span className="tv-outline-time">{countLabel}</span>}
               {durationLabel && <span className="tv-outline-time">{durationLabel}</span>}
             </span>
@@ -773,6 +814,7 @@ const OutlineBranch: React.FC<OutlineBranchProps> = ({
                 onDeleteNode={onDeleteNode}
                 onMoveNode={onMoveNode}
                 onFocusFollowUpForNode={onFocusFollowUpForNode}
+                onOpenExternal={onOpenExternal}
               />
             );
           });
@@ -860,7 +902,8 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
   const hasFittedRef = useRef(false);
   const lastTrackedRunningIdRef = useRef<string | null>(null);
 
-  const isRunning = isNodeRunning || Boolean(stats && stats.running > 0);
+  const isRunning =
+    isNodeRunning || Boolean(stats && stats.running > 0) || tree?.root.status === 'running';
   const effectiveSelecting = Boolean(selectable && isSelecting && !isRunning);
   const onlyEnabled = Boolean(
     selectable && !effectiveSelecting && stats && stats.enabledLeaves > 0
@@ -1116,6 +1159,48 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
     handleToggleCollapse,
   ]);
 
+  const activeRunners = useMemo(
+    () => (graph ? collectActiveRunners(graph.metaById, onlyEnabled) : []),
+    [graph, onlyEnabled]
+  );
+
+  const handleFocusNode = useCallback(
+    (targetId: string) => {
+      if (!graph) return;
+      setCollapsedIds((prev) => {
+        if (prev.size === 0) return prev;
+        const next = new Set(prev);
+        let cur: string | null = targetId;
+        while (cur) {
+          next.delete(cur);
+          cur = graph.metaById.get(cur)?.parentId ?? null;
+        }
+        return next;
+      });
+      setSelectedId(targetId);
+      if (viewMode === 'mindmap') {
+        const target = getNode(targetId);
+        if (target) {
+          void setCenter(target.position.x + 80, target.position.y + 20, {
+            zoom: 0.95,
+            duration: 280,
+          });
+        }
+      } else {
+        window.requestAnimationFrame(() => {
+          const rows = document.querySelectorAll<HTMLElement>('.tv-outline-row[data-tree-node-id]');
+          for (const row of rows) {
+            if (row.dataset.treeNodeId === targetId) {
+              row.scrollIntoView({ behavior: 'smooth', block: 'center' });
+              break;
+            }
+          }
+        });
+      }
+    },
+    [graph, viewMode, getNode, setCenter]
+  );
+
   useEffect(() => {
     if (!graph || viewMode !== 'mindmap') return;
     const timer = setTimeout(() => {
@@ -1161,28 +1246,8 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
       }
       return;
     }
-    // Expand ancestors of focus node so it is visible in both outline and mindmap
-    setCollapsedIds((prev) => {
-      if (prev.size === 0) return prev;
-      const next = new Set(prev);
-      let cur: string | null = graph.focusNodeId;
-      while (cur) {
-        next.delete(cur);
-        cur = graph.metaById.get(cur)?.parentId ?? null;
-      }
-      return next;
-    });
-    setSelectedId(graph.focusNodeId);
-    if (viewMode === 'mindmap') {
-      const target = getNode(graph.focusNodeId);
-      if (target) {
-        void setCenter(target.position.x + 80, target.position.y + 20, {
-          zoom: 0.95,
-          duration: 280,
-        });
-      }
-    }
-  }, [graph, viewMode, fitView, getNode, setCenter]);
+    handleFocusNode(graph.focusNodeId);
+  }, [graph, viewMode, fitView, handleFocusNode]);
 
   useEffect(() => {
     return () => {
@@ -1683,8 +1748,10 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
                       <strong>{stats.passed}</strong>/
                       {onlyEnabled ? stats.enabledLeaves : stats.totalLeaves} 通过
                     </span>
-                    {stats.running > 0 && (
-                      <span className="tv-stat-item is-running">{stats.running} 进行中</span>
+                    {(stats.running > 0 || activeRunners.length > 0) && (
+                      <span className="tv-stat-item is-running">
+                        {stats.running > 0 ? stats.running : activeRunners.length} 进行中
+                      </span>
                     )}
                     {stats.failed + stats.blocked > 0 && (
                       <span className="tv-stat-item is-problem">
@@ -1808,6 +1875,24 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
 
         <div className="tv-body">
           <div className="tv-main">
+            {tree && !effectiveSelecting && activeRunners.length > 0 && (
+              <div className="tv-runners-bar" aria-label="当前执行分配">
+                {activeRunners.map((item) => (
+                  <button
+                    key={`${item.runner}-${item.nodeId}`}
+                    type="button"
+                    className={`tv-active-runner-chip ${selectedId === item.nodeId ? 'is-selected' : ''}`}
+                    title={`${item.runner} · ${item.nodeTitle}`}
+                    onClick={() => handleFocusNode(item.nodeId)}
+                  >
+                    <span className="tv-runner-dot" aria-hidden="true" />
+                    <span className="tv-active-runner-name">{item.runner}</span>
+                    <span className="tv-active-runner-sep" aria-hidden="true">·</span>
+                    <span className="tv-active-runner-case">{item.nodeTitle}</span>
+                  </button>
+                ))}
+              </div>
+            )}
             <div className="tv-main-stage">
               {error && tree && (
                 <div className="tv-error-banner" role="alert">
@@ -1885,6 +1970,7 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
                     onDeleteNode={(id) => void handleDeleteNodeById(id)}
                     onMoveNode={(id, dir) => void handleMoveNode(id, dir)}
                     onFocusFollowUpForNode={handleFocusFollowUpForNode}
+                    onOpenExternal={onOpenExternal}
                   />
                 </div>
               )}
@@ -2144,6 +2230,46 @@ const TreeViewModalInner: React.FC<TreeViewModalProps> = ({
               ) : (
                 <>
                   <h3 className="tv-detail-title">{selectedMeta.node.title}</h3>
+
+                  {selectedMeta.runner &&
+                    selectedMeta.derivedStatus !== 'pending' &&
+                    selectedMeta.derivedStatus !== 'skipped' && (
+                      <div className="tv-detail-runner-row">
+                        {selectedMeta.runnerUrl && onOpenExternal ? (
+                          <button
+                            type="button"
+                            className={`tv-runner-tag is-link tv-detail-runner-pill ${
+                              selectedMeta.derivedStatus === 'running' ? 'is-running' : ''
+                            }`}
+                            title={`打开执行会话 · ${selectedMeta.runner}`}
+                            onClick={() => onOpenExternal(selectedMeta.runnerUrl!)}
+                          >
+                            {selectedMeta.derivedStatus === 'running' && (
+                              <span className="tv-runner-dot" aria-hidden="true" />
+                            )}
+                            <span className="tv-runner-text">{selectedMeta.runner}</span>
+                            <Icon
+                              name="external"
+                              color={
+                                selectedMeta.derivedStatus === 'running' ? '#0071E3' : '#6A6A6A'
+                              }
+                            />
+                          </button>
+                        ) : (
+                          <span
+                            className={`tv-runner-tag tv-detail-runner-pill ${
+                              selectedMeta.derivedStatus === 'running' ? 'is-running' : ''
+                            }`}
+                            title={selectedMeta.runner}
+                          >
+                            {selectedMeta.derivedStatus === 'running' && (
+                              <span className="tv-runner-dot" aria-hidden="true" />
+                            )}
+                            <span className="tv-runner-text">{selectedMeta.runner}</span>
+                          </span>
+                        )}
+                      </div>
+                    )}
 
                   {selectedMeta.node.description && (
                     <p className="tv-detail-text">{selectedMeta.node.description}</p>
