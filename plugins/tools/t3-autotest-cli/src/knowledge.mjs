@@ -463,6 +463,21 @@ export function clearInboxRecords(scope, opts = {}) {
   }
 }
 
+function snapshotKnowledgeItem(item, extra = {}) {
+  return {
+    id: item.id,
+    status: item.status,
+    category: item.category,
+    platform: item.platform,
+    trigger: item.trigger,
+    workaround: item.workaround,
+    confidence: item.confidence,
+    hits: Number(item.hits || 1),
+    failCount: Number(item.failCount || 0),
+    ...extra,
+  };
+}
+
 export function applyKnowledgeFeedback(
   scope,
   { usedIds = [], invalidatedIds = [] } = {},
@@ -471,18 +486,37 @@ export function applyKnowledgeFeedback(
   const usedSet = new Set(normalizeIdList(usedIds));
   const invalidSet = new Set(normalizeIdList(invalidatedIds));
   if (usedSet.size === 0 && invalidSet.size === 0) {
-    return { updated: false, usedCount: 0, invalidatedCount: 0, archivedIds: [] };
+    return {
+      updated: false,
+      usedCount: 0,
+      invalidatedCount: 0,
+      archivedIds: [],
+      usedItems: [],
+      invalidatedItems: [],
+      archivedItems: [],
+    };
   }
 
   const store = readLearnedStore(scope, opts);
   if (store.items.length === 0) {
-    return { updated: false, usedCount: 0, invalidatedCount: 0, archivedIds: [] };
+    return {
+      updated: false,
+      usedCount: 0,
+      invalidatedCount: 0,
+      archivedIds: [],
+      usedItems: [],
+      invalidatedItems: [],
+      archivedItems: [],
+    };
   }
 
   const now = new Date().toISOString();
   let usedCount = 0;
   let invalidatedCount = 0;
   const archivedIds = [];
+  const usedItems = [];
+  const invalidatedItems = [];
+  const archivedItems = [];
 
   for (const item of store.items) {
     if (invalidSet.has(item.id)) {
@@ -490,15 +524,20 @@ export function applyKnowledgeFeedback(
       item.confidence = Number(Math.max(0.1, Number(item.confidence || 0.75) - 0.25).toFixed(2));
       item.lastFailedAt = now;
       invalidatedCount += 1;
+      let archivedNow = false;
       if (item.failCount >= MAX_FAIL_COUNT_BEFORE_ARCHIVE && item.status !== 'archived') {
         item.status = 'archived';
         archivedIds.push(item.id);
+        archivedNow = true;
+        archivedItems.push(snapshotKnowledgeItem(item, { reason: 'fail_threshold' }));
       }
+      invalidatedItems.push(snapshotKnowledgeItem(item, { archived: archivedNow }));
     } else if (usedSet.has(item.id) && item.status === 'active') {
       item.hits = Number(item.hits || 1) + 1;
       item.confidence = Number(Math.min(1, Number(item.confidence || 0.75) + 0.05).toFixed(2));
       item.lastVerifiedAt = now;
       usedCount += 1;
+      usedItems.push(snapshotKnowledgeItem(item));
     }
   }
 
@@ -510,6 +549,9 @@ export function applyKnowledgeFeedback(
     usedCount,
     invalidatedCount,
     archivedIds,
+    usedItems,
+    invalidatedItems,
+    archivedItems,
   };
 }
 
@@ -571,6 +613,9 @@ export function deterministicDistill(
   const targetStatus = mode === 'suggest' ? 'pending' : 'active';
   let addedCount = 0;
   let mergedCount = 0;
+  const addedMap = new Map();
+  const mergedMap = new Map();
+  const archivedItems = [];
 
   for (const raw of inboxRecords) {
     const rec = normalizeLearningInput(raw);
@@ -593,6 +638,10 @@ export function deterministicDistill(
     }
 
     if (bestMatch && bestScore >= 0.58) {
+      const prevEntry = mergedMap.get(bestMatch.id);
+      const prevTrigger = prevEntry ? prevEntry.prevTrigger : bestMatch.trigger;
+      const prevWorkaround = prevEntry ? prevEntry.prevWorkaround : bestMatch.workaround;
+      const prevStatus = prevEntry ? prevEntry.prevStatus : bestMatch.status;
       bestMatch.hits = Number(bestMatch.hits || 1) + 1;
       bestMatch.confidence = Number(
         Math.min(1, Math.max(Number(bestMatch.confidence || 0.75), rec.confidence) + 0.08).toFixed(2)
@@ -609,9 +658,17 @@ export function deterministicDistill(
         bestMatch.status = 'active';
       }
       mergedCount += 1;
+      if (addedMap.has(bestMatch.id)) {
+        addedMap.set(bestMatch.id, snapshotKnowledgeItem(bestMatch));
+      } else {
+        mergedMap.set(
+          bestMatch.id,
+          snapshotKnowledgeItem(bestMatch, { prevTrigger, prevWorkaround, prevStatus })
+        );
+      }
     } else {
       const id = nextKnowledgeId(items);
-      items.push({
+      const newItem = {
         id,
         status: targetStatus,
         category: rec.category,
@@ -624,7 +681,9 @@ export function deterministicDistill(
         source: rec.source,
         createdAt: rec.recordedAt || now,
         lastVerifiedAt: rec.recordedAt || now,
-      });
+      };
+      items.push(newItem);
+      addedMap.set(id, snapshotKnowledgeItem(newItem));
       addedCount += 1;
     }
   }
@@ -639,6 +698,7 @@ export function deterministicDistill(
       if (toArchive.has(it.id)) {
         it.status = 'archived';
         archivedOverflow += 1;
+        archivedItems.push(snapshotKnowledgeItem(it, { reason: 'budget_overflow' }));
       }
     }
   }
@@ -648,6 +708,9 @@ export function deterministicDistill(
     addedCount,
     mergedCount,
     archivedOverflow,
+    addedItems: [...addedMap.values()],
+    mergedItems: [...mergedMap.values()],
+    archivedItems,
     activeTotal: items.filter((it) => it.status === 'active').length,
     pendingTotal: items.filter((it) => it.status === 'pending').length,
   };
@@ -777,6 +840,9 @@ export async function distillKnowledge(
       processedInbox: 0,
       addedCount: 0,
       mergedCount: 0,
+      addedItems: [],
+      mergedItems: [],
+      archivedItems: [],
       activeTotal: store.items.filter((i) => i.status === 'active').length,
       pendingTotal: store.items.filter((i) => i.status === 'pending').length,
     };
@@ -792,6 +858,9 @@ export async function distillKnowledge(
       processedInbox: 0,
       addedCount: 0,
       mergedCount: 0,
+      addedItems: [],
+      mergedItems: [],
+      archivedItems: [],
       activeTotal: store.items.filter((i) => i.status === 'active').length,
       pendingTotal: store.items.filter((i) => i.status === 'pending').length,
     };
@@ -836,6 +905,9 @@ export async function distillKnowledge(
           const targetStatus = normalizedMode === 'suggest' ? 'pending' : 'active';
           let addedCount = 0;
           let mergedCount = 0;
+          const addedMap = new Map();
+          const mergedMap = new Map();
+          const archivedMap = new Map();
 
           for (const dec of parsed.decisions) {
             if (!dec || typeof dec !== 'object') continue;
@@ -844,6 +916,10 @@ export async function distillKnowledge(
               const mergeId = String(dec.mergeInto || '').trim().toUpperCase();
               const hit = items.find((it) => it.id === mergeId && it.status !== 'archived');
               if (hit) {
+                const prevEntry = mergedMap.get(hit.id);
+                const prevTrigger = prevEntry ? prevEntry.prevTrigger : hit.trigger;
+                const prevWorkaround = prevEntry ? prevEntry.prevWorkaround : hit.workaround;
+                const prevStatus = prevEntry ? prevEntry.prevStatus : hit.status;
                 const trigger = sanitizeSensitiveText(dec.trigger || hit.trigger);
                 const workaround = sanitizeSensitiveText(dec.workaround || hit.workaround);
                 if (trigger.length >= 4) hit.trigger = trigger.slice(0, 240);
@@ -855,11 +931,19 @@ export async function distillKnowledge(
                   hit.status = 'active';
                 }
                 mergedCount += 1;
+                if (addedMap.has(hit.id)) {
+                  addedMap.set(hit.id, snapshotKnowledgeItem(hit));
+                } else {
+                  mergedMap.set(
+                    hit.id,
+                    snapshotKnowledgeItem(hit, { prevTrigger, prevWorkaround, prevStatus })
+                  );
+                }
               }
             } else if (action === 'add') {
               const norm = normalizeLearningInput({ ...dec, verified: true });
               if (!norm) continue;
-              items.push({
+              const newItem = {
                 id: nextKnowledgeId(items),
                 status: targetStatus,
                 category: norm.category,
@@ -872,15 +956,18 @@ export async function distillKnowledge(
                 source: inboxRecords[0]?.source || 'autotest',
                 createdAt: now,
                 lastVerifiedAt: now,
-              });
+              };
+              items.push(newItem);
+              addedMap.set(newItem.id, snapshotKnowledgeItem(newItem));
               addedCount += 1;
             }
           }
 
           const archiveSet = new Set(normalizeIdList(parsed.archiveIds));
           for (const it of items) {
-            if (archiveSet.has(it.id)) {
+            if (archiveSet.has(it.id) && it.status !== 'archived') {
               it.status = 'archived';
+              archivedMap.set(it.id, snapshotKnowledgeItem(it, { reason: 'ai_archive' }));
             }
           }
 
@@ -890,7 +977,12 @@ export async function distillKnowledge(
             const sorted = [...activeItems].sort((a, b) => scoreItem(b) - scoreItem(a));
             const overflow = new Set(sorted.slice(maxItems).map((it) => it.id));
             for (const it of items) {
-              if (overflow.has(it.id)) it.status = 'archived';
+              if (overflow.has(it.id)) {
+                it.status = 'archived';
+                if (!archivedMap.has(it.id)) {
+                  archivedMap.set(it.id, snapshotKnowledgeItem(it, { reason: 'budget_overflow' }));
+                }
+              }
             }
           }
 
@@ -899,6 +991,9 @@ export async function distillKnowledge(
             items,
             addedCount,
             mergedCount,
+            addedItems: [...addedMap.values()],
+            mergedItems: [...mergedMap.values()],
+            archivedItems: [...archivedMap.values()],
             activeTotal: items.filter((i) => i.status === 'active').length,
             pendingTotal: items.filter((i) => i.status === 'pending').length,
           };
@@ -928,6 +1023,9 @@ export async function distillKnowledge(
     processedInbox: inboxRecords.length,
     addedCount: distilled.addedCount,
     mergedCount: distilled.mergedCount,
+    addedItems: distilled.addedItems || [],
+    mergedItems: distilled.mergedItems || [],
+    archivedItems: distilled.archivedItems || [],
     activeTotal: distilled.activeTotal,
     pendingTotal: distilled.pendingTotal,
     learnedMdPath: saved.paths.learnedMdPath,
@@ -1270,6 +1368,11 @@ export function buildKnowledgeConfigTable({
       type: 'table',
       layout: 'list',
       tab: 'knowledge',
+      rowDelete: {
+        column: 'status',
+        value: 'delete',
+        label: '删除经验',
+      },
       visibleWhen: {
         field: 'knowledgeMode',
         notEquals: 'off',

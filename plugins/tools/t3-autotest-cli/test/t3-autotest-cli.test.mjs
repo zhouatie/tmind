@@ -522,7 +522,7 @@ test('run executes decoupled case groups in parallel across MBP and Mac mini dev
     if (cmd === 'agent-cli' && args[0] === 'send') {
       const tid = args[args.indexOf('--thread') + 1];
       const msg = args[args.indexOf('--message') + 1] || '';
-      if (msg.includes('device_close')) {
+      if (msg.includes('全部并行测试场景已执行完毕')) {
         return {
           code: 0,
           stdout: JSON.stringify({ ok: true, exitCode: 0, threadId: tid, reply: 'Closed cleanly.' }),
@@ -692,6 +692,11 @@ test('end-to-end knowledge capture, prompt injection, feedback invalidation, sug
   assert.equal(out1.knowledge.scope, 'cloudmusic');
   assert.equal(out1.knowledge.addedCount, 1);
   assert.equal(out1.knowledge.activeTotal, 1);
+  assert.equal(out1.knowledge.addedItems.length, 1);
+  assert.equal(out1.knowledge.addedItems[0].id, 'K-01');
+  const r1ReportMd = fs.readFileSync(out1.reportPath, 'utf-8');
+  assert.match(r1ReportMd, /## 经验沉淀明细/);
+  assert.match(r1ReportMd, /\| 新增 \| K-01 \| ios \/ 弹窗与权限处理 \| 冷启动首页出现黑胶VIP促销全屏浮层 \|/);
 
   // 2. Dry-run of next test automatically injects [K-01] into prompt
   const dry = await run(['run', '--cwd', tmp, '--platform', 'ios', '--playbook', 'cloudmusic', '--dry-run']);
@@ -723,6 +728,11 @@ test('end-to-end knowledge capture, prompt injection, feedback invalidation, sug
   const fuOut = JSON.parse(fu.stdout);
   assert.equal(fuOut.knowledge.usedCount, 1);
   assert.equal(fuOut.knowledge.pendingTotal, 1);
+  assert.equal(fuOut.knowledge.usedItems.length, 1);
+  assert.equal(fuOut.knowledge.usedItems[0].id, 'K-01');
+  assert.equal(fuOut.knowledge.addedItems.length, 1);
+  assert.equal(fuOut.knowledge.addedItems[0].id, 'K-02');
+  assert.equal(fuOut.knowledge.addedItems[0].status, 'pending');
 
   // 4. Approve K-02 and promote K-01 into static playbook
   const app = await run(['knowledge', 'approve', '--playbook', 'cloudmusic', '--all']);
@@ -793,6 +803,11 @@ test('config read-form and write-form visualize, add, edit, promote, and delete 
   const tableField = form1.params.find((p) => p.key === 'learnedKnowledge');
   assert.ok(tableField && tableField.type === 'table');
   assert.equal(tableField.tab, 'knowledge');
+  assert.deepEqual(tableField.rowDelete, {
+    column: 'status',
+    value: 'delete',
+    label: '删除经验',
+  });
   assert.ok(tableField.rows.some((r) => r.id === 'cloudmusic::K-01'));
   assert.equal(
     form1.values.learnedKnowledge['cloudmusic::K-01'].trigger,
@@ -1445,9 +1460,86 @@ test('formatDuration and buildRunReportMarkdown render phase breakdown, worker s
       scope: 'cloudmusic',
       mode: 'auto',
       injectedCount: 7,
-      addedCount: 3,
+      addedCount: 2,
       mergedCount: 1,
       usedCount: 1,
+      invalidatedCount: 1,
+      learnedMdPath: '/tmp/knowledge/cloudmusic/learned.md',
+      addedItems: [
+        {
+          id: 'K-10',
+          status: 'active',
+          category: 'popup',
+          platform: 'ios',
+          trigger: '首页弹出新用户领30天会员浮层',
+          workaround: '点击遮罩空白处 press 200 200 关闭',
+        },
+        {
+          id: 'K-11',
+          status: 'pending',
+          category: 'timing',
+          platform: 'ios',
+          trigger: '搜索框已聚焦但软键盘未弹出',
+          workaround: '直接使用 agent-device type 输入中文',
+        },
+      ],
+      mergedItems: [
+        {
+          id: 'K-08',
+          status: 'active',
+          category: 'navigation',
+          platform: 'ios',
+          trigger: '底部导航栏查找云村页签',
+          prevTrigger: '底部导航栏查找云村页签',
+          workaround: '点击底部「笔记」页签进入 page_yuncun（含推荐与关注流）',
+          prevWorkaround: '点击底部「笔记」页签进入云村',
+          hits: 3,
+        },
+      ],
+      usedItems: [
+        {
+          id: 'K-03',
+          status: 'active',
+          category: 'env',
+          platform: 'ios',
+          trigger: 'Debug 包查询登录态',
+          workaround: '通过 NETestBridge 调 Account.info 核验',
+          hits: 4,
+        },
+      ],
+      invalidatedItems: [
+        {
+          id: 'K-02',
+          status: 'archived',
+          category: 'locator',
+          platform: 'ios',
+          trigger: '旧版关闭按钮定位',
+          workaround: 'press @btn_old_close',
+          failCount: 2,
+          confidence: 0.25,
+          archived: true,
+        },
+      ],
+      archivedItems: [
+        {
+          id: 'K-02',
+          status: 'archived',
+          category: 'locator',
+          platform: 'ios',
+          trigger: '旧版关闭按钮定位',
+          workaround: 'press @btn_old_close',
+          reason: 'fail_threshold',
+        },
+        {
+          id: 'K-01',
+          status: 'archived',
+          category: 'popup',
+          platform: 'ios',
+          trigger: '历史旧版开屏引导',
+          workaround: '点击跳过',
+          reason: 'ai_archive',
+        },
+      ],
     },
     reply: '全部通过',
   });
@@ -1461,10 +1553,229 @@ test('formatDuration and buildRunReportMarkdown render phase breakdown, worker s
   assert.match(md, /空等同步屏障 6m 38s/);
   assert.match(md, /发生 1 次换设备重试/);
   assert.match(md, /\| Mac mini · iPhone 16e \| ios \| 1\/1 \| 3m 18s \| 6m 38s \| 9\.2s \| 10m 6s \| passed \|/);
+  assert.match(md, /## 经验沉淀明细/);
+  assert.match(md, /\| 新增 \| K-10 \| ios \/ 弹窗与权限处理 \| 首页弹出新用户领30天会员浮层 \| 点击遮罩空白处 press 200 200 关闭 \|/);
+  assert.match(md, /\| 新增（待审核） \| K-11 \| ios \/ 等待时机与状态同步 \| 搜索框已聚焦但软键盘未弹出 \|/);
+  assert.match(md, /\| 更新合并 \| K-08 \| ios \/ 页面导航与深链入口 \| 底部导航栏查找云村页签 \| 点击底部「笔记」页签进入 page_yuncun（含推荐与关注流）（原：点击底部「笔记」页签进入云村；命中 3 次） \|/);
+  assert.match(md, /\| 命中复用 \| K-03 \| ios \/ 环境、账号与调试入口 \| Debug 包查询登录态 \| 通过 NETestBridge 调 Account\.info 核验（累计命中 4 次） \|/);
+  assert.match(md, /\| 失效归档 \| K-02 \| ios \/ 控件定位与交互坑点 \| 旧版关闭按钮定位 \|/);
+  assert.match(md, /\| 自动归档 \| K-01 \| ios \/ 弹窗与权限处理 \| 历史旧版开屏引导 \| 点击跳过（AI 精炼判定过时归档） \|/);
 
   // Cases table must be sorted by duration descending (c4 -> c1 -> c2)
   const idxC4 = md.indexOf('1.4 首页上下滑动');
   const idxC1 = md.indexOf('1.1 切换云村页签');
   const idxC2 = md.indexOf('1.2 搜索晴天');
   assert.ok(idxC4 > 0 && idxC1 > idxC4 && idxC2 > idxC1);
+});
+
+test('tree mark and mark-batch return case-scoped caseStats isolated from sibling running cases', async () => {
+  const tmp = makeTmpDir();
+  const treeFile = path.join(tmp, 'parallel.tree.json');
+  fs.writeFileSync(
+    treeFile,
+    JSON.stringify({
+      version: 1,
+      title: '并行树',
+      root: {
+        id: 'root',
+        title: '并行树',
+        kind: 'root',
+        enabled: true,
+        status: 'running',
+        children: [
+          {
+            id: 'e1',
+            title: '入口',
+            kind: 'entry',
+            enabled: true,
+            status: 'running',
+            children: [
+              {
+                id: 'c1',
+                title: '场景 1',
+                kind: 'case',
+                enabled: true,
+                status: 'running',
+                children: [
+                  { id: 'c1-s1', title: '步骤 1', kind: 'step', enabled: true, status: 'pending' },
+                  { id: 'c1-a1', title: '断言 1', kind: 'assert', enabled: true, status: 'pending' },
+                ],
+              },
+              {
+                id: 'c2',
+                title: '场景 2',
+                kind: 'case',
+                enabled: true,
+                status: 'running',
+                children: [
+                  { id: 'c2-s1', title: '步骤 2', kind: 'step', enabled: true, status: 'running' },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    }),
+    'utf-8'
+  );
+
+  const run = createRunner(tmp);
+  const r1 = await run(['tree', 'mark', '--file', treeFile, '--node', 'c1-s1', '--status', 'passed']);
+  assert.equal(r1.code, 0, r1.stderr);
+  const out1 = JSON.parse(r1.stdout);
+  assert.equal(out1.caseStats.caseId, 'c1');
+  assert.equal(out1.caseStats.passed, 1);
+  assert.equal(out1.caseStats.pending, 1);
+  assert.equal(out1.caseStats.running, 0);
+  assert.deepEqual(out1.caseStats.remainingIds, ['c1-a1']);
+  // Global stats still shows sibling c2 running
+  assert.equal(out1.stats.running, 1);
+
+  const r2 = await run([
+    'tree',
+    'mark-batch',
+    '--file',
+    treeFile,
+    '--nodes',
+    'c1-s1,c1-a1',
+    '--status',
+    'passed',
+  ]);
+  assert.equal(r2.code, 0, r2.stderr);
+  const out2 = JSON.parse(r2.stdout);
+  assert.equal(out2.caseStats.caseId, 'c1');
+  assert.equal(out2.caseStats.status, 'passed');
+  assert.equal(out2.caseStats.passed, 2);
+  assert.deepEqual(out2.caseStats.remainingIds, []);
+  assert.equal(out2.stats.running, 1);
+});
+
+test('parallel pool closes inline without extra Round-2 LLM finalize turn when cases <= devices', async () => {
+  const tmp = makeTmpDir();
+  const treeFile = path.join(tmp, 'cases.tree.json');
+  fs.writeFileSync(
+    treeFile,
+    JSON.stringify({
+      version: 1,
+      title: '满载并行验证',
+      root: {
+        id: 'root',
+        title: '满载并行验证',
+        kind: 'root',
+        enabled: true,
+        status: 'pending',
+        children: [
+          {
+            id: 'e1',
+            title: '入口',
+            kind: 'entry',
+            enabled: true,
+            status: 'pending',
+            children: [
+              {
+                id: 'c1',
+                title: '场景 1',
+                kind: 'case',
+                enabled: true,
+                status: 'pending',
+                children: [{ id: 'c1-s1', title: '步骤 1', kind: 'step', enabled: true, status: 'pending' }],
+              },
+              {
+                id: 'c2',
+                title: '场景 2',
+                kind: 'case',
+                enabled: true,
+                status: 'pending',
+                children: [{ id: 'c2-s1', title: '步骤 2', kind: 'step', enabled: true, status: 'pending' }],
+              },
+            ],
+          },
+        ],
+      },
+    }),
+    'utf-8'
+  );
+
+  const leasedDevices = [
+    {
+      key: 'macmini/DEV-1',
+      hostId: 'macmini',
+      t3HostId: 'host-mini',
+      hostLabel: 'Mac mini',
+      deviceId: 'DEV-1',
+      name: 'iPhone 16',
+      platform: 'ios',
+    },
+    {
+      key: 'macmini/DEV-2',
+      hostId: 'macmini',
+      t3HostId: 'host-mini',
+      hostLabel: 'Mac mini',
+      deviceId: 'DEV-2',
+      name: 'iPhone 17',
+      platform: 'ios',
+    },
+  ];
+
+  const startPrompts = [];
+  let sendCount = 0;
+  const externalReleased = [];
+  const run = createRunner(tmp, {
+    execCmd: async (cmd, args, opts) => {
+      if (cmd === 'device-pool' && args[0] === 'force-release') {
+        externalReleased.push(args[args.indexOf('--device') + 1]);
+        return { code: 0, stdout: JSON.stringify({ ok: true }), stderr: '' };
+      }
+      if (cmd === 'agent-cli' && args[0] === 'start') {
+        const prompt = String(opts?.stdinText || '');
+        startPrompts.push(prompt);
+        const m = prompt.match(/\((c\d+)\)/);
+        const cid = m ? m[1] : 'c1';
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            threadId: `th-${cid}`,
+            threadLink: `t3://thread/th-${cid}`,
+            reply: `passed\n<!-- T3_AUTOTEST_CASE_RESULT {"caseId":"${cid}","status":"passed","nodes":{"${cid}-s1":"passed"}} -->`,
+          }),
+          stderr: '',
+        };
+      }
+      if (cmd === 'agent-cli' && args[0] === 'send') {
+        sendCount += 1;
+        return { code: 0, stdout: JSON.stringify({ ok: true, reply: 'unexpected' }), stderr: '' };
+      }
+      return { code: 0, stdout: '{}', stderr: '' };
+    },
+  });
+
+  const res = await run([
+    'run',
+    '--cwd',
+    tmp,
+    '--platform',
+    'ios',
+    '--playbook',
+    'none',
+    '--tree-file',
+    treeFile,
+    '--leased-devices-json',
+    JSON.stringify(leasedDevices),
+    '--no-learn',
+  ]);
+  assert.equal(res.code, 0, res.stderr);
+  const out = JSON.parse(res.stdout);
+  assert.equal(out.ok, true);
+  assert.equal(out.treeStats.passed, 2);
+  // Zero Round-2 send calls because both workers closed inline on their single case!
+  assert.equal(sendCount, 0);
+  assert.equal(startPrompts.length, 2);
+  for (const p of startPrompts) {
+    assert.match(p, /无需先调用 `device_list`/);
+    assert.match(p, /本场景完成后直接收尾/);
+    assert.match(p, /device_close\(/);
+    assert.match(p, /caseStats\.remainingIds/);
+  }
+  assert.deepEqual(externalReleased.sort(), ['macmini/DEV-1', 'macmini/DEV-2']);
 });

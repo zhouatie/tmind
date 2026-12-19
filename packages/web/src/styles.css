@@ -6352,12 +6352,14 @@ button {
 
 .config-list-item:last-child::after,
 .config-list-item:hover::after,
-.config-list-item:focus-visible::after {
+.config-list-item:focus-visible::after,
+.config-list-item:focus-within::after {
   opacity: 0;
 }
 
 .config-list-item:hover,
-.config-list-item:focus-visible {
+.config-list-item:focus-visible,
+.config-list-item:focus-within {
   background: var(--bg-surface);
 }
 
@@ -6374,10 +6376,17 @@ button {
   color: var(--text-secondary);
 }
 
+.config-list-item.is-deleting,
+.config-list-editor.is-deleting {
+  opacity: 0.5;
+  pointer-events: none;
+}
+
 .config-list-item-top {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-height: 28px;
   min-width: 0;
 }
 
@@ -6458,21 +6467,63 @@ button {
   background: #D70015;
 }
 
-.config-list-edit-hint {
+.config-list-item-actions {
   display: inline-flex;
   align-items: center;
-  width: 0;
+  gap: 4px;
+  max-width: 0;
   margin-left: -10px;
   overflow: hidden;
   opacity: 0;
-  transition: width 140ms ease, margin-left 140ms ease, opacity 120ms ease;
+  pointer-events: none;
+  transition: max-width 140ms ease, margin-left 140ms ease, opacity 120ms ease;
 }
 
-.config-list-item:hover .config-list-edit-hint,
-.config-list-item:focus-visible .config-list-edit-hint {
-  width: 20px;
+.config-list-item:hover .config-list-item-actions,
+.config-list-item:focus-visible .config-list-item-actions,
+.config-list-item:focus-within .config-list-item-actions {
+  max-width: 24px;
   margin-left: 0;
   opacity: 1;
+  pointer-events: auto;
+}
+
+.config-list-item:hover .config-list-item-actions.has-delete,
+.config-list-item:focus-visible .config-list-item-actions.has-delete,
+.config-list-item:focus-within .config-list-item-actions.has-delete {
+  max-width: 56px;
+}
+
+.config-list-edit-hint {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+}
+
+.config-list-delete-btn.node-action-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  flex-shrink: 0;
+  color: var(--text-secondary);
+  outline: none;
+}
+
+.config-list-delete-btn.node-action-btn.danger:hover:not(:disabled) {
+  background: rgba(215, 0, 21, 0.08);
+  color: var(--danger);
+}
+
+.config-list-delete-btn.node-action-btn:focus-visible {
+  box-shadow: 0 0 0 2px rgba(0, 113, 227, 0.28);
+}
+
+.config-list-delete-btn.node-action-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 .config-list-item-sub {

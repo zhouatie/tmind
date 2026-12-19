@@ -542,6 +542,83 @@ export function summarizeTree(filePath, fsImpl = fs) {
   return stats;
 }
 
+export function summarizeCaseScope(filePath, nodeIdOrIds, fsImpl = fs) {
+  const doc = readTreeFile(filePath, fsImpl);
+  if (!doc?.root) return null;
+  const targets = (Array.isArray(nodeIdOrIds) ? nodeIdOrIds : [nodeIdOrIds])
+    .map((id) => String(id || '').trim())
+    .filter(Boolean);
+  if (targets.length === 0) return null;
+
+  const findPath = (node, targetId, chain = []) => {
+    if (!node || typeof node !== 'object') return null;
+    const nextChain = [...chain, node];
+    if (node.id === targetId) return nextChain;
+    for (const child of Array.isArray(node.children) ? node.children : []) {
+      const hit = findPath(child, targetId, nextChain);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  let chain = null;
+  for (const tid of targets) {
+    chain = findPath(doc.root, tid, []);
+    if (chain) break;
+  }
+  if (!chain || chain.length === 0) return null;
+
+  let caseNode = null;
+  for (let i = chain.length - 1; i >= 0; i -= 1) {
+    const kind = String(chain[i].kind || '').toLowerCase();
+    if (kind === 'case' || kind === 'scenario') {
+      caseNode = chain[i];
+      break;
+    }
+  }
+  if (!caseNode) {
+    // Fallback: if a leaf was marked under a non-labeled parent, use its parent container
+    caseNode = chain.length >= 2 ? chain[chain.length - 2] : chain[chain.length - 1];
+  }
+  if (!caseNode || caseNode === doc.root) return null;
+
+  const caseStats = {
+    caseId: caseNode.id,
+    caseTitle: caseNode.title || caseNode.id,
+    status: VALID_TREE_STATUSES.has(caseNode.status) ? caseNode.status : 'pending',
+    total: 0,
+    passed: 0,
+    failed: 0,
+    blocked: 0,
+    running: 0,
+    pending: 0,
+    skipped: 0,
+    remainingIds: [],
+  };
+  const walkCase = (node, ancestorEnabled = true) => {
+    const effectiveEnabled = ancestorEnabled && node.enabled !== false;
+    const children = Array.isArray(node.children) ? node.children : [];
+    if (children.length === 0) {
+      if (!effectiveEnabled || node.status === 'skipped') {
+        caseStats.skipped += 1;
+        return;
+      }
+      caseStats.total += 1;
+      const st = VALID_TREE_STATUSES.has(node.status) ? node.status : 'pending';
+      if (st in caseStats) caseStats[st] += 1;
+      if (st === 'pending' || st === 'running') {
+        caseStats.remainingIds.push(node.id);
+      }
+      return;
+    }
+    for (const child of children) {
+      walkCase(child, effectiveEnabled);
+    }
+  };
+  walkCase(caseNode, caseNode.enabled !== false);
+  return caseStats;
+}
+
 export function summarizeSelectedTree(filePath, fsImpl = fs) {
   const doc = readTreeFile(filePath, fsImpl);
   if (!doc) {

@@ -9,10 +9,15 @@ import {
 } from '../param-visibility';
 import {
   applyTableCellChange,
+  buildTableRowDeletePayload,
+  canDeleteListRow,
   classifyListTableColumns,
   hasListRowTextContent,
   isTableCellEditable,
+  mergeFormValuesAfterRowDelete,
   resolveInheritedCellDisplay,
+  resolveListMetaSelectOptions,
+  resolveListRowDeleteAction,
   resolveListRowTone,
   resolveTableCellOptions,
 } from '../config-table';
@@ -26,6 +31,7 @@ import type {
   InstalledTool,
   ToolConfigTab,
   ToolConfigTableColumn,
+  ToolConfigTableRowDelete,
   ToolConfigTableRowMeta,
   ToolParamField,
   ToolParamOption,
@@ -157,28 +163,39 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
   const [optionsByKey, setOptionsByKey] = useState<Record<string, ToolParamOption[]>>({});
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [deletingRowKey, setDeletingRowKey] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
   const [advancedOpenByTab, setAdvancedOpenByTab] = useState<Record<string, boolean>>({});
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
   const [pickingKey, setPickingKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const persistedValuesRef = useRef<Record<string, unknown>>(
+    buildInitialParamValues(staticFields)
+  );
+  const valuesRef = useRef<Record<string, unknown>>(values);
+  valuesRef.current = values;
+
+  const isMutating = saving || deletingRowKey !== null;
 
   useEffect(() => {
-    onSavingChange?.(saving);
-  }, [saving, onSavingChange]);
+    onSavingChange?.(isMutating);
+  }, [isMutating, onSavingChange]);
 
   useEffect(() => {
     let active = true;
     const initialStatic = tool.manifest.configure?.params || [];
     const initialStaticTabs = tool.manifest.configure?.tabs;
+    const initialBuilt = buildInitialParamValues(initialStatic);
+    persistedValuesRef.current = initialBuilt;
     setFields(initialStatic);
     setDeclaredTabs(initialStaticTabs);
     setActiveTabId('');
-    setValues(buildInitialParamValues(initialStatic));
+    setValues(initialBuilt);
     setOptionsByKey({});
     setAdvancedOpenByTab({});
     setExpandedRows({});
+    setDeletingRowKey(null);
     setSavedNotice(false);
     setLoading(true);
     setError(null);
@@ -192,12 +209,14 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
         const effectiveDeclaredTabs =
           Array.isArray(res.tabs) && res.tabs.length > 0 ? res.tabs : initialStaticTabs;
         const resolvedTabs = resolveConfigTabs(effectiveDeclaredTabs, effectiveFields);
+        const loadedValues = buildInitialParamValues(effectiveFields, res.values);
+        persistedValuesRef.current = loadedValues;
         setFields(effectiveFields);
         setDeclaredTabs(effectiveDeclaredTabs);
         setActiveTabId((prev) => resolveActiveConfigTabId(resolvedTabs, prev));
         onSchemaChange?.(effectiveFields);
         setOptionsByKey(res.optionsByKey || {});
-        setValues(buildInitialParamValues(effectiveFields, res.values));
+        setValues(loadedValues);
       })
       .catch((err) => {
         if (!active) return;
@@ -309,7 +328,7 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (saving || loading) return;
+    if (isMutating || loading) return;
 
     for (const f of visibleFields) {
       if (f.required && f.type !== 'table') {
@@ -348,12 +367,14 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
               ? refreshed.tabs
               : staticTabs;
           const resolvedTabs = resolveConfigTabs(effectiveDeclaredTabs, effectiveFields);
+          const nextPersisted = buildInitialParamValues(effectiveFields, refreshed.values);
+          persistedValuesRef.current = nextPersisted;
           setFields(effectiveFields);
           setDeclaredTabs(effectiveDeclaredTabs);
           setActiveTabId((prev) => resolveActiveConfigTabId(resolvedTabs, prev));
           onSchemaChange?.(effectiveFields);
           setOptionsByKey(refreshed.optionsByKey || {});
-          setValues(buildInitialParamValues(effectiveFields, refreshed.values));
+          setValues(nextPersisted);
           setExpandedRows({});
         } catch {
           // ignore best-effort post-save refresh error
@@ -366,6 +387,88 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
       setSaving(false);
+    }
+  };
+
+  const handleDeleteTableRow = async (
+    field: ToolParamField,
+    rowMeta: ToolConfigTableRowMeta,
+    deleteAction: ToolConfigTableRowDelete
+  ) => {
+    if (loading || isMutating) return;
+    const expandKey = `${field.key}:${rowMeta.id}`;
+    setDeletingRowKey(expandKey);
+    setError(null);
+    setSavedNotice(false);
+
+    const prevPersisted = persistedValuesRef.current;
+    try {
+      const baseVisible = collectVisibleParamValues(fields, prevPersisted);
+      const deletePayload = buildTableRowDeletePayload(
+        baseVisible,
+        prevPersisted,
+        field.key,
+        rowMeta.id,
+        deleteAction
+      );
+      await api.saveToolConfig(tool.manifest.id, deletePayload);
+      await onSaved?.();
+
+      setExpandedRows((prev) => {
+        if (!prev[expandKey]) return prev;
+        const next = { ...prev };
+        delete next[expandKey];
+        return next;
+      });
+
+      try {
+        const refreshed = await api.getToolConfig(tool.manifest.id);
+        const effectiveFields =
+          Array.isArray(refreshed.params) && refreshed.params.length > 0
+            ? refreshed.params
+            : staticFields;
+        const effectiveDeclaredTabs =
+          Array.isArray(refreshed.tabs) && refreshed.tabs.length > 0
+            ? refreshed.tabs
+            : staticTabs;
+        const resolvedTabs = resolveConfigTabs(effectiveDeclaredTabs, effectiveFields);
+        const nextPersisted = buildInitialParamValues(effectiveFields, refreshed.values);
+        const mergedValues = mergeFormValuesAfterRowDelete(
+          effectiveFields,
+          prevPersisted,
+          valuesRef.current,
+          nextPersisted,
+          field.key,
+          rowMeta.id
+        );
+        persistedValuesRef.current = nextPersisted;
+        setFields(effectiveFields);
+        setDeclaredTabs(effectiveDeclaredTabs);
+        setActiveTabId((prev) => resolveActiveConfigTabId(resolvedTabs, prev));
+        onSchemaChange?.(effectiveFields);
+        setOptionsByKey(refreshed.optionsByKey || {});
+        setValues(mergedValues);
+      } catch {
+        setFields((prev) =>
+          prev.map((item) =>
+            item.key === field.key && Array.isArray(item.rows)
+              ? { ...item, rows: item.rows.filter((r) => r.id !== rowMeta.id) }
+              : item
+          )
+        );
+        setValues((prev) => {
+          const prevTable =
+            prev[field.key] && typeof prev[field.key] === 'object' && !Array.isArray(prev[field.key])
+              ? { ...(prev[field.key] as TableValueMap) }
+              : {};
+          delete prevTable[rowMeta.id];
+          return { ...prev, [field.key]: prevTable };
+        });
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeletingRowKey(null);
     }
   };
 
@@ -635,6 +738,7 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
 
     const { primaryColumn, secondaryColumns, textColumns, metaColumns } =
       classifyListTableColumns(columns);
+    const deleteAction = resolveListRowDeleteAction(field, columns);
 
     const itemRows = rows.filter((r) => r.kind !== 'create');
     const createRows = rows.filter((r) => r.kind === 'create');
@@ -699,7 +803,20 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
       }
 
       if (col.type === 'select') {
-        const opts = resolveTableCellOptions(col, rowMeta, rowVal);
+        const opts = resolveListMetaSelectOptions(col, rowMeta, rowVal, deleteAction);
+        const currentVal = String(rowVal[col.key] ?? '');
+        if (
+          deleteAction &&
+          col.key === deleteAction.column &&
+          opts.length === 1 &&
+          opts[0].value === currentVal
+        ) {
+          return (
+            <span key={col.key} className="config-list-meta-readonly">
+              {opts[0].label}
+            </span>
+          );
+        }
         return (
           <div
             key={col.key}
@@ -707,13 +824,13 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
             style={col.width ? { width: col.width } : undefined}
           >
             <Dropdown
-              value={String(rowVal[col.key] ?? '')}
+              value={currentVal}
               options={opts}
               onChange={(val) => setTableCell(field, rowMeta, col.key, val)}
               placeholder={col.placeholder || col.label}
               ariaLabel={`${rowMeta.label} ${col.label}`}
               variant="compact"
-              disabled={loading || saving}
+              disabled={loading || isMutating}
             />
           </div>
         );
@@ -728,7 +845,7 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
                 type="checkbox"
                 className="toggle-input"
                 checked={Boolean(rowVal[col.key])}
-                disabled={loading || saving}
+                disabled={loading || isMutating}
                 aria-label={`${rowMeta.label} ${col.label}`}
                 onChange={(e) => setTableCell(field, rowMeta, col.key, e.target.checked)}
               />
@@ -747,7 +864,7 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
           value={String(rowVal[col.key] ?? '')}
           placeholder={col.placeholder || col.label}
           aria-label={`${rowMeta.label} ${col.label}`}
-          disabled={loading || saving}
+          disabled={loading || isMutating}
           onChange={(e) => setTableCell(field, rowMeta, col.key, e.target.value)}
         />
       );
@@ -760,8 +877,14 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
       isCreate: boolean
     ) => {
       const cleanCreateLabel = rowMeta.label.replace(/^\+\s*/, '');
+      const canDelete = !isCreate && canDeleteListRow(deleteAction, columns, rowMeta, rowVal);
+      const isDeleting = deletingRowKey === expandKey;
+      const deleteLabel = deleteAction?.label || '删除';
       return (
-        <div key={rowMeta.id} className="config-list-editor">
+        <div
+          key={rowMeta.id}
+          className={`config-list-editor${isDeleting ? ' is-deleting' : ''}`}
+        >
           <div className="config-list-editor-head">
             <div className="config-list-editor-lead" title={rowMeta.meta || rowMeta.label}>
               {rowMeta.code ? (
@@ -776,9 +899,22 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
 
             <div className="config-list-editor-controls">
               {metaColumns.map((col) => renderMetaControl(col, rowMeta, rowVal))}
+              {canDelete && deleteAction && (
+                <button
+                  type="button"
+                  className="config-list-delete-btn node-action-btn danger"
+                  title={deleteLabel}
+                  aria-label={`${deleteLabel} ${rowMeta.label}`}
+                  disabled={loading || isMutating}
+                  onClick={() => void handleDeleteTableRow(field, rowMeta, deleteAction)}
+                >
+                  <Icon name="trash" />
+                </button>
+              )}
               <button
                 type="button"
                 className="config-list-collapse-btn"
+                disabled={isDeleting}
                 onClick={() => {
                   if (isCreate) {
                     clearTableRowTextFields(field, rowMeta);
@@ -795,7 +931,8 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
             {textColumns.map((col) => {
               const editable = isTableCellEditable(col, rowVal);
               const locked = rowMeta.lockedColumns?.[col.key];
-              const isDisabled = loading || saving || !editable || (locked !== undefined && locked !== false);
+              const isDisabled =
+                loading || isMutating || !editable || (locked !== undefined && locked !== false);
               const val = String(rowVal[col.key] ?? '');
               const inputId = `cfg-list-${field.key}-${rowMeta.id}-${col.key}`;
 
@@ -853,16 +990,23 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
         .filter(Boolean)
         .join(' · ');
       const rowTone = resolveListRowTone(metaColumns, rowMeta, rowVal);
+      const canDelete = canDeleteListRow(deleteAction, columns, rowMeta, rowVal);
+      const isDeleting = deletingRowKey === expandKey;
+      const deleteLabel = deleteAction?.label || '删除';
 
       return (
         <div
           key={rowMeta.id}
           role="button"
           tabIndex={0}
-          className={`config-list-item${rowTone ? ` is-tone-${rowTone}` : ''}`}
+          className={`config-list-item${rowTone ? ` is-tone-${rowTone}` : ''}${isDeleting ? ' is-deleting' : ''}`}
           title={rowMeta.meta || primaryText || rowMeta.label}
-          onClick={() => toggleExpanded(expandKey)}
+          onClick={() => {
+            if (isDeleting) return;
+            toggleExpanded(expandKey);
+          }}
           onKeyDown={(e) => {
+            if (e.target !== e.currentTarget || isDeleting) return;
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
               toggleExpanded(expandKey);
@@ -909,8 +1053,28 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
                   </span>
                 ) : null;
               })}
-              <span className="config-list-edit-hint" aria-hidden="true">
-                <Icon name="edit" color="#6A6A6A" />
+              <span className={`config-list-item-actions${canDelete ? ' has-delete' : ''}`}>
+                <span className="config-list-edit-hint" aria-hidden="true">
+                  <Icon name="edit" color="#6A6A6A" />
+                </span>
+                {canDelete && deleteAction && (
+                  <button
+                    type="button"
+                    className="config-list-delete-btn node-action-btn danger"
+                    title={deleteLabel}
+                    aria-label={`${deleteLabel} ${primaryText || rowMeta.label}`}
+                    disabled={loading || isMutating}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      void handleDeleteTableRow(field, rowMeta, deleteAction);
+                    }}
+                    onKeyDown={(e) => {
+                      e.stopPropagation();
+                    }}
+                  >
+                    <Icon name="trash" />
+                  </button>
+                )}
               </span>
             </div>
           </div>
@@ -945,7 +1109,7 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
           key={rowMeta.id}
           type="button"
           className="config-list-add-btn"
-          disabled={loading || saving}
+          disabled={loading || isMutating}
           title={rowMeta.meta || cleanLabel}
           onClick={() => toggleExpanded(expandKey)}
         >
@@ -1395,18 +1559,18 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
         {embedded ? (
           <div className="settings-page-footer-inner">
             {savedNotice && <span className="settings-saved-notice">已保存</span>}
-            <button type="submit" className="primary-btn" disabled={loading || saving}>
+            <button type="submit" className="primary-btn" disabled={loading || isMutating}>
               {saving ? '保存中…' : '保存'}
             </button>
           </div>
         ) : (
           <>
             {onCancel && (
-              <button type="button" className="icon-btn" onClick={onCancel} disabled={saving}>
+              <button type="button" className="icon-btn" onClick={onCancel} disabled={isMutating}>
                 取消
               </button>
             )}
-            <button type="submit" className="primary-btn" disabled={loading || saving}>
+            <button type="submit" className="primary-btn" disabled={loading || isMutating}>
               {saving ? '保存中…' : '保存'}
             </button>
           </>

@@ -52,31 +52,39 @@ export function buildCoreCapabilityGuide({
 
   return `## T3 Code 自动化执行规范（Device / agent-device）
 1. **必须通过 T3 Code 内置 Device 工具驱动模拟器**，让用户可在 T3 Code 右侧 Device 面板实时观看整个测试过程：
-   - 第一步：${hostId && device ? `直接调用 \`device_open({ hostId: "${hostId}", deviceId: "${device}" })\` 绑定专属设备（若需确认可用性可先 \`device_list({ hostId: "${hostId}" })\`）。` : `调用 \`device_list\` 获取设备 \`hostId\` 与 \`deviceId\`（${deviceHint}）。`}
-   - 第二步：调用 \`device_open\` 绑定设备，获取返回的专属 \`agent-device\` 命令路径。
-   - 第三步：使用该 \`agent-device\` 命令执行全部 UI 交互（如 \`open\`、\`snapshot\`、\`press\`、\`fill\`、\`scroll\`、\`metro reload\` 等；先 \`open <app>\` 再操作）。
-   - 第四步：每次关键操作前后调用 \`device_screenshot\` 查看屏幕，基于真实画面与 UI 树共同判定断言，禁止仅凭猜测下结论。
+   - 第一步：${hostId && device ? `**直接调用 \`device_open({ hostId: "${hostId}", deviceId: "${device}" })\` 绑定专属设备，无需先调用 \`device_list\`**（外层已完成设备可用性校验）。` : `调用 \`device_list\` 获取设备 \`hostId\` 与 \`deviceId\`（${deviceHint}），再调用 \`device_open\` 绑定设备。`}
+   - 第二步：使用 \`device_open\` 返回的专属 \`agent-device\` 命令执行全部 UI 交互，常用命令（无需先跑 \`help\` 探路）：\`open <app>\`、\`snapshot -i\`（获取 \`@eN\` 定位）、\`press <@ref|x y> [--settle]\`（坐标单位为逻辑 pt）、\`type "<text>"\` / \`fill <@ref> "<text>"\`、\`swipe <x1 y1 x2 y2>\`、\`screenshot <path>\`。
+   - 第三步：每次关键操作前后调用 \`device_screenshot\` 查看屏幕，基于真实画面与 UI 树共同判定断言，禁止仅凭猜测下结论。
 2. **禁止绕过 Device 工具**直接用 \`xcrun simctl\` / \`adb\` / \`idb\` 模拟点击、输入或截屏（但可用于构建、安装、日志查看、端口转发等 \`agent-device\` 不覆盖的辅助操作）。
-3. **禁止多会话抢占**：同一台设备只保持当前 T3 Code \`device_open\` 建立的会话，不要同时拉起其他自动化框架的独占设备会话。
-4. ${targetHint}${parallelNotice}
-${parallelWorker ? '6' : '5'}. **前置阻塞快速止损红线**：若登录或环境前置遇到**人工安全门禁**（滑块/图形验证码、短信/邮箱二次验证、扫码/原设备确认、MFA/人机校验）或连续 2 次尝试仍无法完成登录/环境准备，**严禁手搓验证码或无休止重试**，必须立即将当前场景标为 \`blocked\`（说明具体阻塞原因与截图路径）并结束本轮回复，以便外层熔断该设备槽位并交由其他健康设备接管。`;
+3. **高效执行与精简轮次**：
+   - 本场景节点 ID 已全部列在下方，**禁止单独跑 \`which t3-autotest-cli\`、\`cat\` 读导图文件、\`ls\` 或 \`help\` 探路**；可将 \`mkdir -p\`、关键证据截屏（\`$AD screenshot <path>\`）与 \`t3-autotest-cli tree mark-batch\` 合并在同一条 shell 命令中完成。
+   - 若刚打开 App 停留在历史会话遗留的异常弹窗/登录安全验证页/Debug 菜单且当前场景无需登录，直接冷重启一次 App（\`close <app> && open <app>\`）回到首页，避免耗费多轮摸索返回。
+4. **禁止多会话抢占**：同一台设备只保持当前 T3 Code \`device_open\` 建立的会话，不要同时拉起其他自动化框架的独占设备会话。
+5. ${targetHint}${parallelNotice}
+${parallelWorker ? '7' : '6'}. **前置阻塞快速止损红线**：若登录或环境前置遇到**人工安全门禁**（滑块/图形验证码、短信/邮箱二次验证、扫码/原设备确认、MFA/人机校验）或连续 2 次尝试仍无法完成登录/环境准备，**严禁手搓验证码或无休止重试**，必须立即将当前场景标为 \`blocked\`（说明具体阻塞原因与截图路径）并结束本轮回复，以便外层熔断该设备槽位并交由其他健康设备接管。`;
 }
 
-export function buildTreeMarkGuide(treeFile, activeCase = null, runnerLabel = '') {
+export function buildTreeMarkGuide(
+  treeFile,
+  activeCase = null,
+  runnerLabel = '',
+  { parallelWorker = false } = {}
+) {
   if (!treeFile) return '';
   const caseIdHint = activeCase?.id || '<caseId>';
   const leafHint = activeCase?.leafIds?.[0] || '<nodeId>';
   const runnerFlag = runnerLabel ? ` --runner "${runnerLabel.replace(/"/g, '\\"')}"` : '';
+  const parallelScopeHint = parallelWorker
+    ? `\n- **并行统计说明**：命令返回的 \`caseStats\` 是**你负责的当前场景**进度（\`remainingIds\` 为本场景剩余未完成节点）；\`stats\` 为全树统计（包含其他并行设备仍在跑的 \`running/pending\`）。只需确认 \`caseStats.remainingIds\` 为空即可，**严禁因为全树仍有 \`running\` 去读或排查本地导图文件**。`
+    : '';
   return `## 实时进度导图回写（必须实时执行，禁止拖到最后统一补写）
 本轮测试已关联实时导图文件 \`${treeFile}\`（tmind 会实时监听并点亮对应节点）：
-- **开始每个步骤/断言前标记进行中**：
+- **开始步骤前标记进行中**：
   \`t3-autotest-cli tree mark --file "${treeFile}" --node "${leafHint}" --status running${runnerFlag}\`
-- **验证通过后立刻标记通过**：
-  \`t3-autotest-cli tree mark --file "${treeFile}" --node "${leafHint}" --status passed${runnerFlag} --note "<简短证据>"\`
+- **同一页面验证完多个步骤/断言时优先批量回写**（减少往返轮次）：
+  \`t3-autotest-cli tree mark-batch --file "${treeFile}" --nodes "id1,id2" --status passed${runnerFlag} --note "<简短证据>"\`
 - **失败或阻塞时立刻标记并附原因/截图**：
-  \`t3-autotest-cli tree mark --file "${treeFile}" --node "${leafHint}" --status failed${runnerFlag} --error "<失败原因>" --screenshot "<截图绝对路径>"\`（阻塞用 \`--status blocked\`）
-- **批量回写**：
-  \`t3-autotest-cli tree mark-batch --file "${treeFile}" --nodes "id1,id2" --status passed${runnerFlag}\`
+  \`t3-autotest-cli tree mark --file "${treeFile}" --node "${leafHint}" --status failed${runnerFlag} --error "<失败原因>" --screenshot "<截图绝对路径>"\`（阻塞用 \`--status blocked\`）${parallelScopeHint}
 - **回复末尾必须附一行结构化兜底标签**（供外层精确校验与补齐）：
   \`<!-- T3_AUTOTEST_CASE_RESULT {"caseId":"${caseIdHint}","status":"passed|failed|blocked","nodes":{"${leafHint}":"passed"}} -->\``;
 }
@@ -279,16 +287,35 @@ export function buildInitialTestPrompt(ctx, deps = {}) {
 
   // 5. Tree mark instructions
   if (hasTree && ctx.treeViewFile) {
-    sections.push(buildTreeMarkGuide(ctx.treeViewFile, activeCase, ctx.deviceLabel || ctx.device || ''));
+    sections.push(
+      buildTreeMarkGuide(ctx.treeViewFile, activeCase, ctx.deviceLabel || ctx.device || '', {
+        parallelWorker: Boolean(ctx.parallelWorker),
+      })
+    );
   }
 
   // 6. Deliverables
   if (isOrchestratedTurn) {
+    const closeDeviceOnFinish = Boolean(ctx.closeDeviceOnFinish);
+    const closeCall =
+      ctx.hostId && ctx.device
+        ? `\`device_close({ hostId: "${ctx.hostId}", deviceId: "${ctx.device}", shutdown: false })\``
+        : '`device_close({ shutdown: false })`';
+    const wrapUpRule = closeDeviceOnFinish
+      ? `3. **本场景完成后直接收尾**（预计无后续排队场景）：如本轮有临时注入的 mock / 开关 / 状态改写请恢复原状，并调用 ${closeCall} 释放设备面板占用（注意 \`shutdown: false\`，保持模拟器热备不关机）。`
+      : '3. **不要提前关闭跨场景复用的设备会话或清理跨场景登录态**（全部场景完成后统一收尾）。';
+    const inlineLearnings = closeDeviceOnFinish
+      ? buildKnowledgeCaptureGuide({
+          enabled: ctx.knowledgeEnabled !== false,
+          platform: ctx.platform,
+          concise: true,
+        })
+      : '';
     sections.push(`## 本场景交付要求
 1. 在目标设备上逐条执行本场景的步骤与断言，每次关键判定必须以真实截图 / UI 树为准。
-2. 每开始/完成一个节点立刻执行 \`t3-autotest-cli tree mark\` 更新实时导图。
-3. **不要提前关闭跨场景复用的设备会话或清理跨场景登录态**（全部场景完成后统一收尾）。
-4. 本轮回复结尾给出简短中文结论，并附 \`<!-- T3_AUTOTEST_CASE_RESULT {"caseId":"${activeCase.id}","status":"passed|failed|blocked","nodes":{...}} -->\`。`);
+2. 及时执行 \`t3-autotest-cli tree mark\` / \`mark-batch\` 更新实时导图。
+${wrapUpRule}
+4. 本轮回复结尾给出简短中文结论，并附 \`<!-- T3_AUTOTEST_CASE_RESULT {"caseId":"${activeCase.id}","status":"passed|failed|blocked","nodes":{...}} -->\`。${inlineLearnings ? `\n\n${inlineLearnings}` : ''}`);
   } else {
     const knowledgeGuide = buildKnowledgeCaptureGuide({
       enabled: ctx.knowledgeEnabled !== false,
@@ -313,23 +340,40 @@ export function buildCaseContinuePrompt({
   device,
   hostId = '',
   deviceLabel = '',
+  parallelWorker = false,
+  closeDeviceOnFinish = false,
+  knowledgeEnabled = true,
 }) {
   const deviceDesc = [hostId, device].filter(Boolean).join('/');
+  const closeCall =
+    hostId && device
+      ? `\`device_close({ hostId: "${hostId}", deviceId: "${device}", shutdown: false })\``
+      : '`device_close({ shutdown: false })`';
+  const wrapUpLine = closeDeviceOnFinish
+    ? `\n4. **本场景完成后直接收尾**（预计无后续排队场景）：恢复任何临时 mock / 开关改写，并调用 ${closeCall} 释放设备面板占用（注意 \`shutdown: false\`，保持模拟器热备不关机）。`
+    : '';
+  const inlineLearnings = closeDeviceOnFinish
+    ? buildKnowledgeCaptureGuide({
+        enabled: knowledgeEnabled,
+        platform,
+        concise: true,
+      })
+    : '';
   return `继续执行下一个导图场景（第 ${caseIndex + 1}/${totalCases} 个）：**${activeCase.title}**（共 ${activeCase.leafIds.length} 项）
 
-请直接复用本会话已经建立的 \`device_open\` / \`agent-device\` 会话、App 状态与账号登录态，无需重新初始化。
+请直接复用本会话已经建立的 \`device_open\` / \`agent-device\` 会话、App 状态与账号登录态（如上一轮已关闭设备会话，直接重新 \`device_open\` 即可），无需重新初始化环境。
 
 ## 本轮唯一执行范围
 ${activeCase.lines.join('\n')}
 
-${buildTreeMarkGuide(treeViewFile, activeCase, deviceLabel || device || '')}
+${buildTreeMarkGuide(treeViewFile, activeCase, deviceLabel || device || '', { parallelWorker })}
 
 ## 本场景要求
 1. 严格仅执行本场景的 ${activeCase.leafIds.length} 个步骤与断言（勿提前执行后续场景）。
 2. 目标平台/设备：\`${platform || 'auto'}\`${deviceDesc ? ` / \`${deviceDesc}\`` : ''}${deviceLabel ? `（${deviceLabel}）` : ''}；每次关键判定以真实截图或 UI 树为准。
-3. 每开始/完成一个节点立即调用 \`t3-autotest-cli tree mark\` 更新导图${deviceLabel ? `（可在 \`--note\` 中带设备名 \`[${deviceLabel}]\`）` : ''}。
-4. 完成后输出简短中文结论，并在末尾附上：
-   \`<!-- T3_AUTOTEST_CASE_RESULT {"caseId":"${activeCase.id}","status":"passed|failed|blocked","nodes":{...}} -->\``;
+3. 及时调用 \`t3-autotest-cli tree mark\` / \`mark-batch\` 更新导图${deviceLabel ? `（可在 \`--note\` 中带设备名 \`[${deviceLabel}]\`）` : ''}。${wrapUpLine}
+${closeDeviceOnFinish ? '5' : '4'}. 完成后输出简短中文结论，并在末尾附上：
+   \`<!-- T3_AUTOTEST_CASE_RESULT {"caseId":"${activeCase.id}","status":"passed|failed|blocked","nodes":{...}} -->\`${inlineLearnings ? `\n\n${inlineLearnings}` : ''}`;
 }
 
 export function buildWorkerFinalizePrompt({

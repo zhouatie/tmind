@@ -487,6 +487,20 @@ export async function runParallelCasePool({
       }
 
       let res;
+      const remainingCompatible = queue.filter((item) =>
+        isPlatformCompatible(item, workerState.platform)
+      ).length;
+      const otherIdleCompatibleWorkers = workerStates.filter(
+        (w) =>
+          w.slotKey !== slot.key &&
+          w.status === 'running' &&
+          !w.inFlightTask &&
+          (!workerState.platform || !w.platform || w.platform === workerState.platform)
+      ).length;
+      const willCloseInline = Boolean(
+        finalizeCloseDevice && remainingCompatible <= otherIdleCompatibleWorkers
+      );
+      workerState.closedInline = false;
       if (!workerState.t3ThreadId) {
         const workerTitle = `${title} · ${workerState.deviceLabel}`;
         const slotTarget =
@@ -508,6 +522,8 @@ export async function runParallelCasePool({
             accountEnvNotes: slot.accountEnvNotes || '',
             accountPolicy: slot.accountPolicy || basePromptCtx.accountPolicy || '',
             parallelWorker: true,
+            closeDeviceOnFinish: willCloseInline,
+            knowledgeEnabled,
             activeCase,
             caseIndex: task.originalIndex,
             totalCases: cases.length,
@@ -538,6 +554,9 @@ export async function runParallelCasePool({
           device: slot.deviceId,
           hostId: slot.t3HostId || slot.hostId,
           deviceLabel: workerState.deviceLabel,
+          parallelWorker: true,
+          closeDeviceOnFinish: willCloseInline,
+          knowledgeEnabled,
         });
         res = await invokeT3({
           action: 'send',
@@ -664,6 +683,9 @@ export async function runParallelCasePool({
         workerState.casesPassed += 1;
         workerState.consecutiveInfraErrors = 0;
         workerState.consecutiveBlocked = 0;
+        if (willCloseInline) {
+          workerState.closedInline = true;
+        }
       }
 
       emitWorkers();
@@ -672,7 +694,12 @@ export async function runParallelCasePool({
     // Release T3 device session cleanly (shutdown: false keeps simulator warm)
     const finalizeStartedAtMs = Date.now();
     try {
-      if (finalizeCloseDevice && workerState.t3ThreadId && workerState.status !== 'failed') {
+      if (
+        finalizeCloseDevice &&
+        workerState.t3ThreadId &&
+        workerState.status !== 'failed' &&
+        !workerState.closedInline
+      ) {
         try {
           const finalRes = await invokeT3({
             action: 'send',

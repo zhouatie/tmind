@@ -56,11 +56,18 @@ export interface ToolConfigTableColumn {
   seedFromInheritOnEnable?: boolean;
 }
 
+export interface ToolConfigTableRowDelete {
+  column: string;
+  value: string;
+  label?: string;
+}
+
 export interface ToolConfigTableRowMeta {
   id: string;
   label: string;
   code?: string;
   kind?: 'item' | 'create';
+  deletable?: boolean;
   group?: string;
   groupPath?: string[];
   meta?: string;
@@ -97,6 +104,7 @@ export interface ToolParamField {
   layout?: 'grid' | 'list';
   summary?: string;
   treeCheckColumn?: string;
+  rowDelete?: ToolConfigTableRowDelete;
 }
 
 export interface ToolConfigTab {

@@ -1,5 +1,6 @@
 import type {
   ToolConfigTableColumn,
+  ToolConfigTableRowDelete,
   ToolConfigTableRowMeta,
   ToolParamField,
   ToolParamOption,
@@ -266,4 +267,165 @@ export function applyTableCellChange(
     }
   }
   return updated;
+}
+
+export function resolveListRowDeleteAction(
+  field: ToolParamField,
+  columns: ToolConfigTableColumn[]
+): ToolConfigTableRowDelete | null {
+  const explicit = field.rowDelete;
+  if (explicit && explicit.column?.trim() && explicit.value?.trim()) {
+    return {
+      column: explicit.column.trim(),
+      value: explicit.value.trim(),
+      label: explicit.label?.trim() || '删除',
+    };
+  }
+
+  for (const col of columns) {
+    if (col.type !== 'select') continue;
+    const opts = col.options || [];
+    const deleteOpt = opts.find(
+      (opt) => opt.badgeTone === 'danger' && opt.value.trim().toLowerCase() === 'delete'
+    );
+    if (deleteOpt) {
+      return {
+        column: col.key,
+        value: deleteOpt.value,
+        label: deleteOpt.label?.trim() || '删除',
+      };
+    }
+  }
+
+  return null;
+}
+
+export function canDeleteListRow(
+  deleteAction: ToolConfigTableRowDelete | null,
+  columns: ToolConfigTableColumn[],
+  rowMeta: ToolConfigTableRowMeta,
+  rowValue: Record<string, unknown>
+): boolean {
+  if (!deleteAction) return false;
+  if (rowMeta.kind === 'create') return false;
+  if (rowMeta.deletable === false) return false;
+
+  const locked = rowMeta.lockedColumns?.[deleteAction.column];
+  if (locked !== undefined && locked !== false) {
+    return false;
+  }
+
+  const allowed = rowMeta.allowedOptions?.[deleteAction.column];
+  if (Array.isArray(allowed) && !allowed.includes(deleteAction.value)) {
+    return false;
+  }
+
+  const col = columns.find((c) => c.key === deleteAction.column);
+  if (col && !isTableCellEditable(col, rowValue)) {
+    return false;
+  }
+
+  return true;
+}
+
+export function resolveListMetaSelectOptions(
+  column: ToolConfigTableColumn,
+  rowMeta: ToolConfigTableRowMeta,
+  rowValue: Record<string, unknown>,
+  deleteAction: ToolConfigTableRowDelete | null
+): ToolParamOption[] {
+  const opts = resolveTableCellOptions(column, rowMeta, rowValue);
+  if (!deleteAction || column.key !== deleteAction.column) {
+    return opts;
+  }
+  const current = String(rowValue[column.key] ?? '');
+  if (current === deleteAction.value) {
+    return opts;
+  }
+  return opts.filter((opt) => opt.value !== deleteAction.value);
+}
+
+function asTableValueMap(value: unknown): TableValueMap {
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    return value as TableValueMap;
+  }
+  return {};
+}
+
+function shallowRecordEquals(
+  a: Record<string, unknown> | undefined,
+  b: Record<string, unknown> | undefined
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const key of aKeys) {
+    if (!Object.prototype.hasOwnProperty.call(b, key) || a[key] !== b[key]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+export function buildTableRowDeletePayload(
+  baseVisibleValues: Record<string, unknown>,
+  persistedValues: Record<string, unknown>,
+  tableKey: string,
+  rowId: string,
+  deleteAction: ToolConfigTableRowDelete
+): Record<string, unknown> {
+  const persistedTable = asTableValueMap(persistedValues[tableKey]);
+  const targetRow =
+    persistedTable[rowId] && typeof persistedTable[rowId] === 'object'
+      ? persistedTable[rowId]
+      : {};
+  return {
+    ...baseVisibleValues,
+    [tableKey]: {
+      ...persistedTable,
+      [rowId]: {
+        ...targetRow,
+        [deleteAction.column]: deleteAction.value,
+      },
+    },
+  };
+}
+
+export function mergeFormValuesAfterRowDelete(
+  fields: ToolParamField[],
+  prevPersisted: Record<string, unknown>,
+  currentDraft: Record<string, unknown>,
+  nextPersisted: Record<string, unknown>,
+  deletedTableKey: string,
+  deletedRowId: string
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...nextPersisted };
+  for (const field of fields) {
+    if (field.type !== 'table') {
+      if (currentDraft[field.key] !== prevPersisted[field.key]) {
+        merged[field.key] = currentDraft[field.key];
+      }
+      continue;
+    }
+    const prevTable = asTableValueMap(prevPersisted[field.key]);
+    const curTable = asTableValueMap(currentDraft[field.key]);
+    const nextTable = asTableValueMap(nextPersisted[field.key]);
+    const mergedTable: TableValueMap = { ...nextTable };
+
+    for (const [rowId, curRow] of Object.entries(curTable)) {
+      if (field.key === deletedTableKey && rowId === deletedRowId) {
+        continue;
+      }
+      if (!Object.prototype.hasOwnProperty.call(nextTable, rowId)) {
+        continue;
+      }
+      if (!shallowRecordEquals(curRow, prevTable[rowId])) {
+        mergedTable[rowId] = { ...curRow };
+      }
+    }
+    merged[field.key] = mergedTable;
+  }
+  return merged;
 }

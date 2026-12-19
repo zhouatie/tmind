@@ -51,6 +51,7 @@ import {
   prepareIsolatedRunTree,
   readTreeFile,
   resetTreeStatuses,
+  summarizeCaseScope,
   summarizeSelectedTree,
   summarizeTree,
 } from './tree.mjs';
@@ -718,6 +719,97 @@ export function buildRunReportMarkdown(summary) {
     }
   }
 
+  if (summary.knowledge && summary.knowledge.mode !== 'off') {
+    const k = summary.knowledge;
+    const addedItems = Array.isArray(k.addedItems) ? k.addedItems : [];
+    const mergedItems = Array.isArray(k.mergedItems) ? k.mergedItems : [];
+    const usedItems = Array.isArray(k.usedItems) ? k.usedItems : [];
+    const invalidatedItems = Array.isArray(k.invalidatedItems) ? k.invalidatedItems : [];
+    const invalidatedArchivedIds = new Set(
+      invalidatedItems.filter((it) => it?.archived).map((it) => it.id)
+    );
+    const extraArchivedItems = (Array.isArray(k.archivedItems) ? k.archivedItems : []).filter(
+      (it) => it && !invalidatedArchivedIds.has(it.id)
+    );
+    const hasDetails =
+      addedItems.length > 0 ||
+      mergedItems.length > 0 ||
+      usedItems.length > 0 ||
+      invalidatedItems.length > 0 ||
+      extraArchivedItems.length > 0;
+
+    if (hasDetails) {
+      const formatScopeTag = (it) => {
+        const plat = it.platform || 'all';
+        const cat = CATEGORY_LABELS[it.category] || it.category || '通用';
+        return `${plat} / ${cat}`;
+      };
+      const archiveReasonLabel = (reason) => {
+        if (reason === 'fail_threshold') return '连续失效自动归档';
+        if (reason === 'budget_overflow') return '超出容量上限按分值归档';
+        if (reason === 'ai_archive') return 'AI 精炼判定过时归档';
+        return '已归档';
+      };
+
+      lines.push('', '## 经验沉淀明细', '');
+      if (k.learnedMdPath) {
+        lines.push(`- **知识库文件**: \`${k.learnedMdPath}\``);
+      }
+      if (k.mode === 'suggest' && addedItems.some((it) => it.status === 'pending')) {
+        lines.push(
+          `- **待审核提示**: 运行 \`t3-autotest-cli knowledge approve --scope ${k.scope} --all\` 生效`
+        );
+      }
+      if (k.learnedMdPath || (k.mode === 'suggest' && addedItems.some((it) => it.status === 'pending'))) {
+        lines.push('');
+      }
+      lines.push('| 变更类型 | ID | 平台 / 分类 | 触发场景 | 解法 / 变更说明 |');
+      lines.push('| :--- | :--- | :--- | :--- | :--- |');
+
+      for (const it of addedItems) {
+        const changeType = it.status === 'pending' ? '新增（待审核）' : '新增';
+        lines.push(
+          `| ${changeType} | ${escapeMdCell(it.id)} | ${escapeMdCell(formatScopeTag(it))} | ${escapeMdCell(it.trigger)} | ${escapeMdCell(it.workaround)} |`
+        );
+      }
+      for (const it of mergedItems) {
+        const triggerCell =
+          it.prevTrigger && it.prevTrigger !== it.trigger
+            ? `${it.trigger}（原：${it.prevTrigger}）`
+            : it.trigger;
+        const metaParts = [`命中 ${it.hits || 1} 次`];
+        if (it.prevStatus === 'pending' && it.status === 'active') {
+          metaParts.push('已转为生效');
+        }
+        const workaroundCell =
+          it.prevWorkaround && it.prevWorkaround !== it.workaround
+            ? `${it.workaround}（原：${it.prevWorkaround}；${metaParts.join('，')}）`
+            : `${it.workaround}（${metaParts.join('，')}）`;
+        lines.push(
+          `| 更新合并 | ${escapeMdCell(it.id)} | ${escapeMdCell(formatScopeTag(it))} | ${escapeMdCell(triggerCell)} | ${escapeMdCell(workaroundCell)} |`
+        );
+      }
+      for (const it of usedItems) {
+        lines.push(
+          `| 命中复用 | ${escapeMdCell(it.id)} | ${escapeMdCell(formatScopeTag(it))} | ${escapeMdCell(it.trigger)} | ${escapeMdCell(`${it.workaround}（累计命中 ${it.hits || 1} 次）`)} |`
+        );
+      }
+      for (const it of invalidatedItems) {
+        const changeType = it.archived ? '失效归档' : '失效反馈';
+        const detail = `${it.workaround}（失效 ${it.failCount || 1} 次，置信度 ${it.confidence ?? '-'}）`;
+        lines.push(
+          `| ${changeType} | ${escapeMdCell(it.id)} | ${escapeMdCell(formatScopeTag(it))} | ${escapeMdCell(it.trigger)} | ${escapeMdCell(detail)} |`
+        );
+      }
+      for (const it of extraArchivedItems) {
+        const detail = `${it.workaround}（${archiveReasonLabel(it.reason)}）`;
+        lines.push(
+          `| 自动归档 | ${escapeMdCell(it.id)} | ${escapeMdCell(formatScopeTag(it))} | ${escapeMdCell(it.trigger)} | ${escapeMdCell(detail)} |`
+        );
+      }
+    }
+  }
+
   lines.push('', '## 执行结论', '', summary.reply || summary.error || '（无详细文本回复）', '');
   return `${lines.join('\n')}\n`;
 }
@@ -953,7 +1045,10 @@ async function handleTree(parsed, deps) {
         fsImpl
       );
       const stats = summarizeTree(file, fsImpl);
-      stdoutWrite(`${JSON.stringify({ ok: true, nodeId, status, stats })}\n`);
+      const caseStats = summarizeCaseScope(file, nodeId, fsImpl);
+      stdoutWrite(
+        `${JSON.stringify({ ok: true, nodeId, status, ...(caseStats ? { caseStats } : {}), stats })}\n`
+      );
       return 0;
     }
 
@@ -979,7 +1074,16 @@ async function handleTree(parsed, deps) {
         fsImpl
       );
       const stats = summarizeTree(file, fsImpl);
-      stdoutWrite(`${JSON.stringify({ ok: true, updatedCount: ids.length - missing.length, missing, stats })}\n`);
+      const caseStats = summarizeCaseScope(file, ids, fsImpl);
+      stdoutWrite(
+        `${JSON.stringify({
+          ok: true,
+          updatedCount: ids.length - missing.length,
+          missing,
+          ...(caseStats ? { caseStats } : {}),
+          stats,
+        })}\n`
+      );
       return 0;
     }
 
@@ -1065,6 +1169,17 @@ async function processCapturedLearnings({
   }
 
   const listed = listKnowledge(scope, { status: 'all', ...storeOpts });
+  const archivedMap = new Map();
+  for (const it of feedback.archivedItems || []) {
+    if (it?.id) archivedMap.set(it.id, it);
+  }
+  for (const it of distillRes?.archivedItems || []) {
+    if (it?.id && !archivedMap.has(it.id)) archivedMap.set(it.id, it);
+  }
+  const combinedArchivedIds = Array.from(
+    new Set([...(feedback.archivedIds || []), ...archivedMap.keys()])
+  );
+
   return {
     scope,
     mode: normalizedMode,
@@ -1074,7 +1189,12 @@ async function processCapturedLearnings({
     mergedCount: distillRes?.mergedCount || 0,
     usedCount: feedback.usedCount,
     invalidatedCount: feedback.invalidatedCount,
-    archivedIds: feedback.archivedIds,
+    archivedIds: combinedArchivedIds,
+    addedItems: distillRes?.addedItems || [],
+    mergedItems: distillRes?.mergedItems || [],
+    usedItems: feedback.usedItems || [],
+    invalidatedItems: feedback.invalidatedItems || [],
+    archivedItems: [...archivedMap.values()],
     activeTotal: listed.counts.active,
     pendingTotal: listed.counts.pending,
     usedAiDistill: Boolean(distillRes?.usedAiDistill),

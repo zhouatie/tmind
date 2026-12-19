@@ -801,6 +801,11 @@ test('supervisor parses learnings section, persists runbook and routes autotest 
     assert.equal(table1.totalCount, 1);
     assert.equal(table1.field.type, 'table');
     assert.equal(table1.field.tab, 'knowledge');
+    assert.deepEqual(table1.field.rowDelete, {
+      column: 'action',
+      value: 'delete',
+      label: '删除经验',
+    });
     assert.ok(table1.field.rows.some((r) => r.id === 'R-01'));
     assert.ok(table1.field.rows.some((r) => r.id === '__new__'));
 

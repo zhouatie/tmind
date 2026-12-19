@@ -407,6 +407,11 @@ export function buildRunbookConfigTable({
       type: 'table',
       layout: 'list',
       tab: 'knowledge',
+      rowDelete: {
+        column: 'action',
+        value: 'delete',
+        label: '删除经验',
+      },
       visibleWhen: {
         field: 'enableRunbook',
         equals: true,
