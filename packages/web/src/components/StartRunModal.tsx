@@ -284,14 +284,18 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
     }
     if (field.type === 'boolean') {
       return (
-        <label className="checkbox-row">
-          <input
-            id={id}
-            type="checkbox"
-            checked={Boolean(val)}
-            onChange={(e) => onChange(e.target.checked)}
-          />
-          <span>{field.label}</span>
+        <label className="toggle-row" htmlFor={id}>
+          <span className="toggle-label">{field.label || field.key}</span>
+          <span className="toggle-control">
+            <input
+              id={id}
+              type="checkbox"
+              className="toggle-input"
+              checked={Boolean(val)}
+              onChange={(e) => onChange(e.target.checked)}
+            />
+            <span className="toggle-track" aria-hidden="true" />
+          </span>
         </label>
       );
     }
@@ -312,12 +316,18 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
 
   return (
     <div className="modal-backdrop" onMouseDown={onCancel}>
-      <div className="modal-panel" onMouseDown={(e) => e.stopPropagation()}>
+      <div
+        className="modal-panel"
+        role="dialog"
+        aria-modal="true"
+        aria-label={scopedNodeCount ? `新一轮 · ${scopedNodeCount} 节点` : '新一轮'}
+        onMouseDown={(e) => e.stopPropagation()}
+      >
         <div className="modal-header">
           <h2 className="modal-title">
             {scopedNodeCount ? `新一轮 · ${scopedNodeCount} 节点` : '新一轮'}
           </h2>
-          <div className="drawer-actions">
+          <div className="modal-header-actions">
             <button
               type="button"
               className="node-action-btn"
@@ -329,209 +339,252 @@ export const StartRunModal: React.FC<StartRunModalProps> = ({
             >
               <Icon name="settings" />
             </button>
-            <button type="button" className="node-action-btn" onClick={onCancel}>
+            <button type="button" className="node-action-btn" title="关闭" onClick={onCancel}>
               <Icon name="close" />
             </button>
           </div>
         </div>
 
-        <form onSubmit={handleSubmit} className="form-stack">
-          {inputs.map((field, idx) => {
-            const consumers = inputConsumersByKey?.[field.key] || [];
-            const consumerSummary = formatConsumerSummary(consumers);
-            const consumerTitle = consumers.map((c) => c.nodeTitle).join('、');
-            return (
-              <div key={`in:${field.key}`} className="field-group">
-                <div className="field-label-row">
-                  <label className="field-label" htmlFor={`run-input-${field.key}`}>
-                    {field.label || field.key}
-                  </label>
-                  {consumerSummary && (
-                    <span className="field-meta" title={consumerTitle}>
-                      {consumerSummary}
-                    </span>
-                  )}
-                </div>
-                {renderControl(
-                  `run-input-${field.key}`,
-                  `in:${field.key}`,
-                  field,
-                  values[field.key],
-                  (next) => setField(field.key, next),
-                  idx === 0
-                )}
-              </div>
-            );
-          })}
+        <form onSubmit={handleSubmit} className="modal-form">
+          <div className="modal-body">
+            <div className="form-stack">
+              {inputs.map((field, idx) => {
+                if (field.type === 'boolean') {
+                  return (
+                    <React.Fragment key={`in:${field.key}`}>
+                      {renderControl(
+                        `run-input-${field.key}`,
+                        `in:${field.key}`,
+                        field,
+                        values[field.key],
+                        (next) => setField(field.key, next),
+                        idx === 0
+                      )}
+                    </React.Fragment>
+                  );
+                }
+                const consumers = inputConsumersByKey?.[field.key] || [];
+                const consumerSummary = formatConsumerSummary(consumers);
+                const consumerTitle = consumers.map((c) => c.nodeTitle).join('、');
+                return (
+                  <div key={`in:${field.key}`} className="field-group">
+                    <div className="field-label-row">
+                      <label className="field-label" htmlFor={`run-input-${field.key}`}>
+                        {field.label || field.key}
+                      </label>
+                      {consumerSummary && (
+                        <span className="field-meta" title={consumerTitle}>
+                          {consumerSummary}
+                        </span>
+                      )}
+                    </div>
+                    {renderControl(
+                      `run-input-${field.key}`,
+                      `in:${field.key}`,
+                      field,
+                      values[field.key],
+                      (next) => setField(field.key, next),
+                      idx === 0
+                    )}
+                  </div>
+                );
+              })}
 
-          {missingNodeParams.map((item, idx) => {
-            const stateKey = overrideStateKey(item.nodeId, item.field.key);
-            const domId = `run-override-${item.nodeId}-${item.field.key}`;
-            return (
-              <div key={`ov:${stateKey}`} className="field-group">
-                <div className="field-label-row">
-                  <label className="field-label" htmlFor={domId}>
-                    {item.field.label || item.field.key}
-                  </label>
-                  <span className="field-meta">{item.nodeTitle}</span>
-                </div>
-                {renderControl(
-                  domId,
-                  `ov:${stateKey}`,
-                  item.field,
-                  overrideValues[stateKey],
-                  (next) => setOverrideField(stateKey, next),
-                  inputs.length === 0 && idx === 0
-                )}
-              </div>
-            );
-          })}
+              {missingNodeParams.map((item, idx) => {
+                const stateKey = overrideStateKey(item.nodeId, item.field.key);
+                const domId = `run-override-${item.nodeId}-${item.field.key}`;
+                if (item.field.type === 'boolean') {
+                  return (
+                    <React.Fragment key={`ov:${stateKey}`}>
+                      {renderControl(
+                        domId,
+                        `ov:${stateKey}`,
+                        item.field,
+                        overrideValues[stateKey],
+                        (next) => setOverrideField(stateKey, next),
+                        inputs.length === 0 && idx === 0
+                      )}
+                    </React.Fragment>
+                  );
+                }
+                return (
+                  <div key={`ov:${stateKey}`} className="field-group">
+                    <div className="field-label-row">
+                      <label className="field-label" htmlFor={domId}>
+                        {item.field.label || item.field.key}
+                      </label>
+                      <span className="field-meta">{item.nodeTitle}</span>
+                    </div>
+                    {renderControl(
+                      domId,
+                      `ov:${stateKey}`,
+                      item.field,
+                      overrideValues[stateKey],
+                      (next) => setOverrideField(stateKey, next),
+                      inputs.length === 0 && idx === 0
+                    )}
+                  </div>
+                );
+              })}
 
-          <div className="field-group">
-            <label className="field-label" htmlFor="run-name-input">
-              轮次名称
-            </label>
-            <input
-              id="run-name-input"
-              type="text"
-              className="text-input"
-              value={runName}
-              placeholder={`#${nextRunIndex}`}
-              onChange={(e) => setRunName(e.target.value)}
-              autoFocus={totalFields === 0}
-            />
-          </div>
-
-          <div className="field-group">
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={superviseEnabled}
-                onChange={(e) => setSuperviseEnabled(e.target.checked)}
-              />
-              <span>启用监工</span>
-            </label>
-          </div>
-
-          {superviseEnabled && (
-            <>
               <div className="field-group">
-                <div className="field-label-row">
-                  <label className="field-label" htmlFor="run-supervisor-goal">
-                    目标
-                  </label>
-                  <button
-                    type="button"
-                    className="link-inline-btn"
-                    onClick={() => setShowSupervisorAdvanced((v) => !v)}
-                  >
-                    {showSupervisorAdvanced ? '收起选项' : '更多选项'}
-                  </button>
-                </div>
-                <textarea
-                  id="run-supervisor-goal"
-                  className="textarea-input supervisor-goal-input"
-                  rows={2}
-                  value={supervisorGoal}
-                  placeholder="留空默认：全部节点成功且无失败用例"
-                  onChange={(e) => setSupervisorGoal(e.target.value)}
+                <label className="field-label" htmlFor="run-name-input">
+                  轮次名称
+                </label>
+                <input
+                  id="run-name-input"
+                  type="text"
+                  className="text-input"
+                  value={runName}
+                  placeholder={`#${nextRunIndex}`}
+                  onChange={(e) => setRunName(e.target.value)}
+                  autoFocus={totalFields === 0}
                 />
               </div>
+            </div>
 
-              {showSupervisorAdvanced && (
-                <div className="supervisor-advanced-grid">
+            <div className="modal-section">
+              <label className="toggle-row">
+                <span className="toggle-label">启用监工</span>
+                <span className="toggle-control">
+                  <input
+                    type="checkbox"
+                    className="toggle-input"
+                    checked={superviseEnabled}
+                    onChange={(e) => setSuperviseEnabled(e.target.checked)}
+                  />
+                  <span className="toggle-track" aria-hidden="true" />
+                </span>
+              </label>
+
+              {superviseEnabled && (
+                <>
                   <div className="field-group">
-                    <label className="field-label" htmlFor="sup-max-interventions">
-                      最大介入次数
-                    </label>
-                    <input
-                      id="sup-max-interventions"
-                      type="number"
-                      min={1}
-                      max={50}
-                      className="text-input"
-                      value={supervisorMaxInterventions}
-                      onChange={(e) => setSupervisorMaxInterventions(e.target.value)}
-                    />
-                  </div>
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="sup-max-retries">
-                      单节点最大重试
-                    </label>
-                    <input
-                      id="sup-max-retries"
-                      type="number"
-                      min={1}
-                      max={20}
-                      className="text-input"
-                      value={supervisorMaxNodeRetries}
-                      onChange={(e) => setSupervisorMaxNodeRetries(e.target.value)}
-                    />
-                  </div>
-                  <div className="field-group">
-                    <label className="field-label" htmlFor="sup-idle-sec">
-                      卡住判定（秒）
-                    </label>
-                    <input
-                      id="sup-idle-sec"
-                      type="number"
-                      min={0}
-                      max={3600}
-                      className="text-input"
-                      value={supervisorIdleSeconds}
-                      onChange={(e) => setSupervisorIdleSeconds(e.target.value)}
-                    />
-                  </div>
-                  <div className="field-group supervisor-advanced-check">
-                    <label className="checkbox-row">
-                      <input
-                        type="checkbox"
-                        checked={supervisorAllowShell}
-                        onChange={(e) => setSupervisorAllowShell(e.target.checked)}
-                      />
-                      <span>允许 Shell 修环境</span>
-                    </label>
-                  </div>
-                  <div className="field-group supervisor-advanced-check">
-                    <label className="checkbox-row">
-                      <input
-                        type="checkbox"
-                        checked={supervisorAllowTools}
-                        onChange={(e) => setSupervisorAllowTools(e.target.checked)}
-                      />
-                      <span>允许按需调用插件</span>
-                    </label>
-                  </div>
-                  <div className="field-group supervisor-advanced-check">
-                    <label className="checkbox-row">
-                      <input
-                        type="checkbox"
-                        checked={supervisorAutoApproveTools}
-                        disabled={!supervisorAllowTools}
-                        onChange={(e) => setSupervisorAutoApproveTools(e.target.checked)}
-                      />
-                      <span>高风险插件免确认</span>
-                    </label>
-                  </div>
-                  <div className="field-group supervisor-advanced-full">
-                    <label className="field-label" htmlFor="sup-system-prompt">
-                      系统提示词
+                    <label className="field-label" htmlFor="run-supervisor-goal">
+                      目标
                     </label>
                     <textarea
-                      id="sup-system-prompt"
+                      id="run-supervisor-goal"
                       className="textarea-input supervisor-goal-input"
                       rows={2}
-                      value={supervisorSystemPrompt}
-                      placeholder="可选，本轮专用监工规则"
-                      onChange={(e) => setSupervisorSystemPrompt(e.target.value)}
+                      value={supervisorGoal}
+                      placeholder="留空默认：全部节点成功且无失败用例"
+                      onChange={(e) => setSupervisorGoal(e.target.value)}
                     />
                   </div>
-                </div>
-              )}
-            </>
-          )}
 
-          {error && <p className="error-text">{error}</p>}
+                  <div className="modal-disclosure-bar">
+                    <button
+                      type="button"
+                      className={`disclosure-btn ${showSupervisorAdvanced ? 'is-open' : ''}`}
+                      aria-expanded={showSupervisorAdvanced}
+                      onClick={() => setShowSupervisorAdvanced((v) => !v)}
+                    >
+                      <span
+                        className={`disclosure-chevron ${showSupervisorAdvanced ? 'is-open' : ''}`}
+                      >
+                        <Icon name="chevron-right" />
+                      </span>
+                      <span>高级选项</span>
+                    </button>
+                  </div>
+
+                  {showSupervisorAdvanced && (
+                    <div className="supervisor-advanced-grid">
+                      <div className="field-group">
+                        <label className="field-label" htmlFor="sup-max-interventions">
+                          最大介入次数
+                        </label>
+                        <input
+                          id="sup-max-interventions"
+                          type="number"
+                          min={1}
+                          max={50}
+                          className="text-input"
+                          value={supervisorMaxInterventions}
+                          onChange={(e) => setSupervisorMaxInterventions(e.target.value)}
+                        />
+                      </div>
+                      <div className="field-group">
+                        <label className="field-label" htmlFor="sup-max-retries">
+                          单节点最大重试
+                        </label>
+                        <input
+                          id="sup-max-retries"
+                          type="number"
+                          min={1}
+                          max={20}
+                          className="text-input"
+                          value={supervisorMaxNodeRetries}
+                          onChange={(e) => setSupervisorMaxNodeRetries(e.target.value)}
+                        />
+                      </div>
+                      <div className="field-group">
+                        <label className="field-label" htmlFor="sup-idle-sec">
+                          卡住判定（秒）
+                        </label>
+                        <input
+                          id="sup-idle-sec"
+                          type="number"
+                          min={0}
+                          max={3600}
+                          className="text-input"
+                          value={supervisorIdleSeconds}
+                          onChange={(e) => setSupervisorIdleSeconds(e.target.value)}
+                        />
+                      </div>
+                      <div className="field-group supervisor-advanced-check">
+                        <label className="checkbox-row">
+                          <input
+                            type="checkbox"
+                            checked={supervisorAllowShell}
+                            onChange={(e) => setSupervisorAllowShell(e.target.checked)}
+                          />
+                          <span>允许 Shell 修环境</span>
+                        </label>
+                      </div>
+                      <div className="field-group supervisor-advanced-check">
+                        <label className="checkbox-row">
+                          <input
+                            type="checkbox"
+                            checked={supervisorAllowTools}
+                            onChange={(e) => setSupervisorAllowTools(e.target.checked)}
+                          />
+                          <span>允许按需调用插件</span>
+                        </label>
+                      </div>
+                      <div className="field-group supervisor-advanced-check">
+                        <label className="checkbox-row">
+                          <input
+                            type="checkbox"
+                            checked={supervisorAutoApproveTools}
+                            disabled={!supervisorAllowTools}
+                            onChange={(e) => setSupervisorAutoApproveTools(e.target.checked)}
+                          />
+                          <span>高风险插件免确认</span>
+                        </label>
+                      </div>
+                      <div className="field-group supervisor-advanced-full">
+                        <label className="field-label" htmlFor="sup-system-prompt">
+                          系统提示词
+                        </label>
+                        <textarea
+                          id="sup-system-prompt"
+                          className="textarea-input supervisor-goal-input"
+                          rows={2}
+                          value={supervisorSystemPrompt}
+                          placeholder="可选，本轮专用监工规则"
+                          onChange={(e) => setSupervisorSystemPrompt(e.target.value)}
+                        />
+                      </div>
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+
+          {error && <p className="modal-error">{error}</p>}
 
           <div className="modal-footer">
             <button type="button" className="icon-btn" onClick={onCancel}>

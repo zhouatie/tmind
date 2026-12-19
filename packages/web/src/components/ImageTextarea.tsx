@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import {
   ACCEPTED_IMAGE_INPUT,
@@ -32,6 +32,7 @@ export const ImageTextarea: React.FC<ImageTextareaProps> = ({
   onUploadingChange,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
   const latestValueRef = useRef(value);
   const mountedRef = useRef(true);
   const dragDepthRef = useRef(0);
@@ -53,6 +54,14 @@ export const ImageTextarea: React.FC<ImageTextareaProps> = ({
   useEffect(() => {
     onUploadingChange?.(uploadingCount > 0);
   }, [uploadingCount, onUploadingChange]);
+
+  useLayoutEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    const nextHeight = Math.min(Math.max(el.scrollHeight, 68), 220);
+    el.style.height = `${nextHeight}px`;
+  }, [text]);
 
   const emitChange = (nextText: string, nextImages: ImageAttachment[]) => {
     const composed = composeTextWithImages(nextText, nextImages);
@@ -183,6 +192,7 @@ export const ImageTextarea: React.FC<ImageTextareaProps> = ({
       onDrop={handleDrop}
     >
       <textarea
+        ref={textareaRef}
         id={id}
         className="rich-textarea-input"
         value={text}

@@ -133,102 +133,109 @@ export const WorkflowInputsModal: React.FC<WorkflowInputsModalProps> = ({
   return (
     <div className="modal-backdrop" onMouseDown={onCancel}>
       <div
-        className="modal-panel modal-panel--wide"
+        className="modal-panel modal-panel--medium"
+        role="dialog"
+        aria-modal="true"
+        aria-label="工作流输入"
         onMouseDown={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
           <h2 className="modal-title">工作流输入</h2>
-          <button type="button" className="node-action-btn" onClick={onCancel}>
+          <button type="button" className="node-action-btn" title="关闭" onClick={onCancel}>
             <Icon name="close" />
           </button>
         </div>
 
-        <form onSubmit={handleSubmit} className="form-stack">
-          <div className="inputs-editor-list">
-            {rows.map((row, idx) => (
-              <div key={row.id} className="inputs-editor-item">
-                <div className="inputs-editor-row">
-                  <input
-                    type="text"
-                    className="text-input"
-                    value={row.label}
-                    placeholder="名称"
-                    aria-label="名称"
-                    autoFocus={idx === rows.length - 1}
-                    onChange={(e) => updateRow(row.id, { label: e.target.value })}
-                  />
-                  <input
-                    type="text"
-                    className="text-input input-mono"
-                    value={row.key}
-                    placeholder="变量名 (如 branch)"
-                    aria-label="变量名"
-                    onChange={(e) => updateRow(row.id, { key: e.target.value })}
-                  />
-                  <button
-                    type="button"
-                    className="node-action-btn danger"
-                    title="删除"
-                    onClick={() => removeRow(row.id)}
-                  >
-                    <Icon name="trash" />
-                  </button>
-                </div>
-
-                <div className="inputs-editor-row inputs-editor-row--secondary">
-                  <div className="inputs-editor-type">
-                    <Dropdown
-                      value={row.type}
-                      options={INPUT_TYPE_OPTIONS}
-                      onChange={(val) => updateRow(row.id, { type: val as ToolParamType })}
-                      ariaLabel="类型"
-                      variant="field"
-                    />
-                  </div>
-                  {row.type !== 'boolean' ? (
-                    <input
-                      type={row.type === 'number' ? 'number' : 'text'}
-                      className="text-input"
-                      value={row.defaultValue}
-                      placeholder="默认值"
-                      aria-label="默认值"
-                      onChange={(e) => updateRow(row.id, { defaultValue: e.target.value })}
-                    />
-                  ) : (
-                    <label className="checkbox-row inputs-editor-bool-default">
+        <form onSubmit={handleSubmit} className="modal-form">
+          <div className="modal-body">
+            <div className="form-stack">
+              <div className="inputs-editor-list">
+                {rows.map((row, idx) => (
+                  <div key={row.id} className="inputs-editor-item">
+                    <div className="inputs-editor-row">
                       <input
-                        type="checkbox"
-                        checked={row.defaultValue === 'true'}
-                        onChange={(e) =>
-                          updateRow(row.id, {
-                            defaultValue: e.target.checked ? 'true' : 'false',
-                          })
-                        }
+                        type="text"
+                        className="text-input"
+                        value={row.label}
+                        placeholder="名称"
+                        aria-label="名称"
+                        autoFocus={idx === rows.length - 1}
+                        onChange={(e) => updateRow(row.id, { label: e.target.value })}
                       />
-                      <span>默认开启</span>
-                    </label>
-                  )}
-                  <label className="checkbox-row inputs-editor-required">
-                    <input
-                      type="checkbox"
-                      checked={row.required}
-                      onChange={(e) => updateRow(row.id, { required: e.target.checked })}
-                    />
-                    <span>必填</span>
-                  </label>
-                </div>
+                      <input
+                        type="text"
+                        className="text-input input-mono"
+                        value={row.key}
+                        placeholder="变量名 (如 branch)"
+                        aria-label="变量名"
+                        onChange={(e) => updateRow(row.id, { key: e.target.value })}
+                      />
+                      <button
+                        type="button"
+                        className="node-action-btn danger"
+                        title="删除"
+                        onClick={() => removeRow(row.id)}
+                      >
+                        <Icon name="trash" />
+                      </button>
+                    </div>
+
+                    <div className="inputs-editor-row inputs-editor-row--secondary">
+                      <div className="inputs-editor-type">
+                        <Dropdown
+                          value={row.type}
+                          options={INPUT_TYPE_OPTIONS}
+                          onChange={(val) => updateRow(row.id, { type: val as ToolParamType })}
+                          ariaLabel="类型"
+                          variant="field"
+                        />
+                      </div>
+                      {row.type !== 'boolean' ? (
+                        <input
+                          type={row.type === 'number' ? 'number' : 'text'}
+                          className="text-input"
+                          value={row.defaultValue}
+                          placeholder="默认值"
+                          aria-label="默认值"
+                          onChange={(e) => updateRow(row.id, { defaultValue: e.target.value })}
+                        />
+                      ) : (
+                        <label className="checkbox-row inputs-editor-bool-default">
+                          <input
+                            type="checkbox"
+                            checked={row.defaultValue === 'true'}
+                            onChange={(e) =>
+                              updateRow(row.id, {
+                                defaultValue: e.target.checked ? 'true' : 'false',
+                              })
+                            }
+                          />
+                          <span>默认开启</span>
+                        </label>
+                      )}
+                      <label className="checkbox-row inputs-editor-required">
+                        <input
+                          type="checkbox"
+                          checked={row.required}
+                          onChange={(e) => updateRow(row.id, { required: e.target.checked })}
+                        />
+                        <span>必填</span>
+                      </label>
+                    </div>
+                  </div>
+                ))}
               </div>
-            ))}
+
+              <div>
+                <button type="button" className="icon-btn" onClick={addRow}>
+                  <Icon name="add" />
+                  <span>添加输入</span>
+                </button>
+              </div>
+            </div>
           </div>
 
-          <div>
-            <button type="button" className="icon-btn" onClick={addRow}>
-              <Icon name="add" />
-              <span>添加输入</span>
-            </button>
-          </div>
-
-          {error && <p className="error-text">{error}</p>}
+          {error && <p className="modal-error">{error}</p>}
 
           <div className="modal-footer">
             <button type="button" className="icon-btn" onClick={onCancel}>

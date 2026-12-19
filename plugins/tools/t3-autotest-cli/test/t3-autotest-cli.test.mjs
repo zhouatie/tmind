@@ -819,3 +819,321 @@ test('config read-form and write-form visualize, add, edit, promote, and delete 
   const tableField2 = read2.params.find((p) => p.key === 'learnedKnowledge');
   assert.equal(tableField2.rows.some((r) => r.id === 'cloudmusic::K-01'), false);
 });
+
+test('parallel pool trips login-blocked slot immediately, inherits slot appTarget/deviceEnvNotes, and caps per-case timeout', async () => {
+  const tmp = makeTmpDir();
+  const treeFile = path.join(tmp, 'cases.tree.json');
+  fs.writeFileSync(
+    treeFile,
+    JSON.stringify({
+      version: 1,
+      title: '并行熔断测试',
+      root: {
+        id: 'root',
+        title: '并行熔断测试',
+        kind: 'root',
+        enabled: true,
+        status: 'pending',
+        children: [
+          {
+            id: 'e1',
+            title: 'iOS 入口',
+            kind: 'entry',
+            enabled: true,
+            status: 'pending',
+            children: [
+              {
+                id: 'c1',
+                title: '场景 1',
+                kind: 'case',
+                enabled: true,
+                status: 'pending',
+                children: [
+                  { id: 'c1-s1', title: '步骤 1', kind: 'step', enabled: true, status: 'pending' },
+                  { id: 'c1-a1', title: '断言 1', kind: 'assert', enabled: true, status: 'pending' },
+                ],
+              },
+              {
+                id: 'c2',
+                title: '场景 2',
+                kind: 'case',
+                enabled: true,
+                status: 'pending',
+                children: [
+                  { id: 'c2-s1', title: '步骤 1', kind: 'step', enabled: true, status: 'pending' },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    }),
+    'utf-8'
+  );
+
+  const pbFile = path.join(tmp, 'demo.json');
+  fs.writeFileSync(
+    pbFile,
+    JSON.stringify({
+      id: 'demo',
+      name: 'Demo App',
+      defaultTargets: { ios: 'com.example.inhouse' },
+      prompt: 'demo playbook',
+    }),
+    'utf-8'
+  );
+
+  const observedPrompts = [];
+  const observedTimeouts = [];
+  const leasedDevices = [
+    {
+      key: 'macmini/DEV-GOOD',
+      hostId: 'macmini',
+      t3HostId: 'host-mini',
+      hostLabel: 'Mac mini',
+      hostKind: 'ssh',
+      deviceId: 'DEV-GOOD',
+      name: 'iPhone 16',
+      platform: 'ios',
+      appTarget: 'com.example.dev',
+      deviceEnvNotes: 'NETestBridge=http://127.0.0.1:9876，已登录 uid=1001',
+      accountId: 'acc-1',
+      accountEnvNotes: '备用账号 1',
+      accountPolicy: 'reuse-first',
+    },
+    {
+      key: 'macmini/DEV-CAPTCHA',
+      hostId: 'macmini',
+      t3HostId: 'host-mini',
+      hostLabel: 'Mac mini',
+      hostKind: 'ssh',
+      deviceId: 'DEV-CAPTCHA',
+      name: 'iPhone 17',
+      platform: 'ios',
+      appTarget: 'com.example.dev',
+      deviceEnvNotes: 'NETestBridge=http://127.0.0.1:9877，未登录',
+      accountId: 'acc-2',
+      accountEnvNotes: '备用账号 2',
+      accountPolicy: 'reuse-first',
+    },
+  ];
+
+  const run = createRunner(tmp, {
+    execCmd: async (cmd, args, opts) => {
+      if (cmd !== 'agent-cli') return { code: 0, stdout: '', stderr: '' };
+      const msgIdx = args.indexOf('--message');
+      const prompt = opts.stdinText || (msgIdx >= 0 ? args[msgIdx + 1] || '' : '');
+      const timeoutIdx = args.indexOf('--timeout-ms');
+      observedPrompts.push(prompt);
+      if (timeoutIdx >= 0) observedTimeouts.push(Number(args[timeoutIdx + 1]));
+      const isFinalize = prompt.includes('全部并行测试场景已执行完毕');
+      if (isFinalize) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            threadId: 'thread-good',
+            reply: '收尾完成',
+          }),
+          stderr: '',
+        };
+      }
+      const isBadDevice = prompt.includes('DEV-CAPTCHA');
+      const caseMatch = prompt.match(/\(c(\d+)\)/);
+      const caseId = caseMatch ? `c${caseMatch[1]}` : 'c1';
+      if (isBadDevice) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            threadId: 'thread-bad',
+            reply: `登录遇到易盾滑块与短信验证风控，立即阻塞。\n<!-- T3_AUTOTEST_CASE_RESULT {"caseId":"${caseId}","status":"blocked","nodes":{"${caseId}-s1":"blocked"}} -->`,
+          }),
+          stderr: '',
+        };
+      }
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          ok: true,
+          threadId: 'thread-good',
+          reply: `通过。\n<!-- T3_AUTOTEST_CASE_RESULT {"caseId":"${caseId}","status":"passed","nodes":{"${caseId}-s1":"passed"${
+            caseId === 'c1' ? ',"c1-a1":"passed"' : ''
+          }}} -->`,
+        }),
+        stderr: '',
+      };
+    },
+  });
+
+  assert.equal((await run(['playbooks', 'register', '--file', pbFile])).code, 0);
+
+  const res = await run([
+    'run',
+    '--cwd',
+    tmp,
+    '--platform',
+    'ios',
+    '--playbook',
+    'demo',
+    '--tree-file',
+    treeFile,
+    '--leased-devices-json',
+    JSON.stringify(leasedDevices),
+    '--timeout-minutes',
+    '60',
+    '--case-timeout-minutes',
+    '8',
+    '--no-learn',
+  ]);
+  assert.equal(res.code, 0, res.stderr);
+  const out = JSON.parse(res.stdout);
+  assert.equal(out.ok, true);
+  assert.equal(out.target, 'com.example.dev');
+  assert.equal(out.treeStats.passed, 3);
+  assert.equal(out.treeStats.blocked, 0);
+
+  const goodWorker = out.workers.find((w) => w.deviceId === 'DEV-GOOD');
+  const badWorker = out.workers.find((w) => w.deviceId === 'DEV-CAPTCHA');
+  assert.equal(badWorker.status, 'failed');
+  assert.equal(badWorker.casesRun, 1);
+  assert.equal(goodWorker.status, 'passed');
+  assert.equal(goodWorker.casesPassed, 2);
+
+  // Verify prompts inherited slot target, deviceEnvNotes, reuse-first wording, and 8m cap
+  assert.ok(observedPrompts.some((p) => p.includes('com.example.dev')));
+  assert.ok(observedPrompts.some((p) => p.includes('NETestBridge=http://127.0.0.1:9876')));
+  assert.ok(observedPrompts.some((p) => p.includes('优先复用已有登录态')));
+  assert.ok(observedPrompts.some((p) => p.includes('前置阻塞快速止损红线')));
+  assert.ok(observedTimeouts.some((ms) => ms === 8 * 60 * 1000));
+});
+
+test('parallel pool deterministically releases external device sessions even when a worker trips/fails', async () => {
+  const tmp = makeTmpDir();
+  const treeFile = path.join(tmp, 'cases.tree.json');
+  fs.writeFileSync(
+    treeFile,
+    JSON.stringify({
+      version: 1,
+      title: '失败释放验证',
+      root: {
+        id: 'root',
+        title: '失败释放验证',
+        kind: 'root',
+        enabled: true,
+        status: 'pending',
+        children: [
+          {
+            id: 'e1',
+            title: '入口',
+            kind: 'entry',
+            enabled: true,
+            status: 'pending',
+            children: [
+              {
+                id: 'c1',
+                title: '场景 1',
+                kind: 'case',
+                enabled: true,
+                status: 'pending',
+                children: [{ id: 'c1-s1', title: '步骤 1', kind: 'step', enabled: true, status: 'pending' }],
+              },
+              {
+                id: 'c2',
+                title: '场景 2',
+                kind: 'case',
+                enabled: true,
+                status: 'pending',
+                children: [{ id: 'c2-s1', title: '步骤 1', kind: 'step', enabled: true, status: 'pending' }],
+              },
+            ],
+          },
+        ],
+      },
+    }),
+    'utf-8'
+  );
+
+  const leasedDevices = [
+    {
+      key: 'macmini/DEV-OK',
+      hostId: 'macmini',
+      t3HostId: 'host-mini',
+      hostLabel: 'Mac mini',
+      deviceId: 'DEV-OK',
+      name: 'iPhone OK',
+      platform: 'ios',
+    },
+    {
+      key: 'macmini/DEV-FAIL',
+      hostId: 'macmini',
+      t3HostId: 'host-mini',
+      hostLabel: 'Mac mini',
+      deviceId: 'DEV-FAIL',
+      name: 'iPhone FAIL',
+      platform: 'ios',
+    },
+  ];
+
+  const externalReleased = [];
+  const run = createRunner(tmp, {
+    execCmd: async (cmd, args, opts) => {
+      if (cmd === 'device-pool' && args[0] === 'force-release') {
+        assert.ok(args.includes('--external-only'));
+        const devKey = args[args.indexOf('--device') + 1];
+        externalReleased.push(devKey);
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            externalRelease: { ok: true, released: true, session: `t3-${devKey}` },
+          }),
+          stderr: '',
+        };
+      }
+      if (cmd !== 'agent-cli') return { code: 0, stdout: '{}', stderr: '' };
+      const titleIdx = args.indexOf('--title');
+      const threadTitle = titleIdx >= 0 ? args[titleIdx + 1] : '';
+      const promptText = opts?.stdinText || args[args.indexOf('--message') + 1] || '';
+      const caseMatch = promptText.match(/场景\s+([12])/);
+      const caseId = caseMatch ? `c${caseMatch[1]}` : 'c1';
+      if (threadTitle.includes('iPhone FAIL')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            threadId: 'thread-fail',
+            reply: `登录触发短信验证码阻塞。\n<!-- T3_AUTOTEST_CASE_RESULT {"caseId":"${caseId}","status":"blocked","nodes":{"${caseId}-s1":"blocked"}} -->`,
+          }),
+          stderr: '',
+        };
+      }
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          ok: true,
+          threadId: 'thread-ok',
+          reply: `通过。\n<!-- T3_AUTOTEST_CASE_RESULT {"caseId":"${caseId}","status":"passed","nodes":{"${caseId}-s1":"passed"}} -->`,
+        }),
+        stderr: '',
+      };
+    },
+  });
+
+  const res = await run([
+    'run',
+    '--cwd',
+    tmp,
+    '--platform',
+    'ios',
+    '--playbook',
+    'none',
+    '--tree-file',
+    treeFile,
+    '--leased-devices-json',
+    JSON.stringify(leasedDevices),
+    '--no-learn',
+  ]);
+  assert.equal(res.code, 0, res.stderr);
+  assert.deepEqual(externalReleased.sort(), ['macmini/DEV-FAIL', 'macmini/DEV-OK']);
+});

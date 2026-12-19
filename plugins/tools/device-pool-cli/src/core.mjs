@@ -13,7 +13,11 @@ import {
   writeConfig,
   writeConfigForm,
 } from './config.mjs';
-import { discoverAllDevices } from './discovery.mjs';
+import {
+  discoverAllDevices,
+  gcStaleExternalClaims,
+  releaseExternalDeviceClaim,
+} from './discovery.mjs';
 import {
   acquireDevicesAtomic,
   buildBusyMaps,
@@ -31,13 +35,13 @@ export function formatHelp() {
   device-pool list [options]                      列出全部宿主机设备及实时占用状态
   device-pool acquire [options]                   原子租借 1~N 台空闲设备（支持跨主机与账号池）
   device-pool release --lease <leaseId>           释放指定租约并归还全部设备
-  device-pool force-release --device <key>        强制释放某台设备的占用锁
+  device-pool force-release --device <key>        强制释放某台设备的租约与外部 agent-device 占用
   device-pool lease show --lease <leaseId>        查看指定租约详情
   device-pool lease list                          列出当前所有活跃租约
   device-pool enable <key> [--alias <name>]       启用指定设备入池
   device-pool pause <key> [--reason <text>]       标记设备暂时不可用（列表中可见但置灰，不参与自动分配）
   device-pool disable <key>                       停用并从设备选择列表中隐藏指定设备
-  device-pool gc                                  立即清理已退出进程或超时的僵尸租约
+  device-pool gc [--stale-external]               清理僵尸租约（加 --stale-external 同步清理已退出进程的外部 claim）
   device-pool hosts list                          列出已配置的宿主机
   device-pool hosts add --id <id> --ssh <target> [--label <name>] [--t3-host <id>]
   device-pool hosts remove <id>
@@ -166,6 +170,10 @@ export function parseArgs(argv) {
     'schema',
     'stdin',
     'if-exists',
+    'external-only',
+    'lease-only',
+    'restart-daemon',
+    'stale-external',
   ]);
 
   const flags = {};
@@ -226,6 +234,10 @@ export function enrichDevicesWithLeases(devices, leases) {
       busy: Boolean(lease || externalBusy),
       externalBusy,
       externalSession: dev.externalSession || '',
+      externalStateDir: dev.externalStateDir || '',
+      externalPid: dev.externalPid || null,
+      externalWorkspace: dev.externalWorkspace || '',
+      externalStartTime: dev.externalStartTime || '',
       leaseId: lease?.leaseId || '',
       ownerLabel: lease?.ownerLabel || dev.externalOwnerLabel || '',
       ownerPid: lease?.ownerPid || null,
@@ -486,7 +498,17 @@ export async function main(argv, deps = {}) {
 
   if (parsed.command === 'gc') {
     const res = listActiveLeases(leasesPath, { fs: fsImpl, nowMs, checkPidAlive });
-    stdoutWrite(`${JSON.stringify({ ok: true, activeCount: res.leases.length, expired: res.expired }, null, 2)}\n`);
+    const out = { ok: true, activeCount: res.leases.length, expired: res.expired };
+    if (parsed.flags['stale-external']) {
+      const { config } = readConfig(commonOpts);
+      const hostId = String(parsed.flags.host || '').trim();
+      out.externalGc = await gcStaleExternalClaims(config, {
+        hostId,
+        execCmd,
+        sshTimeoutSec: config.sshTimeoutSec || 5,
+      });
+    }
+    stdoutWrite(`${JSON.stringify(out, null, 2)}\n`);
     return 0;
   }
 
@@ -520,9 +542,70 @@ export async function main(argv, deps = {}) {
 
   if (parsed.command === 'force-release') {
     const target = String(parsed.flags.device || parsed.positionals[0] || '').trim();
-    const res = forceReleaseDeviceAtomic(leasesPath, target, { fs: fsImpl, nowMs, checkPidAlive });
-    stdoutWrite(`${JSON.stringify(res, null, 2)}\n`);
-    return res.ok ? 0 : 1;
+    if (!target) {
+      const errRes = { ok: false, error: '缺少 --device <hostId/deviceId>' };
+      stdoutWrite(`${JSON.stringify(errRes, null, 2)}\n`);
+      return 1;
+    }
+
+    const externalOnly = Boolean(parsed.flags['external-only']);
+    const leaseOnly = Boolean(parsed.flags['lease-only']);
+    const allowRestartDaemon = Boolean(parsed.flags['restart-daemon']);
+
+    const leaseRes = externalOnly
+      ? { ok: true, target, releasedCount: 0, affectedLeases: [], skipped: true }
+      : forceReleaseDeviceAtomic(leasesPath, target, { fs: fsImpl, nowMs, checkPidAlive });
+
+    let externalRelease = null;
+    if (!leaseOnly) {
+      const { config } = readConfig(commonOpts);
+      const slashIdx = target.indexOf('/');
+      const targetHostId = slashIdx > 0 ? target.slice(0, slashIdx) : '';
+      const targetDeviceId = slashIdx > 0 ? target.slice(slashIdx + 1) : target;
+      const { devices } = await discoverAllDevices(config, {
+        platform: 'auto',
+        hostId: targetHostId,
+        execCmd,
+      });
+      const hit = devices.find(
+        (d) => d.key === target || d.deviceId === targetDeviceId || d.deviceId === target
+      );
+      if (hit?.externalBusy) {
+        const host = (config.hosts || []).find((h) => h.id === hit.hostId) || {
+          id: hit.hostId || 'local',
+          kind: hit.hostKind || 'local',
+          sshTarget: hit.sshTarget || '',
+        };
+        externalRelease = await releaseExternalDeviceClaim(
+          host,
+          {
+            deviceId: hit.deviceId,
+            session: hit.externalSession || '',
+            stateDir: hit.externalStateDir || '',
+            pid: hit.externalPid || null,
+          },
+          {
+            execCmd,
+            sshTimeoutSec: config.sshTimeoutSec || 5,
+            allowRestartDaemon,
+          }
+        );
+      } else {
+        externalRelease = { ok: true, released: false, found: false, reason: 'no-external-claim' };
+      }
+    }
+
+    const overallOk = Boolean(leaseRes.ok && (!externalRelease || externalRelease.ok));
+    const combined = {
+      ...leaseRes,
+      ok: overallOk,
+      ...(externalRelease ? { externalRelease } : {}),
+      ...(!overallOk && externalRelease?.error && !leaseRes.error
+        ? { error: externalRelease.error }
+        : {}),
+    };
+    stdoutWrite(`${JSON.stringify(combined, null, 2)}\n`);
+    return overallOk ? 0 : 1;
   }
 
   if (parsed.command === 'list') {

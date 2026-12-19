@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import {
   buildInitialParamValues,
@@ -108,7 +108,14 @@ export const ParamModal: React.FC<ParamModalProps> = ({
   >({});
   const [loadingDynamicOptions, setLoadingDynamicOptions] = useState(false);
   const [configOpen, setConfigOpen] = useState(false);
+  const [openChipFieldKey, setOpenChipFieldKey] = useState<string | null>(null);
+  const [chipPopoverPos, setChipPopoverPos] = useState<{
+    top?: number;
+    bottom?: number;
+    right: number;
+  } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const chipPopoverRef = useRef<HTMLDivElement>(null);
 
   const effectiveParentContext = useMemo<Record<string, string> | undefined>(() => {
     if (!isStandalone) return parentContext;
@@ -145,7 +152,46 @@ export const ParamModal: React.FC<ParamModalProps> = ({
     void loadDynamicOptions();
   }, [loadDynamicOptions]);
 
-  useModalEscape(onCancel, { disabled: submitting || configOpen });
+  useEffect(() => {
+    if (!openChipFieldKey) return;
+    const handlePointerDown = (e: MouseEvent) => {
+      if (chipPopoverRef.current && chipPopoverRef.current.contains(e.target as Node)) {
+        return;
+      }
+      setOpenChipFieldKey(null);
+    };
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setOpenChipFieldKey(null);
+      }
+    };
+    const handleScrollOrResize = (e: Event) => {
+      if (
+        e.type === 'scroll' &&
+        chipPopoverRef.current &&
+        e.target instanceof Node &&
+        chipPopoverRef.current.contains(e.target)
+      ) {
+        return;
+      }
+      setOpenChipFieldKey(null);
+    };
+    window.addEventListener('mousedown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('resize', handleScrollOrResize);
+    window.addEventListener('scroll', handleScrollOrResize, true);
+    return () => {
+      window.removeEventListener('mousedown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('resize', handleScrollOrResize);
+      window.removeEventListener('scroll', handleScrollOrResize, true);
+    };
+  }, [openChipFieldKey]);
+
+  useModalEscape(onCancel, {
+    disabled: submitting || configOpen || openChipFieldKey !== null,
+  });
 
   const isUploading = useMemo(
     () => Object.values(uploadingKeys).some(Boolean),
@@ -443,8 +489,16 @@ export const ParamModal: React.FC<ParamModalProps> = ({
       (Boolean(effectiveParentContext?.cwd) || Boolean(parentCapabilities?.has('cwd'))) &&
       !hasContextCwdToken(fieldValStr);
 
+    const chipPopoverOpen = openChipFieldKey === field.key;
+    const hasInlineChips =
+      supportsInputTemplate &&
+      (showUpstreamCwdChip || allWorkflowInputs.length > 0 || !alreadyUsesInput);
+
     return (
-      <div key={field.key} className="field-group">
+      <div
+        key={field.key}
+        className={`field-group${chipPopoverOpen ? ' is-chip-open' : ''}`}
+      >
         <div className="field-label-row">
           <label className="field-label" htmlFor={`field-${field.key}`}>
             {field.label}
@@ -470,7 +524,7 @@ export const ParamModal: React.FC<ParamModalProps> = ({
               )}
             </div>
           )}
-          {supportsInputTemplate && (
+          {hasInlineChips && (
             <div className="input-chip-list">
               {showUpstreamCwdChip && (
                 <button
@@ -486,17 +540,82 @@ export const ParamModal: React.FC<ParamModalProps> = ({
                   上游目录
                 </button>
               )}
-              {allWorkflowInputs.map((inp) => (
+              {allWorkflowInputs.length === 1 && (
                 <button
-                  key={inp.key}
                   type="button"
                   className="input-chip"
-                  title={`插入 {{inputs.${inp.key}}}`}
-                  onClick={() => insertInputToken(field.key, inp.key)}
+                  title={`插入 {{inputs.${allWorkflowInputs[0].key}}}`}
+                  onClick={() => insertInputToken(field.key, allWorkflowInputs[0].key)}
                 >
-                  {inp.label || inp.key}
+                  {allWorkflowInputs[0].label || allWorkflowInputs[0].key}
                 </button>
-              ))}
+              )}
+              {allWorkflowInputs.length >= 2 && (
+                <div
+                  className="input-chip-anchor"
+                  ref={chipPopoverOpen ? chipPopoverRef : undefined}
+                >
+                  <button
+                    type="button"
+                    className={`input-chip${chipPopoverOpen ? ' is-open' : ''}`}
+                    aria-expanded={chipPopoverOpen}
+                    title="插入工作流输入变量"
+                    onClick={(e) => {
+                      if (chipPopoverOpen) {
+                        setOpenChipFieldKey(null);
+                        return;
+                      }
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const right = Math.max(8, window.innerWidth - rect.right);
+                      const spaceBelow = window.innerHeight - rect.bottom;
+                      if (spaceBelow < 220 && rect.top > spaceBelow) {
+                        setChipPopoverPos({
+                          bottom: window.innerHeight - rect.top + 4,
+                          right,
+                        });
+                      } else {
+                        setChipPopoverPos({
+                          top: rect.bottom + 4,
+                          right,
+                        });
+                      }
+                      setOpenChipFieldKey(field.key);
+                    }}
+                  >
+                    变量 ({allWorkflowInputs.length})
+                  </button>
+                  {chipPopoverOpen && chipPopoverPos && (
+                    <div
+                      className="input-chip-popover"
+                      role="menu"
+                      style={{
+                        top: chipPopoverPos.top,
+                        bottom: chipPopoverPos.bottom,
+                        right: chipPopoverPos.right,
+                      }}
+                    >
+                      {allWorkflowInputs.map((inp) => (
+                        <button
+                          key={inp.key}
+                          type="button"
+                          role="menuitem"
+                          className="input-chip-popover-item"
+                          title={`插入 {{inputs.${inp.key}}}`}
+                          onClick={() => {
+                            insertInputToken(field.key, inp.key);
+                            setOpenChipFieldKey(null);
+                          }}
+                        >
+                          <span className="input-chip-popover-label">
+                            {inp.label || inp.key}
+                          </span>
+                          <span className="input-chip-popover-key">{inp.key}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
               {!alreadyUsesInput && (
                 <button
                   type="button"
@@ -598,11 +717,16 @@ export const ParamModal: React.FC<ParamModalProps> = ({
     <div className="modal-backdrop" onMouseDown={onCancel}>
       <div
         className="modal-panel"
+        role="dialog"
+        aria-modal="true"
+        aria-label={tool.manifest.name}
         onMouseDown={(e) => e.stopPropagation()}
         onKeyDown={handlePanelKeyDown}
       >
         <div className="modal-header">
-          <h2 className="modal-title">{tool.manifest.name}</h2>
+          <h2 className="modal-title" title={tool.manifest.name}>
+            {tool.manifest.name}
+          </h2>
           <div className="modal-header-actions">
             {tool.manifest.configure && (
               <button
@@ -614,56 +738,64 @@ export const ParamModal: React.FC<ParamModalProps> = ({
                 <Icon name="settings" />
               </button>
             )}
-            <button type="button" className="node-action-btn" onClick={onCancel}>
+            <button type="button" className="node-action-btn" title="关闭" onClick={onCancel}>
               <Icon name="close" />
             </button>
           </div>
         </div>
 
-        <form onSubmit={handleFormSubmit}>
-          <div className="form-stack">
-            {primaryFields.map((field, idx) =>
-              renderField(
-                field,
-                idx === 0 &&
-                  field.type !== 'select' &&
-                  field.type !== 'multiselect' &&
-                  field.type !== 'boolean'
-              )
-            )}
+        <form className="modal-form" onSubmit={handleFormSubmit}>
+          <div className="modal-body">
+            {(primaryFields.length > 0 || (isStandalone && showStandaloneCwd)) && (
+              <div className="form-stack">
+                {primaryFields.map((field, idx) =>
+                  renderField(
+                    field,
+                    idx === 0 &&
+                      field.type !== 'select' &&
+                      field.type !== 'multiselect' &&
+                      field.type !== 'boolean'
+                  )
+                )}
 
-            {isStandalone && showStandaloneCwd && (
-              <div className="field-group">
-                <div className="field-label-row">
-                  <label className="field-label" htmlFor="field-__standalone_cwd__">
-                    工作目录
-                  </label>
-                </div>
-                <div className="field-row">
-                  <input
-                    id="field-__standalone_cwd__"
-                    type="text"
-                    className="text-input"
-                    value={standaloneCwd}
-                    placeholder="/path/to/workspace"
-                    onChange={(e) => setStandaloneCwd(e.target.value)}
-                    autoFocus={primaryFields.length === 0}
-                  />
-                  <button
-                    type="button"
-                    className="icon-btn"
-                    onClick={() => void handlePickStandaloneCwd()}
-                    disabled={pickingKey === '__standalone_cwd__'}
-                  >
-                    <Icon name="folder" />
-                    <span>选择</span>
-                  </button>
-                </div>
+                {isStandalone && showStandaloneCwd && (
+                  <div className="field-group">
+                    <div className="field-label-row">
+                      <label className="field-label" htmlFor="field-__standalone_cwd__">
+                        工作目录
+                      </label>
+                    </div>
+                    <div className="field-row">
+                      <input
+                        id="field-__standalone_cwd__"
+                        type="text"
+                        className="text-input"
+                        value={standaloneCwd}
+                        placeholder="/path/to/workspace"
+                        onChange={(e) => setStandaloneCwd(e.target.value)}
+                        autoFocus={primaryFields.length === 0}
+                      />
+                      <button
+                        type="button"
+                        className="icon-btn"
+                        onClick={() => void handlePickStandaloneCwd()}
+                        disabled={pickingKey === '__standalone_cwd__'}
+                      >
+                        <Icon name="folder" />
+                        <span>选择</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
             {!isStandalone && !isQuickRun && (
-              <>
+              <div
+                className={
+                  primaryFields.length > 0 ? 'modal-section' : 'form-stack'
+                }
+              >
                 <div className="toggle-row policy-row">
                   <span className="toggle-label">执行方式</span>
                   <div className="segmented-control" role="radiogroup" aria-label="执行方式">
@@ -711,55 +843,55 @@ export const ParamModal: React.FC<ParamModalProps> = ({
                     <span className="toggle-track" aria-hidden="true" />
                   </span>
                 </label>
-              </>
+              </div>
             )}
-          </div>
 
-          <div className="modal-disclosure-bar">
-            {advancedFields.length > 0 && (
+            <div className="modal-disclosure-bar">
+              {advancedFields.length > 0 && (
+                <button
+                  type="button"
+                  className={`disclosure-btn ${advancedOpen ? 'is-open' : ''}`}
+                  aria-expanded={advancedOpen}
+                  onClick={() => setAdvancedOpen((prev) => !prev)}
+                >
+                  <span className={`disclosure-chevron ${advancedOpen ? 'is-open' : ''}`}>
+                    <Icon name="chevron-right" />
+                  </span>
+                  <span>高级选项</span>
+                  {!advancedOpen && modifiedAdvancedCount > 0 && (
+                    <span className="disclosure-dot" aria-hidden="true" />
+                  )}
+                </button>
+              )}
+
               <button
                 type="button"
-                className={`disclosure-btn ${advancedOpen ? 'is-open' : ''}`}
-                aria-expanded={advancedOpen}
-                onClick={() => setAdvancedOpen((prev) => !prev)}
+                className={`disclosure-btn ${commandOpen ? 'is-open' : ''}`}
+                aria-expanded={commandOpen}
+                onClick={() => setCommandOpen((prev) => !prev)}
               >
-                <span className={`disclosure-chevron ${advancedOpen ? 'is-open' : ''}`}>
+                <span className={`disclosure-chevron ${commandOpen ? 'is-open' : ''}`}>
                   <Icon name="chevron-right" />
                 </span>
-                <span>高级选项</span>
-                {!advancedOpen && modifiedAdvancedCount > 0 && (
-                  <span className="disclosure-dot" aria-hidden="true" />
-                )}
+                <span>命令</span>
               </button>
+            </div>
+
+            {advancedOpen && advancedFields.length > 0 && (
+              <div className="form-stack modal-advanced-stack">
+                {advancedFields.map((field) => renderField(field, false))}
+              </div>
             )}
 
-            <button
-              type="button"
-              className={`disclosure-btn ${commandOpen ? 'is-open' : ''}`}
-              aria-expanded={commandOpen}
-              onClick={() => setCommandOpen((prev) => !prev)}
-            >
-              <span className={`disclosure-chevron ${commandOpen ? 'is-open' : ''}`}>
-                <Icon name="chevron-right" />
-              </span>
-              <span>命令</span>
-            </button>
+            {commandOpen && (
+              <div className="command-preview">
+                <div className="command-preview-meta">{previewMeta}</div>
+                <div className="command-preview-code">$ {commandPreview}</div>
+              </div>
+            )}
           </div>
 
-          {advancedOpen && advancedFields.length > 0 && (
-            <div className="form-stack modal-advanced-stack">
-              {advancedFields.map((field) => renderField(field, false))}
-            </div>
-          )}
-
-          {commandOpen && (
-            <div className="command-preview">
-              <div className="command-preview-meta">{previewMeta}</div>
-              <div className="command-preview-code">$ {commandPreview}</div>
-            </div>
-          )}
-
-          {error && <p className="error-text">{error}</p>}
+          {error && <p className="modal-error">{error}</p>}
 
           <div className="modal-footer">
             <button type="button" className="icon-btn" onClick={onCancel}>

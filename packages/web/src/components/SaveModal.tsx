@@ -71,64 +71,81 @@ export const SaveModal: React.FC<SaveModalProps> = ({
 
   return (
     <div className="modal-backdrop" onMouseDown={onClose}>
-      <div className="modal-panel" onMouseDown={(e) => e.stopPropagation()}>
+      <div
+        className="modal-panel modal-panel--narrow"
+        role="dialog"
+        aria-modal="true"
+        aria-label="保存"
+        onMouseDown={(e) => e.stopPropagation()}
+      >
         <div className="modal-header">
           <h2 className="modal-title">保存</h2>
-          <button type="button" className="node-action-btn" onClick={onClose}>
+          <button type="button" className="node-action-btn" title="关闭" onClick={onClose}>
             <Icon name="close" />
           </button>
         </div>
 
-        <div className="segment-group" role="tablist">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'workflow'}
-            className={`segment-btn ${mode === 'workflow' ? 'is-active' : ''}`}
-            onClick={() => setMode('workflow')}
-          >
-            工作流
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={mode === 'template'}
-            className={`segment-btn ${mode === 'template' ? 'is-active' : ''}`}
-            onClick={() => setMode('template')}
-          >
-            模板
-          </button>
-        </div>
+        <form onSubmit={handlePrimarySubmit} className="modal-form">
+          <div className="modal-body">
+            <div className="segment-group" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'workflow'}
+                className={`segment-btn ${mode === 'workflow' ? 'is-active' : ''}`}
+                onClick={() => setMode('workflow')}
+              >
+                工作流
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'template'}
+                className={`segment-btn ${mode === 'template' ? 'is-active' : ''}`}
+                onClick={() => setMode('template')}
+              >
+                模板
+              </button>
+            </div>
 
-        <form onSubmit={handlePrimarySubmit} className="form-stack">
-          <div className="field-group">
-            <label className="field-label" htmlFor="save-target-name">
-              名称
-            </label>
-            <input
-              id="save-target-name"
-              type="text"
-              className="text-input"
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              autoFocus
-            />
+            <div className="form-stack">
+              <div className="field-group">
+                <label className="field-label" htmlFor="save-target-name">
+                  名称
+                </label>
+                <input
+                  id="save-target-name"
+                  type="text"
+                  className="text-input"
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  autoFocus
+                />
+              </div>
+
+              {mode === 'template' && (
+                <label className="toggle-row">
+                  <span className="toggle-label">清空节点参数</span>
+                  <span className="toggle-control">
+                    <input
+                      type="checkbox"
+                      className="toggle-input"
+                      checked={clearParams}
+                      onChange={(e) => setClearParams(e.target.checked)}
+                    />
+                    <span className="toggle-track" aria-hidden="true" />
+                  </span>
+                </label>
+              )}
+            </div>
           </div>
 
-          {mode === 'template' && (
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={clearParams}
-                onChange={(e) => setClearParams(e.target.checked)}
-              />
-              <span>清空节点参数</span>
-            </label>
-          )}
-
-          {error && <p className="error-text">{error}</p>}
+          {error && <p className="modal-error">{error}</p>}
 
           <div className="modal-footer">
+            <button type="button" className="icon-btn" onClick={onClose}>
+              取消
+            </button>
             {mode === 'workflow' && !isRunMode && (
               <button
                 type="button"

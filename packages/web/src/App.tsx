@@ -6112,86 +6112,97 @@ const WorkspaceCanvas: React.FC = () => {
 
       {showNewWorkflowModal && (
         <div className="modal-backdrop" onMouseDown={() => setShowNewWorkflowModal(false)}>
-          <div className="modal-panel" onMouseDown={(e) => e.stopPropagation()}>
+          <div
+            className="modal-panel modal-panel--narrow"
+            role="dialog"
+            aria-modal="true"
+            aria-label="新建工作流"
+            onMouseDown={(e) => e.stopPropagation()}
+          >
             <div className="modal-header">
               <h2 className="modal-title">新建工作流</h2>
               <button
                 type="button"
                 className="node-action-btn"
+                title="关闭"
                 onClick={() => setShowNewWorkflowModal(false)}
               >
                 <Icon name="close" />
               </button>
             </div>
-            <form onSubmit={handleCreateWorkflow} className="form-stack">
-              <div className="field-group">
-                <label className="field-label" htmlFor="new-workflow-name">
-                  名称
-                </label>
-                <input
-                  id="new-workflow-name"
-                  type="text"
-                  className="text-input"
-                  value={newWorkflowName}
-                  onChange={(e) => setNewWorkflowName(e.target.value)}
-                  autoFocus
-                />
-              </div>
+            <form onSubmit={handleCreateWorkflow} className="modal-form">
+              <div className="modal-body">
+                <div className="form-stack">
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="new-workflow-name">
+                      名称
+                    </label>
+                    <input
+                      id="new-workflow-name"
+                      type="text"
+                      className="text-input"
+                      value={newWorkflowName}
+                      onChange={(e) => setNewWorkflowName(e.target.value)}
+                      autoFocus
+                    />
+                  </div>
 
-              {templates.length > 0 && (
-                <div className="field-group">
-                  <span className="field-label">模板</span>
-                  <div className="template-list">
-                    <div
-                      className={`template-item ${selectedTemplateId === '' ? 'is-selected' : ''}`}
-                      onClick={() => setSelectedTemplateId('')}
-                    >
-                      <span className="template-item-main">
-                        <Icon
-                          name="hierarchy"
-                          color={selectedTemplateId === '' ? '#0071E3' : '#181818'}
-                        />
-                        <span>空白</span>
-                      </span>
-                    </div>
-
-                    {templates.map((tpl) => {
-                      const active = selectedTemplateId === tpl.id;
-                      return (
+                  {templates.length > 0 && (
+                    <div className="field-group">
+                      <span className="field-label">模板</span>
+                      <div className="template-list">
                         <div
-                          key={tpl.id}
-                          className={`template-item ${active ? 'is-selected' : ''}`}
-                          onClick={() => {
-                            setSelectedTemplateId(tpl.id);
-                            if (!newWorkflowName.trim()) {
-                              setNewWorkflowName(tpl.name);
-                            }
-                          }}
+                          className={`template-item ${selectedTemplateId === '' ? 'is-selected' : ''}`}
+                          onClick={() => setSelectedTemplateId('')}
                         >
                           <span className="template-item-main">
                             <Icon
-                              name="layout"
-                              color={active ? '#0071E3' : '#181818'}
+                              name="hierarchy"
+                              color={selectedTemplateId === '' ? '#0071E3' : '#181818'}
                             />
-                            <span>{tpl.name}</span>
+                            <span>空白</span>
                           </span>
-                          <button
-                            type="button"
-                            className="node-action-btn danger"
-                            title="删除模板"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              void handleDeleteTemplate(tpl.id);
-                            }}
-                          >
-                            <Icon name="trash" />
-                          </button>
                         </div>
-                      );
-                    })}
-                  </div>
+
+                        {templates.map((tpl) => {
+                          const active = selectedTemplateId === tpl.id;
+                          return (
+                            <div
+                              key={tpl.id}
+                              className={`template-item ${active ? 'is-selected' : ''}`}
+                              onClick={() => {
+                                setSelectedTemplateId(tpl.id);
+                                if (!newWorkflowName.trim()) {
+                                  setNewWorkflowName(tpl.name);
+                                }
+                              }}
+                            >
+                              <span className="template-item-main">
+                                <Icon
+                                  name="layout"
+                                  color={active ? '#0071E3' : '#181818'}
+                                />
+                                <span>{tpl.name}</span>
+                              </span>
+                              <button
+                                type="button"
+                                className="node-action-btn danger"
+                                title="删除模板"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void handleDeleteTemplate(tpl.id);
+                                }}
+                              >
+                                <Icon name="trash" />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
                 </div>
-              )}
+              </div>
 
               <div className="modal-footer">
                 <button
@@ -6235,6 +6246,7 @@ const WorkspaceCanvas: React.FC = () => {
               <button
                 type="button"
                 className="node-action-btn"
+                title="关闭"
                 disabled={renamingWorkflowBusy}
                 onClick={() => setRenamingWorkflow(null)}
               >
@@ -6242,26 +6254,30 @@ const WorkspaceCanvas: React.FC = () => {
               </button>
             </div>
 
-            <form onSubmit={(e) => void handleConfirmRenameWorkflow(e)} className="form-stack">
-              <div className="field-group">
-                <label className="field-label" htmlFor="rename-workflow-name">
-                  名称
-                </label>
-                <input
-                  ref={renameWorkflowInputRef}
-                  id="rename-workflow-name"
-                  type="text"
-                  className="text-input"
-                  value={renameWorkflowValue}
-                  disabled={renamingWorkflowBusy}
-                  onChange={(e) => {
-                    setRenameWorkflowValue(e.target.value);
-                    if (renameWorkflowError) setRenameWorkflowError(null);
-                  }}
-                />
+            <form onSubmit={(e) => void handleConfirmRenameWorkflow(e)} className="modal-form">
+              <div className="modal-body">
+                <div className="form-stack">
+                  <div className="field-group">
+                    <label className="field-label" htmlFor="rename-workflow-name">
+                      名称
+                    </label>
+                    <input
+                      ref={renameWorkflowInputRef}
+                      id="rename-workflow-name"
+                      type="text"
+                      className="text-input"
+                      value={renameWorkflowValue}
+                      disabled={renamingWorkflowBusy}
+                      onChange={(e) => {
+                        setRenameWorkflowValue(e.target.value);
+                        if (renameWorkflowError) setRenameWorkflowError(null);
+                      }}
+                    />
+                  </div>
+                </div>
               </div>
 
-              {renameWorkflowError && <p className="error-text">{renameWorkflowError}</p>}
+              {renameWorkflowError && <p className="modal-error">{renameWorkflowError}</p>}
 
               <div className="modal-footer">
                 <button
@@ -6306,6 +6322,7 @@ const WorkspaceCanvas: React.FC = () => {
               <button
                 type="button"
                 className="node-action-btn"
+                title="关闭"
                 disabled={deletingWorkflowBusy}
                 onClick={() => setDeletingWorkflow(null)}
               >
@@ -6313,9 +6330,11 @@ const WorkspaceCanvas: React.FC = () => {
               </button>
             </div>
 
-            <p className="confirm-target">{deletingWorkflow.name}</p>
+            <div className="modal-body">
+              <p className="confirm-target">{deletingWorkflow.name}</p>
+            </div>
 
-            {deleteWorkflowError && <p className="error-text">{deleteWorkflowError}</p>}
+            {deleteWorkflowError && <p className="modal-error">{deleteWorkflowError}</p>}
 
             <div className="modal-footer">
               <button

@@ -1385,9 +1385,9 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
   return (
     <form
       onSubmit={handleSubmit}
-      className={embedded ? 'settings-form' : undefined}
+      className={embedded ? 'settings-form' : 'modal-form'}
     >
-      <div className={embedded ? 'settings-form-scroll' : undefined}>
+      <div className={embedded ? 'settings-form-scroll' : 'modal-body'}>
         {embedded ? <div className="settings-page-container">{formBody}</div> : formBody}
       </div>
 

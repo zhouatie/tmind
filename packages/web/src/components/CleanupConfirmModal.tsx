@@ -75,16 +75,18 @@ export const CleanupConfirmModal: React.FC<CleanupConfirmModalProps> = ({
           </button>
         </div>
 
-        <div className="cleanup-confirm-list">
-          {items.map((item) => (
-            <div key={item.key} className="cleanup-confirm-item">
-              <div className="cleanup-confirm-name">{item.name}</div>
-              <div className="cleanup-confirm-reason">{item.detail}</div>
-            </div>
-          ))}
+        <div className="modal-body">
+          <div className="cleanup-confirm-list">
+            {items.map((item) => (
+              <div key={item.key} className="cleanup-confirm-item">
+                <div className="cleanup-confirm-name">{item.name}</div>
+                <div className="cleanup-confirm-reason">{item.detail}</div>
+              </div>
+            ))}
+          </div>
         </div>
 
-        {error && <p className="error-text">{error}</p>}
+        {error && <p className="modal-error">{error}</p>}
 
         <div className="modal-footer">
           <button

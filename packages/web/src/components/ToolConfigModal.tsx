@@ -31,11 +31,14 @@ export const ToolConfigModal: React.FC<ToolConfigModalProps> = ({
     <div className="modal-backdrop" onMouseDown={onCancel}>
       <div
         className={`modal-panel ${hasTable ? 'modal-panel--wide' : ''}`}
+        role="dialog"
+        aria-modal="true"
+        aria-label={configure?.title || tool.manifest.name}
         onMouseDown={(e) => e.stopPropagation()}
       >
         <div className="modal-header">
           <h2 className="modal-title">{configure?.title || tool.manifest.name}</h2>
-          <button type="button" className="node-action-btn" onClick={onCancel}>
+          <button type="button" className="node-action-btn" title="关闭" onClick={onCancel}>
             <Icon name="close" />
           </button>
         </div>

@@ -45,6 +45,10 @@ export function parseLeasedDevicesJson(raw) {
         accountId: String(d.accountId || '').trim(),
         accountLabel: String(d.accountLabel || '').trim(),
         accountEnvNotes: String(d.accountEnvNotes || '').trim(),
+        accountPolicy: String(d.accountPolicy || '').trim().toLowerCase(),
+        appTarget: String(d.appTarget || d.bundleId || '').trim(),
+        deviceEnvNotes: String(d.deviceEnvNotes || '').trim(),
+        precheckStatus: String(d.precheckStatus || '').trim().toLowerCase(),
       };
     })
     .filter((d) => d.deviceId);
@@ -153,6 +157,54 @@ export async function releaseDevicePoolLease(leaseId, { execCmd, env }) {
   }
 }
 
+export async function releaseExternalDeviceSessions(
+  deviceKeys,
+  { execCmd, env, stderrWrite } = {}
+) {
+  const uniqueKeys = Array.from(
+    new Set((deviceKeys || []).map((k) => String(k || '').trim()).filter(Boolean))
+  );
+  if (uniqueKeys.length === 0 || typeof execCmd !== 'function') return [];
+
+  const results = await Promise.allSettled(
+    uniqueKeys.map(async (key) => {
+      const res = await execCmd(
+        'device-pool',
+        ['force-release', '--device', key, '--external-only'],
+        {
+          env,
+          timeoutMs: 12_000,
+          forwardStderr: false,
+        }
+      );
+      if (res.code === 127) {
+        return { key, ok: true, released: false, skipped: true };
+      }
+      const parsed = parseJsonSafe(res.stdout);
+      const ext = parsed?.externalRelease || null;
+      if (ext?.released && typeof stderrWrite === 'function') {
+        stderrWrite(
+          `[t3-autotest] 已自动释放设备外部会话占用：${key}${
+            ext.session ? ` (${ext.session})` : ''
+          }\n`
+        );
+      }
+      return {
+        key,
+        ok: Boolean(res.code === 0 && parsed?.ok),
+        released: Boolean(ext?.released),
+        session: ext?.session || '',
+      };
+    })
+  );
+
+  return results.map((r, idx) =>
+    r.status === 'fulfilled'
+      ? r.value
+      : { key: uniqueKeys[idx], ok: false, released: false }
+  );
+}
+
 function getCaseNodeStatus(filePath, activeCase, fsImpl) {
   if (!filePath || !activeCase?.id) return '';
   const doc = readTreeFile(filePath, fsImpl);
@@ -193,6 +245,37 @@ export function inferCasePlatform(caseItem) {
   return '';
 }
 
+const ENV_OR_LOGIN_BLOCKER_RE =
+  /登录|账号|验证码|滑块|拼图|短信验证|安全验证|风控|原设备|门禁|人机|桥连接|bridge|captcha|sms|mfa|2fa|login|auth.*block|account.*block|device.*unavailable/i;
+
+function isPreconditionBlocker(reply, treeError = '') {
+  const combined = `${String(treeError || '')}\n${String(reply || '')}`;
+  return ENV_OR_LOGIN_BLOCKER_RE.test(combined);
+}
+
+function getCaseNodeError(treeFile, activeCase, fsImpl) {
+  if (!treeFile || !activeCase) return '';
+  try {
+    const doc = readTreeFile(treeFile, fsImpl);
+    if (!doc?.root) return '';
+    const errors = [];
+    const visit = (node) => {
+      if (!node || typeof node !== 'object') return;
+      if (node.id === activeCase.id || (activeCase.leafIds || []).includes(node.id)) {
+        if (node.error) errors.push(String(node.error));
+        if (node.status === 'blocked' && node.note) errors.push(String(node.note));
+      }
+      if (Array.isArray(node.children)) {
+        for (const child of node.children) visit(child);
+      }
+    };
+    visit(doc.root);
+    return errors.join(' ; ');
+  } catch {
+    return '';
+  }
+}
+
 export async function runParallelCasePool({
   slots,
   cases,
@@ -203,14 +286,22 @@ export async function runParallelCasePool({
   profile,
   model,
   timeoutMs,
+  caseTimeoutMs = 0,
   activeTreeFile,
   retryFlaky = true,
   finalizeCloseDevice = true,
   knowledgeEnabled = true,
+  onReleaseDevice = null,
   onWorkersUpdated,
   stderrWrite,
   fsImpl,
 }) {
+  const effectiveCaseTimeoutMs =
+    Number(caseTimeoutMs) > 0 && Number(timeoutMs) > 0
+      ? Math.min(Number(timeoutMs), Number(caseTimeoutMs))
+      : Number(caseTimeoutMs) > 0
+        ? Number(caseTimeoutMs)
+        : timeoutMs;
   // LPT scheduling: longest case groups (most leaf steps) first to minimize tail latency
   const queue = cases
     .map((c, originalIndex) => ({
@@ -243,6 +334,8 @@ export async function runParallelCasePool({
     casesPassed: 0,
     casesFailed: 0,
     consecutiveInfraErrors: 0,
+    consecutiveBlocked: 0,
+    inFlightTask: null,
     startedAtMs: Date.now(),
     endedAtMs: 0,
     durationMs: 0,
@@ -311,18 +404,26 @@ export async function runParallelCasePool({
     while (true) {
       const task = claimNextTask(slot.key, workerState.platform);
       if (!task) {
-        // Check if compatible excluded tasks still wait for another worker
+        // Check if compatible excluded tasks wait in queue, OR another worker is still running a retryable task
         const waitingCompatible = queue.some((item) =>
           isPlatformCompatible(item, workerState.platform)
         );
-        if (waitingCompatible) {
-          const anyOtherCompatibleRunning = workerStates.some(
+        const otherCompatibleInFlightRetryable =
+          retryFlaky &&
+          workerStates.some(
             (w) =>
               w.slotKey !== slot.key &&
               w.status === 'running' &&
-              queue.some((item) => isPlatformCompatible(item, w.platform))
+              w.inFlightTask &&
+              w.inFlightTask.attempts < 2 &&
+              isPlatformCompatible(w.inFlightTask, workerState.platform) &&
+              !w.inFlightTask.excludeSlotKeys.has(slot.key)
           );
-          if (anyOtherCompatibleRunning) {
+        if (waitingCompatible || otherCompatibleInFlightRetryable) {
+          const anyOtherRunning = workerStates.some(
+            (w) => w.slotKey !== slot.key && w.status === 'running'
+          );
+          if (anyOtherRunning) {
             await new Promise((r) => setTimeout(r, 50));
             continue;
           }
@@ -331,6 +432,7 @@ export async function runParallelCasePool({
       }
 
       task.attempts += 1;
+      workerState.inFlightTask = task;
       const activeCase = task.caseItem;
       const caseNo = task.originalIndex + 1;
       stderrWrite(
@@ -344,7 +446,11 @@ export async function runParallelCasePool({
           markTreeNode(
             activeTreeFile,
             activeCase.id,
-            { status: 'running', note: `[${workerState.deviceLabel}] 换设备重试中` },
+            {
+              status: 'running',
+              note: `[${workerState.deviceLabel}] 换设备重试中`,
+              cascade: true,
+            },
             fsImpl
           );
         } catch {
@@ -355,6 +461,13 @@ export async function runParallelCasePool({
       let res;
       if (!workerState.t3ThreadId) {
         const workerTitle = `${title} · ${workerState.deviceLabel}`;
+        const slotTarget =
+          slot.appTarget ||
+          (workerState.platform &&
+          workerState.platform !== basePromptCtx.platform &&
+          basePromptCtx.playbook?.defaultTargets?.[workerState.platform]
+            ? basePromptCtx.playbook.defaultTargets[workerState.platform]
+            : basePromptCtx.target);
         const prompt = buildInitialTestPrompt(
           {
             ...basePromptCtx,
@@ -362,7 +475,10 @@ export async function runParallelCasePool({
             hostId: slot.t3HostId || slot.hostId,
             device: slot.deviceId,
             deviceLabel: workerState.deviceLabel,
+            target: slotTarget,
+            deviceEnvNotes: slot.deviceEnvNotes || '',
             accountEnvNotes: slot.accountEnvNotes || '',
+            accountPolicy: slot.accountPolicy || basePromptCtx.accountPolicy || '',
             parallelWorker: true,
             activeCase,
             caseIndex: task.originalIndex,
@@ -378,7 +494,7 @@ export async function runParallelCasePool({
           title: workerTitle,
           profile,
           model,
-          timeoutMs,
+          timeoutMs: effectiveCaseTimeoutMs,
         });
         workerState.t3ThreadId = res.threadId || workerState.t3ThreadId;
         workerState.t3ThreadLink = res.threadLink || workerState.t3ThreadLink;
@@ -400,11 +516,12 @@ export async function runParallelCasePool({
           cwd,
           threadId: workerState.t3ThreadId,
           prompt,
-          timeoutMs,
+          timeoutMs: effectiveCaseTimeoutMs,
         });
         if (res.threadLink) workerState.t3ThreadLink = res.threadLink;
       }
 
+      workerState.inFlightTask = null;
       workerState.casesRun += 1;
       if (res.reply) {
         workerState.lastReply = res.reply;
@@ -419,8 +536,16 @@ export async function runParallelCasePool({
       const treeCaseStatus = activeTreeFile
         ? getCaseNodeStatus(activeTreeFile, activeCase, fsImpl)
         : '';
-      const caseFailed = !res.ok || treeCaseStatus === 'failed' || treeCaseStatus === 'blocked';
-      const isInfraError = !res.ok && !res.reply;
+      const treeCaseError = activeTreeFile
+        ? getCaseNodeError(activeTreeFile, activeCase, fsImpl)
+        : '';
+      const isTimeoutError =
+        !res.ok && /timed out|timeout|超时/i.test(String(res.error || ''));
+      const isBlockedCase = treeCaseStatus === 'blocked';
+      const isEnvBlocked =
+        isBlockedCase && isPreconditionBlocker(res.reply, treeCaseError);
+      const caseFailed = !res.ok || treeCaseStatus === 'failed' || isBlockedCase;
+      const isInfraError = (!res.ok && !res.reply) || isTimeoutError;
 
       if (caseFailed) {
         workerState.casesFailed += 1;
@@ -429,21 +554,47 @@ export async function runParallelCasePool({
         } else {
           workerState.consecutiveInfraErrors = 0;
         }
+        if (isBlockedCase) {
+          workerState.consecutiveBlocked += 1;
+        } else {
+          workerState.consecutiveBlocked = 0;
+        }
 
-        // Cross-slot flaky retry (max 1 retry on a different platform-compatible device)
+        const shouldTripForEnvBlock =
+          isEnvBlocked || workerState.consecutiveBlocked >= 2;
+        const shouldTripForTimeoutOnColdSlot =
+          isTimeoutError &&
+          workerState.casesPassed === 0 &&
+          hasAliveCompatibleSlot(task, slot.key);
+        const shouldTripWorker =
+          workerState.consecutiveInfraErrors >= 2 ||
+          shouldTripForEnvBlock ||
+          shouldTripForTimeoutOnColdSlot;
+
+        // Cross-slot flaky / blocked retry (max 1 retry on a different platform-compatible device)
         if (retryFlaky && task.attempts < 2 && hasAliveCompatibleSlot(task, slot.key)) {
           task.excludeSlotKeys.add(slot.key);
           queue.push(task);
           stderrWrite(
-            `[t3-autotest] ${workerTag} 场景 "${activeCase.title}" 首次失败，已重新入队等待换设备复跑\n`
+            `[t3-autotest] ${workerTag} 场景 "${activeCase.title}" ${
+              isEnvBlocked ? '命中登录/环境前置阻塞' : '首次失败'
+            }，已重新入队等待换设备复跑\n`
           );
         }
 
-        // Circuit breaker: trip worker after 2 consecutive infra failures
-        if (workerState.consecutiveInfraErrors >= 2) {
+        // Circuit breaker: trip worker immediately on login/env blocker, cold-slot timeout, or 2 consecutive infra failures
+        if (shouldTripWorker) {
           workerState.status = 'failed';
+          if (isEnvBlocked && !workerState.lastError) {
+            workerState.lastError = treeCaseError || '登录/环境前置阻塞（已熔断槽位）';
+          }
+          const tripReason = isEnvBlocked
+            ? '命中登录/环境前置阻塞'
+            : shouldTripForTimeoutOnColdSlot
+              ? '首场景执行超时'
+              : '连续基础设施异常';
           stderrWrite(
-            `[t3-autotest] ${workerTag} 连续基础设施异常，已熔断该设备槽位，剩余场景由其他设备接管\n`
+            `[t3-autotest] ${workerTag} ${tripReason}，已熔断该设备槽位，剩余场景由其他设备接管\n`
           );
           emitWorkers();
           break;
@@ -451,35 +602,47 @@ export async function runParallelCasePool({
       } else {
         workerState.casesPassed += 1;
         workerState.consecutiveInfraErrors = 0;
+        workerState.consecutiveBlocked = 0;
       }
 
       emitWorkers();
     }
 
     // Release T3 device session cleanly (shutdown: false keeps simulator warm)
-    if (finalizeCloseDevice && workerState.t3ThreadId && workerState.status !== 'failed') {
-      try {
-        const finalRes = await invokeT3({
-          action: 'send',
-          cwd,
-          threadId: workerState.t3ThreadId,
-          prompt: buildWorkerFinalizePrompt({
-            hostId: slot.t3HostId || slot.hostId,
-            device: slot.deviceId,
-            deviceLabel: workerState.deviceLabel,
-            platform: workerState.platform,
-            knowledgeEnabled,
-          }),
-          timeoutMs: Math.min(timeoutMs || 120_000, 120_000),
-        });
-        if (finalRes?.reply) {
-          collectedReplies.push({ text: finalRes.reply, platform: workerState.platform });
+    try {
+      if (finalizeCloseDevice && workerState.t3ThreadId && workerState.status !== 'failed') {
+        try {
+          const finalRes = await invokeT3({
+            action: 'send',
+            cwd,
+            threadId: workerState.t3ThreadId,
+            prompt: buildWorkerFinalizePrompt({
+              hostId: slot.t3HostId || slot.hostId,
+              device: slot.deviceId,
+              deviceLabel: workerState.deviceLabel,
+              platform: workerState.platform,
+              knowledgeEnabled,
+            }),
+            timeoutMs: Math.min(timeoutMs || 120_000, 120_000),
+          });
+          if (finalRes?.reply) {
+            collectedReplies.push({ text: finalRes.reply, platform: workerState.platform });
+          }
+        } catch {
+          // best-effort LLM finalize; deterministic external claim release runs below
         }
-      } catch {
-        // best-effort finalize
+      }
+    } finally {
+      if (finalizeCloseDevice && typeof onReleaseDevice === 'function' && (slot.key || slot.deviceId)) {
+        try {
+          await onReleaseDevice(slot.key || slot.deviceId);
+        } catch {
+          // ignore deterministic release failure
+        }
       }
     }
 
+    workerState.inFlightTask = null;
     workerState.endedAtMs = Date.now();
     workerState.durationMs = Math.max(0, workerState.endedAtMs - workerState.startedAtMs);
     if (workerState.status === 'running') {

@@ -194,7 +194,13 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
 
   return (
     <div className="modal-backdrop" onMouseDown={onClose}>
-      <div className="modal-panel" onMouseDown={(e) => e.stopPropagation()}>
+      <div
+        className="modal-panel"
+        role="dialog"
+        aria-modal="true"
+        aria-label="CLI 工具"
+        onMouseDown={(e) => e.stopPropagation()}
+      >
         <div className="modal-header">
           <h2 className="modal-title">CLI 工具</h2>
           <div className="modal-header-actions">
@@ -222,72 +228,76 @@ export const ToolsModal: React.FC<ToolsModalProps> = ({
             >
               <Icon name="add" color={installFormVisible ? '#0071E3' : undefined} />
             </button>
-            <button type="button" className="node-action-btn" onClick={onClose}>
+            <button type="button" className="node-action-btn" title="关闭" onClick={onClose}>
               <Icon name="close" />
             </button>
           </div>
         </div>
 
-        {installFormVisible && (
-          <form onSubmit={handleInstallPath} className="field-row tools-install-row">
-            <input
-              ref={installInputRef}
-              type="text"
-              className="text-input"
-              value={installPath}
-              placeholder="插件目录或 JSON 路径"
-              onChange={(e) => setInstallPath(e.target.value)}
-            />
-            <button
-              type="button"
-              className="icon-btn icon-btn-square"
-              onClick={handlePickDir}
-              title="选择目录"
-            >
-              <Icon name="folder" />
-            </button>
-            <button type="submit" className="primary-btn" disabled={busy || !installPath.trim()}>
-              安装
-            </button>
-          </form>
-        )}
+        {(installFormVisible || tools.length > 0) && (
+          <div className="tools-modal-controls">
+            {installFormVisible && (
+              <form onSubmit={handleInstallPath} className="field-row tools-install-row">
+                <input
+                  ref={installInputRef}
+                  type="text"
+                  className="text-input"
+                  value={installPath}
+                  placeholder="插件目录或 JSON 路径"
+                  onChange={(e) => setInstallPath(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="icon-btn icon-btn-square"
+                  onClick={handlePickDir}
+                  title="选择目录"
+                >
+                  <Icon name="folder" />
+                </button>
+                <button type="submit" className="primary-btn" disabled={busy || !installPath.trim()}>
+                  安装
+                </button>
+              </form>
+            )}
 
-        {tools.length > 0 && (
-          <div className="tools-search-bar">
-            <Icon name="search" color="#6A6A6A" />
-            <input
-              ref={searchInputRef}
-              type="text"
-              className="tools-search-input"
-              value={query}
-              placeholder="搜索并运行工具…"
-              aria-label="搜索工具"
-              onChange={(e) => setQuery(e.target.value)}
-              onCompositionStart={() => {
-                composingRef.current = true;
-              }}
-              onCompositionEnd={() => {
-                composingRef.current = false;
-              }}
-              onKeyDown={handleSearchKeyDown}
-            />
-            {query && (
-              <button
-                type="button"
-                className="tools-search-clear"
-                aria-label="清空搜索"
-                onClick={() => {
-                  setQuery('');
-                  searchInputRef.current?.focus();
-                }}
-              >
-                <Icon name="close" color="#6A6A6A" />
-              </button>
+            {tools.length > 0 && (
+              <div className="tools-search-bar">
+                <Icon name="search" color="#6A6A6A" />
+                <input
+                  ref={searchInputRef}
+                  type="text"
+                  className="tools-search-input"
+                  value={query}
+                  placeholder="搜索并运行工具…"
+                  aria-label="搜索工具"
+                  onChange={(e) => setQuery(e.target.value)}
+                  onCompositionStart={() => {
+                    composingRef.current = true;
+                  }}
+                  onCompositionEnd={() => {
+                    composingRef.current = false;
+                  }}
+                  onKeyDown={handleSearchKeyDown}
+                />
+                {query && (
+                  <button
+                    type="button"
+                    className="tools-search-clear"
+                    aria-label="清空搜索"
+                    onClick={() => {
+                      setQuery('');
+                      searchInputRef.current?.focus();
+                    }}
+                  >
+                    <Icon name="close" color="#6A6A6A" />
+                  </button>
+                )}
+              </div>
             )}
           </div>
         )}
 
-        {error && <p className="error-text">{error}</p>}
+        {error && <p className="modal-error">{error}</p>}
 
         {loaded && results.length === 0 && tools.length > 0 ? (
           <div className="tools-empty">无匹配工具</div>

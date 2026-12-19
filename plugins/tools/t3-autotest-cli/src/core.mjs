@@ -63,6 +63,7 @@ import {
   formatSlotLabel,
   parseLeasedDevicesJson,
   releaseDevicePoolLease,
+  releaseExternalDeviceSessions,
   runParallelCasePool,
   splitDeviceSpecs,
 } from './parallel.mjs';
@@ -127,6 +128,7 @@ run 常用选项:
   --ai-profile <profile>          agent-cli 模型档位（默认 coding）
   --ai-model <model>              显式指定 T3 模型
   --timeout-minutes <n>           单次超时分钟数（默认跟随全局配置，60）
+  --case-timeout-minutes <n>      多场景逐条/并行执行时单个场景的超时分钟数（默认 12，0 表示与 --timeout-minutes 一致）
   --pause-for-chat                创建 T3 会话后以退出码 2 暂停等待人工交互
   --auto-open                     创建/启动后在浏览器或 T3 中打开会话链接
   --no-orchestrate-cases          关闭导图多场景自动逐条推进（改为单轮一次性执行）
@@ -156,10 +158,20 @@ export function defaultExecCmd(cmd, args = [], opts = {}) {
       env: opts.env || process.env,
       stdio: ['pipe', 'pipe', 'pipe'],
     });
+    if (opts.activeChildren instanceof Set) {
+      opts.activeChildren.add(child);
+    }
     let stdout = '';
     let stderr = '';
     let timedOut = false;
     let timer = null;
+
+    const cleanupChildTracking = () => {
+      if (timer) clearTimeout(timer);
+      if (opts.activeChildren instanceof Set) {
+        opts.activeChildren.delete(child);
+      }
+    };
 
     if (opts.timeoutMs && opts.timeoutMs > 0) {
       timer = setTimeout(() => {
@@ -184,12 +196,12 @@ export function defaultExecCmd(cmd, args = [], opts = {}) {
     });
 
     child.on('error', (err) => {
-      if (timer) clearTimeout(timer);
+      cleanupChildTracking();
       resolve({ code: 127, stdout, stderr: err.message, timedOut });
     });
 
     child.on('close', (code) => {
-      if (timer) clearTimeout(timer);
+      cleanupChildTracking();
       resolve({
         code: timedOut ? 124 : code ?? 1,
         stdout,
@@ -419,6 +431,7 @@ async function invokeAgentCliT3(
     timeoutMs: timeoutMs > 0 ? timeoutMs + 15_000 : 0,
     forwardStderr: true,
     stderrWrite,
+    activeChildren: deps.activeChildren,
   });
 
   const parsed = parseJsonFromStdout(res.stdout);
@@ -1332,9 +1345,13 @@ async function handleRun(parsed, deps) {
 
   const playbookDefaultTarget =
     playbookSelection.playbook?.defaultTargets?.[platform] || '';
-  const target = pickNonEmptyString(
+  const explicitTarget = pickNonEmptyString(
     parsed.flags.target,
-    platform === 'web' ? h5Url : '',
+    platform === 'web' ? h5Url : ''
+  );
+  let target = pickNonEmptyString(
+    explicitTarget,
+    platform !== 'web' ? upstreamLeasedDevices[0]?.appTarget : '',
     playbookDefaultTarget
   );
 
@@ -1384,6 +1401,15 @@ async function handleRun(parsed, deps) {
       ? timeoutMinutesRaw
       : config.defaultTimeoutMinutes || DEFAULT_CONFIG.defaultTimeoutMinutes;
   const timeoutMs = Math.round(timeoutMinutes * 60 * 1000);
+  const caseTimeoutRaw = parsed.flags['case-timeout-minutes'];
+  const caseTimeoutMinutes =
+    caseTimeoutRaw !== undefined && String(caseTimeoutRaw).trim() !== ''
+      ? Number(caseTimeoutRaw)
+      : 12;
+  const caseTimeoutMs =
+    Number.isFinite(caseTimeoutMinutes) && caseTimeoutMinutes > 0
+      ? Math.min(timeoutMs, Math.round(caseTimeoutMinutes * 60 * 1000))
+      : timeoutMs;
 
   const selectedCases = treeSummary?.found ? treeSummary.cases : [];
   const useOrchestratedTurns =
@@ -1482,6 +1508,9 @@ async function handleRun(parsed, deps) {
   }
 
   const primarySlot = slots[0] || null;
+  if (!explicitTarget && platform !== 'web' && primarySlot?.appTarget) {
+    target = primarySlot.appTarget;
+  }
   const effectiveHostId =
     primarySlot?.t3HostId ||
     (rawDevice.includes('/') ? rawDevice.slice(0, rawDevice.indexOf('/')) : '');
@@ -1515,7 +1544,9 @@ async function handleRun(parsed, deps) {
     hostId: effectiveHostId,
     device,
     deviceLabel: effectiveDeviceLabel,
+    deviceEnvNotes: primarySlot?.deviceEnvNotes || '',
     accountEnvNotes: primarySlot?.accountEnvNotes || '',
+    accountPolicy: primarySlot?.accountPolicy || (accountMode === 'isolated' ? 'strict' : 'reuse-first'),
     target,
     metroPort,
     h5Url,
@@ -1574,6 +1605,30 @@ async function handleRun(parsed, deps) {
     return 0;
   }
 
+  const activeChildren = new Set();
+  const runDeps = { ...deps, activeChildren };
+  const usedDeviceKeys = Array.from(
+    new Set(
+      (slots.length > 0
+        ? slots.map((s) => s.key || s.deviceId)
+        : platform !== 'web' && device
+          ? [device]
+          : []
+      )
+        .map((k) => String(k || '').trim())
+        .filter(Boolean)
+    )
+  );
+  const releasedExternalKeys = new Set();
+
+  const releaseExternalForKeys = async (keys) => {
+    if (!finalizeCloseDevice || pauseForChat || platform === 'web') return;
+    const pending = (keys || []).filter((k) => k && !releasedExternalKeys.has(k));
+    if (pending.length === 0) return;
+    for (const k of pending) releasedExternalKeys.add(k);
+    await releaseExternalDeviceSessions(pending, { execCmd, env, stderrWrite });
+  };
+
   const cleanupOwnedLease = async () => {
     if (!ownedLeaseId) return;
     const toRelease = ownedLeaseId;
@@ -1581,16 +1636,35 @@ async function handleRun(parsed, deps) {
     await releaseDevicePoolLease(toRelease, { execCmd, env });
   };
 
-  const onSignal = () => {
-    void cleanupOwnedLease().finally(() => {
-      process.exit(130);
+  let signalHandling = false;
+  const cleanupResources = async ({ terminateChildren = false, releaseExternal = true } = {}) => {
+    if (terminateChildren) {
+      for (const child of Array.from(activeChildren)) {
+        try {
+          child.kill('SIGTERM');
+        } catch {
+          // ignore
+        }
+      }
+    }
+    if (releaseExternal) {
+      await releaseExternalForKeys(usedDeviceKeys);
+    }
+    await cleanupOwnedLease();
+  };
+
+  const onSignal = (sig) => {
+    if (signalHandling) return;
+    signalHandling = true;
+    stderrWrite(`[t3-autotest] 收到 ${sig} 停止信号，正在回收子进程与设备占用...\n`);
+    void cleanupResources({ terminateChildren: true, releaseExternal: true }).finally(() => {
+      process.exit(sig === 'SIGTERM' ? 143 : 130);
     });
   };
-  if (ownedLeaseId) {
-    process.once('SIGINT', onSignal);
-    process.once('SIGTERM', onSignal);
-  }
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
 
+  let waitingForInput = false;
   try {
     writeTmindContext(
       {
@@ -1616,7 +1690,6 @@ async function handleRun(parsed, deps) {
     let lastReply = '';
     let lastExitCode = 0;
     let lastError = '';
-    let waitingForInput = false;
     let workers = [];
     let externalLinks = [];
     const collectedReplies = [];
@@ -1629,16 +1702,18 @@ async function handleRun(parsed, deps) {
         slots,
         cases: selectedCases,
         basePromptCtx,
-        invokeT3: (req) => invokeAgentCliT3(req, deps),
+        invokeT3: (req) => invokeAgentCliT3(req, runDeps),
         cwd,
         title,
         profile: pickNonEmptyString(parsed.flags['ai-profile']),
         model: pickNonEmptyString(parsed.flags['ai-model']),
         timeoutMs,
+        caseTimeoutMs,
         activeTreeFile,
         retryFlaky,
         finalizeCloseDevice,
         knowledgeEnabled,
+        onReleaseDevice: (deviceKey) => releaseExternalForKeys([deviceKey]),
         stderrWrite,
         fsImpl,
         onWorkersUpdated: (liveWorkers) => {
@@ -1680,11 +1755,11 @@ async function handleRun(parsed, deps) {
           threadId: pickNonEmptyString(parsed.flags.thread),
           profile: pickNonEmptyString(parsed.flags['ai-profile']),
           model: pickNonEmptyString(parsed.flags['ai-model']),
-          timeoutMs,
+          timeoutMs: useOrchestratedTurns ? caseTimeoutMs : timeoutMs,
           pauseForChat,
           autoOpen,
         },
-        deps
+        runDeps
       );
 
       threadId = firstRes.threadId;
@@ -1741,9 +1816,9 @@ async function handleRun(parsed, deps) {
               cwd,
               threadId,
               prompt: contPrompt,
-              timeoutMs,
+              timeoutMs: caseTimeoutMs,
             },
-            deps
+            runDeps
           );
           if (stepRes.threadLink) threadLink = stepRes.threadLink;
           if (stepRes.reply) {
@@ -1777,7 +1852,7 @@ async function handleRun(parsed, deps) {
               }),
               timeoutMs,
             },
-            deps
+            runDeps
           );
           if (finalRes.threadLink) threadLink = finalRes.threadLink;
           if (finalRes.reply) {
@@ -1880,7 +1955,9 @@ async function handleRun(parsed, deps) {
   } finally {
     process.removeListener('SIGINT', onSignal);
     process.removeListener('SIGTERM', onSignal);
-    await cleanupOwnedLease();
+    if (!signalHandling) {
+      await cleanupResources({ releaseExternal: !waitingForInput });
+    }
   }
 }
 

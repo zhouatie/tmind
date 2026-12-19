@@ -185,6 +185,8 @@ export function parseExternalDeviceClaimsJson(rawOutput) {
     if (!deviceId) continue;
     const session = String(claim.owner?.session || '').trim();
     const workspace = String(claim.owner?.workspace || '').trim();
+    const stateDir = String(claim.owner?.stateDir || '').trim();
+    const startTime = String(claim.owner?.startTime || '').trim();
     const wsName = workspace ? workspace.split('/').filter(Boolean).pop() || '' : '';
     const ownerLabel = session
       ? `外部会话 ${session}${wsName ? ` (${wsName})` : ''}`
@@ -192,6 +194,8 @@ export function parseExternalDeviceClaimsJson(rawOutput) {
     claimsByDeviceId.set(deviceId, {
       session,
       workspace,
+      stateDir,
+      startTime,
       pid: claim.owner?.pid || null,
       ownerLabel,
     });
@@ -205,6 +209,8 @@ export function parseExternalDeviceClaimsJson(rawOutput) {
     if (!deviceId || claimsByDeviceId.has(deviceId)) continue;
     const session = String(dev.owner?.session || '').trim();
     const workspace = String(dev.owner?.workspace || '').trim();
+    const stateDir = String(dev.owner?.stateDir || '').trim();
+    const startTime = String(dev.owner?.startTime || '').trim();
     const wsName = workspace ? workspace.split('/').filter(Boolean).pop() || '' : '';
     const ownerLabel = session
       ? `外部会话 ${session}${wsName ? ` (${wsName})` : ''}`
@@ -212,6 +218,8 @@ export function parseExternalDeviceClaimsJson(rawOutput) {
     claimsByDeviceId.set(deviceId, {
       session,
       workspace,
+      stateDir,
+      startTime,
       pid: dev.owner?.pid || null,
       ownerLabel,
     });
@@ -245,6 +253,10 @@ function mergeHostDevices(
             externalBusy: true,
             externalSession: ext.session,
             externalOwnerLabel: ext.ownerLabel,
+            externalStateDir: ext.stateDir || '',
+            externalPid: ext.pid || null,
+            externalWorkspace: ext.workspace || '',
+            externalStartTime: ext.startTime || '',
           }
         : {}),
     });
@@ -481,4 +493,216 @@ export async function discoverAllDevices(
   }
 
   return { hosts, devices };
+}
+
+function shellQuote(val) {
+  return `'${String(val ?? '').replace(/'/g, "'\\''")}'`;
+}
+
+function buildAgentDeviceResolverSnippet({ stateDir = '', pid = null } = {}) {
+  const pidNum = Number.isInteger(Number(pid)) && Number(pid) > 1 ? Number(pid) : 0;
+  const preferT3 = String(stateDir || '').includes('/.t3/device/');
+  return [
+    EXTRA_PATH_PREFIX,
+    'AD_NODE=""; AD_BIN=""; AD_MODE=""',
+    pidNum > 0
+      ? `PS_LINE=$(ps -o args= -p ${pidNum} 2>/dev/null || true); case "$PS_LINE" in *agent-device*) AD_DAEMON_NODE=$(printf "%s" "$PS_LINE" | awk '{print $1}'); AD_PKG_ROOT=$(printf "%s" "$PS_LINE" | sed -n 's|.* \\([^ ]*/agent-device\\)/dist/.*|\\1|p'); if [ -n "$AD_PKG_ROOT" ] && [ -f "$AD_PKG_ROOT/bin/agent-device.mjs" ]; then AD_NODE="$AD_DAEMON_NODE"; AD_BIN="$AD_PKG_ROOT/bin/agent-device.mjs"; AD_MODE="node"; fi ;; esac`
+      : 'true',
+    preferT3
+      ? 'if [ -z "$AD_MODE" ]; then for f in $(ls -1dt "$HOME"/.t3/device/tools/agent-device@*/node_modules/agent-device/bin/agent-device.mjs 2>/dev/null || true); do if [ -f "$f" ]; then AD_NODE=$(command -v node || echo /opt/homebrew/bin/node); AD_BIN="$f"; AD_MODE="node"; break; fi; done; fi'
+      : 'true',
+    'if [ -z "$AD_MODE" ] && command -v agent-device >/dev/null 2>&1; then AD_MODE="agent-device"; fi',
+    'if [ -z "$AD_MODE" ] && command -v raven >/dev/null 2>&1; then AD_MODE="raven"; fi',
+    'run_ad() { if [ "$AD_MODE" = "node" ]; then "$AD_NODE" "$AD_BIN" "$@"; elif [ "$AD_MODE" = "agent-device" ]; then agent-device "$@"; elif [ "$AD_MODE" = "raven" ]; then raven device "$@"; else return 127; fi; }',
+  ].join('\n');
+}
+
+export function buildExternalReleaseScript({
+  deviceId = '',
+  session = '',
+  stateDir = '',
+  pid = null,
+  allowRestartDaemon = false,
+} = {}) {
+  const pidNum = Number.isInteger(Number(pid)) && Number(pid) > 1 ? Number(pid) : 0;
+  const closeArgs = [];
+  if (stateDir) closeArgs.push('--state-dir', shellQuote(stateDir));
+  if (session) closeArgs.push('--session', shellQuote(session));
+  const lines = [
+    buildAgentDeviceResolverSnippet({ stateDir, pid: pidNum }),
+    'printf "___CLOSE___\\n"',
+    session
+      ? `(run_ad close ${closeArgs.join(' ')} --json 2>&1 || true)`
+      : 'printf "{\\"skipped\\":true}\\n"',
+    'printf "\\n___STALE___\\n"',
+    '(run_ad device release --stale --json 2>&1 || true)',
+    'printf "\\n___STATUS_BEFORE_RESTART___\\n"',
+    '(run_ad device status --json 2>/dev/null || true)',
+  ];
+
+  if (allowRestartDaemon && pidNum > 0) {
+    lines.push(
+      'printf "\\n___RESTART___\\n"',
+      `STATUS_TMP=$(run_ad device status --json 2>/dev/null || true); if printf "%s" "$STATUS_TMP" | grep -Fq -- ${shellQuote(deviceId)}; then PS_CHECK=$(ps -o args= -p ${pidNum} 2>/dev/null || true); case "$PS_CHECK" in *agent-device*daemon*) kill -TERM ${pidNum} 2>/dev/null || true; sleep 1; printf "restarted-daemon\\n"; run_ad device release --stale --json 2>&1 || true ;; *) printf "skip-non-daemon-pid\\n" ;; esac; fi`
+    );
+  }
+
+  lines.push(
+    'printf "\\n___STATUS___\\n"',
+    '(run_ad device status --json 2>/dev/null || true)',
+    'printf "\\n___END___\\n"'
+  );
+  return lines.join('\n');
+}
+
+function extractMarkedSection(text, startMarker, endMarkers) {
+  const startIdx = text.indexOf(startMarker);
+  if (startIdx < 0) return '';
+  const from = startIdx + startMarker.length;
+  const markers = Array.isArray(endMarkers) ? endMarkers : endMarkers ? [endMarkers] : [];
+  let endIdx = text.length;
+  for (const marker of markers) {
+    const idx = text.indexOf(marker, from);
+    if (idx >= 0 && idx < endIdx) endIdx = idx;
+  }
+  return text.slice(from, endIdx).trim();
+}
+
+export async function releaseExternalDeviceClaim(
+  host,
+  claim,
+  { execCmd, sshTimeoutSec = 5, allowRestartDaemon = false } = {}
+) {
+  if (!host || !claim?.deviceId) {
+    return { ok: false, released: false, error: '缺少宿主机或设备外部占用信息' };
+  }
+  const script = buildExternalReleaseScript({
+    deviceId: claim.deviceId,
+    session: claim.session || '',
+    stateDir: claim.stateDir || '',
+    pid: claim.pid || null,
+    allowRestartDaemon,
+  });
+
+  const isRemote = host.kind === 'ssh' && Boolean(host.sshTarget);
+  const timeoutMs = (Math.max(5, Number(sshTimeoutSec) || 5) + 12) * 1000;
+  const res = isRemote
+    ? await execCmd(
+        'ssh',
+        [
+          '-o',
+          'BatchMode=yes',
+          '-o',
+          `ConnectTimeout=${Math.max(2, Number(sshTimeoutSec) || 5)}`,
+          '-o',
+          'StrictHostKeyChecking=accept-new',
+          host.sshTarget,
+          `sh -lc ${shellQuote(script)}`,
+        ],
+        { timeoutMs }
+      )
+    : await execCmd('sh', ['-lc', script], { env: buildLocalEnvWithSdk(process.env), timeoutMs });
+
+  const out = String(res.stdout || '');
+  const closeRaw = extractMarkedSection(out, '___CLOSE___', '___STALE___');
+  const staleRaw = extractMarkedSection(out, '___STALE___', '___STATUS_BEFORE_RESTART___');
+  const restartRaw = extractMarkedSection(out, '___RESTART___', '___STATUS___');
+  const statusRaw = extractMarkedSection(out, '___STATUS___', '___END___');
+
+  const remainingClaims = parseExternalDeviceClaimsJson(statusRaw);
+  const stillClaimed = remainingClaims.has(claim.deviceId);
+  const method = !stillClaimed
+    ? restartRaw.includes('restarted-daemon')
+      ? 'restart-daemon+release-stale'
+      : claim.session
+        ? 'session-close'
+        : 'release-stale'
+    : 'failed';
+
+  return {
+    ok: !stillClaimed,
+    released: !stillClaimed,
+    stillClaimed,
+    method,
+    hostId: host.id,
+    deviceId: claim.deviceId,
+    session: claim.session || '',
+    stateDir: claim.stateDir || '',
+    pid: claim.pid || null,
+    ...(stillClaimed
+      ? {
+          error:
+            '外部 agent-device 占用未能通过 session close 释放' +
+            (allowRestartDaemon
+              ? '（已尝试重启 daemon）'
+              : '（若为孤儿 claim，可追加 --restart-daemon 重试）'),
+          closeOutput: closeRaw.slice(0, 300),
+          staleOutput: staleRaw.slice(0, 300),
+        }
+      : {}),
+  };
+}
+
+export async function gcStaleExternalClaims(
+  config,
+  { hostId = '', execCmd, sshTimeoutSec = 5 } = {}
+) {
+  const enabledHosts = (config.hosts || []).filter((h) => {
+    if (!h || h.enabled === false) return false;
+    if (hostId && h.id !== hostId) return false;
+    return true;
+  });
+
+  const script = [
+    buildAgentDeviceResolverSnippet({ stateDir: '/.t3/device/' }),
+    '(run_ad device release --stale --json 2>&1 || true)',
+  ].join('\n');
+
+  const results = await Promise.all(
+    enabledHosts.map(async (host) => {
+      const isRemote = host.kind === 'ssh' && Boolean(host.sshTarget);
+      const timeoutMs = (Math.max(4, Number(sshTimeoutSec) || 5) + 8) * 1000;
+      try {
+        const res = isRemote
+          ? await execCmd(
+              'ssh',
+              [
+                '-o',
+                'BatchMode=yes',
+                '-o',
+                `ConnectTimeout=${Math.max(2, Number(sshTimeoutSec) || 5)}`,
+                '-o',
+                'StrictHostKeyChecking=accept-new',
+                host.sshTarget,
+                `sh -lc ${shellQuote(script)}`,
+              ],
+              { timeoutMs }
+            )
+          : await execCmd('sh', ['-lc', script], { env: buildLocalEnvWithSdk(process.env), timeoutMs });
+        let released = [];
+        try {
+          const txt = String(res.stdout || '');
+          const start = txt.indexOf('{');
+          const end = txt.lastIndexOf('}');
+          if (start >= 0 && end > start) {
+            const parsed = JSON.parse(txt.slice(start, end + 1));
+            released = Array.isArray(parsed?.data?.released) ? parsed.data.released : [];
+          }
+        } catch {
+          // ignore unparseable output
+        }
+        return { hostId: host.id, ok: res.code === 0, releasedCount: released.length, released };
+      } catch (err) {
+        return {
+          hostId: host.id,
+          ok: false,
+          releasedCount: 0,
+          released: [],
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    })
+  );
+
+  return results;
 }

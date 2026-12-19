@@ -110,12 +110,24 @@ export function normalizeAccount(raw, fallbackIdx = 0) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const envNotes = String(raw.envNotes || raw.notes || '').replace(/\r\n/g, '\n').trim();
   const id = String(raw.id || `account-${fallbackIdx + 1}`).trim();
-  if (!id || !envNotes) return null;
+  const username = typeof raw.username === 'string' ? raw.username.trim() : '';
+  const password = typeof raw.password === 'string' ? raw.password : '';
+  const loginType = typeof raw.loginType === 'string' ? raw.loginType.trim() : '';
+  const env = typeof raw.env === 'string' ? raw.env.trim() : '';
+  const role = typeof raw.role === 'string' ? raw.role.trim() : '';
+  const deviceKey = typeof raw.deviceKey === 'string' ? raw.deviceKey.trim() : '';
+  if (!id || (!envNotes && !username)) return null;
   return {
     id,
     label: String(raw.label || id).trim(),
     enabled: toBool(raw.enabled, true),
     envNotes,
+    ...(username ? { username } : {}),
+    ...(password ? { password } : {}),
+    ...(loginType ? { loginType } : {}),
+    ...(env ? { env } : {}),
+    ...(role ? { role } : {}),
+    ...(deviceKey ? { deviceKey } : {}),
   };
 }
 
@@ -312,7 +324,11 @@ export function formatAccountsText(accounts) {
     .join('\n');
 }
 
-export function parseAccountsText(rawText) {
+export function parseAccountsText(rawText, existingAccounts = []) {
+  const existingById = new Map();
+  for (const acc of existingAccounts || []) {
+    if (acc?.id) existingById.set(acc.id, acc);
+  }
   const accounts = [];
   const seen = new Set();
   let idx = 0;
@@ -329,10 +345,17 @@ export function parseAccountsText(rawText) {
     }
     if (!envNotes || seen.has(id)) continue;
     seen.add(id);
+    const prev = existingById.get(id);
     accounts.push({
+      ...(prev?.username ? { username: prev.username } : {}),
+      ...(prev?.password ? { password: prev.password } : {}),
+      ...(prev?.loginType ? { loginType: prev.loginType } : {}),
+      ...(prev?.env ? { env: prev.env } : {}),
+      ...(prev?.role ? { role: prev.role } : {}),
+      ...(prev?.deviceKey ? { deviceKey: prev.deviceKey } : {}),
       id,
-      label: id,
-      enabled: true,
+      label: prev?.label || id,
+      enabled: prev?.enabled !== undefined ? prev.enabled : true,
       envNotes,
     });
   }
@@ -570,7 +593,7 @@ export function writeConfigForm(
       : [nextLocal, ...current.hosts.filter((h) => h.id !== 'local')];
 
   const nextAccounts =
-    src.accounts !== undefined ? parseAccountsText(src.accounts) : current.accounts;
+    src.accounts !== undefined ? parseAccountsText(src.accounts, current.accounts) : current.accounts;
 
   const nextPolicy =
     src.defaultDevicePolicy !== undefined && VALID_DEFAULT_DEVICE_POLICIES.has(src.defaultDevicePolicy)

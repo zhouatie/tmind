@@ -489,3 +489,206 @@ test('auto accountMode allocates isolated accounts for single-device leases and 
   assert.equal(acqShared.json.lease.accountMode, 'shared');
   assert.equal(acqShared.json.devices[0].accountId, undefined);
 });
+
+test('accountPolicy distinguishes reuse-first (auto) vs strict (isolated), supports structured credentials and deviceKey affinity', async () => {
+  const { configPath, leasesPath } = makeTempEnv();
+
+  writeConfig(
+    {
+      hosts: [{ id: 'local', label: 'MBP', kind: 'local', enabled: true, t3HostId: 'local' }],
+      accounts: [
+        {
+          id: 'acc-1',
+          label: 'Acc 1',
+          envNotes: '账号 1',
+          username: '13800000001',
+          password: 'secret',
+          loginType: 'phone',
+          env: 'music',
+          deviceKey: 'local/MBP-IOS-2',
+          enabled: true,
+        },
+        {
+          id: 'acc-2',
+          label: 'Acc 2',
+          envNotes: '账号 2',
+          username: '13800000002',
+          password: 'secret',
+          enabled: true,
+        },
+      ],
+    },
+    { configPath }
+  );
+
+  const baseDeps = {
+    configPath,
+    leasesPath,
+    execCmd: makeMockExec(),
+    checkPidAlive: () => true,
+  };
+
+  // Auto mode -> reuse-first policy + deviceKey affinity assigns acc-1 to MBP-IOS-2
+  const acqAuto = await runCli(
+    ['acquire', '--platform', 'ios', '--count', '2', '--account-mode', 'auto', '--owner-pid', '30001'],
+    baseDeps
+  );
+  assert.equal(acqAuto.code, 0);
+  assert.equal(acqAuto.json.lease.accountPolicy, 'reuse-first');
+  const dev1 = acqAuto.json.devices.find((d) => d.deviceId === 'MBP-IOS-1');
+  const dev2 = acqAuto.json.devices.find((d) => d.deviceId === 'MBP-IOS-2');
+  assert.equal(dev2.accountId, 'acc-1');
+  assert.equal(dev2.accountUsername, '13800000001');
+  assert.equal(dev2.accountPolicy, 'reuse-first');
+  assert.equal(dev1.accountId, 'acc-2');
+  assert.equal(dev1.accountPolicy, 'reuse-first');
+
+  await runCli(['release', '--lease', acqAuto.json.leaseId], baseDeps);
+
+  // Explicit isolated mode -> strict policy
+  const acqStrict = await runCli(
+    ['acquire', '--platform', 'ios', '--count', '1', '--account-mode', 'isolated', '--owner-pid', '30002'],
+    baseDeps
+  );
+  assert.equal(acqStrict.code, 0);
+  assert.equal(acqStrict.json.lease.accountPolicy, 'strict');
+  assert.equal(acqStrict.json.devices[0].accountPolicy, 'strict');
+});
+
+test('force-release cleans external agent-device claims (with --external-only preserving local lease) and acquire surfaces busyDevices details', async () => {
+  const { configPath, leasesPath } = makeTempEnv();
+  writeConfig(
+    {
+      hosts: [
+        {
+          id: 'macmini',
+          label: 'Mac mini',
+          kind: 'ssh',
+          enabled: true,
+          t3HostId: 'host-mini',
+          sshTarget: 'macmini',
+        },
+      ],
+    },
+    { configPath }
+  );
+
+  let miniStillClaimed = true;
+  const releasedScripts = [];
+
+  const execWithClaims = async (cmd, args) => {
+    if (cmd === 'ssh') {
+      const remoteCmd = args[args.length - 1] || '';
+      if (remoteCmd.includes('___CLOSE___')) {
+        releasedScripts.push(remoteCmd);
+        miniStillClaimed = false;
+        return {
+          code: 0,
+          stdout: [
+            '___CLOSE___',
+            '{"success":true}',
+            '___STALE___',
+            '{"success":true,"data":{"released":[]}}',
+            '___STATUS_BEFORE_RESTART___',
+            '{"success":true,"data":{"claims":[]}}',
+            '___STATUS___',
+            '{"success":true,"data":{"claims":[]}}',
+            '___END___',
+          ].join('\n'),
+          stderr: '',
+        };
+      }
+      const claimsPayload = miniStillClaimed
+        ? {
+            success: true,
+            data: {
+              claims: [
+                {
+                  classification: 'live',
+                  device: { id: 'MINI-IOS-1', name: 'iPhone 17', platform: 'ios' },
+                  owner: {
+                    session: 't3-stale-session-1',
+                    workspace: '/work/note-pub',
+                    stateDir: '/Users/demo/.t3/device/hosts/h1',
+                    pid: 39164,
+                  },
+                },
+              ],
+            },
+          }
+        : { success: true, data: { claims: [] } };
+      return {
+        code: 0,
+        stdout: [
+          '___SIMCTL___',
+          JSON.stringify({
+            devices: {
+              'com.apple.CoreSimulator.SimRuntime.iOS-18-6': [
+                {
+                  udid: 'MINI-IOS-1',
+                  name: 'iPhone 17',
+                  state: 'Booted',
+                  isAvailable: true,
+                },
+              ],
+            },
+          }),
+          '___XCTRACE___',
+          '___ADB___',
+          '___AVD___',
+          '___CLAIMS___',
+          JSON.stringify(claimsPayload),
+          '___END___',
+        ].join('\n'),
+        stderr: '',
+      };
+    }
+    return { code: 0, stdout: '', stderr: '' };
+  };
+
+  const baseDeps = {
+    configPath,
+    leasesPath,
+    execCmd: execWithClaims,
+    checkPidAlive: () => true,
+  };
+
+  // 1. list exposes full external claim metadata (stateDir, pid, workspace)
+  const listRes = await runCli(['list'], baseDeps);
+  assert.equal(listRes.code, 0);
+  const dev = listRes.json.devices[0];
+  assert.equal(dev.externalBusy, true);
+  assert.equal(dev.externalStateDir, '/Users/demo/.t3/device/hosts/h1');
+  assert.equal(dev.externalPid, 39164);
+  assert.equal(dev.externalWorkspace, '/work/note-pub');
+
+  // 2. auto-acquire when all devices are externally busy reports busyDevices + recovery hint
+  const acqFail = await runCli(['acquire', '--platform', 'ios', '--count', '1'], baseDeps);
+  assert.equal(acqFail.code, 1);
+  assert.equal(acqFail.json.busyDevices.length, 1);
+  assert.equal(acqFail.json.busyDevices[0].externalSession, 't3-stale-session-1');
+  assert.match(acqFail.json.error, /Mac mini\/iPhone 17/);
+  assert.match(acqFail.json.error, /force-release/);
+
+  // 3. force-release --external-only closes remote session with stateDir + session (without --shutdown)
+  const frRes = await runCli(
+    ['force-release', '--device', 'macmini/MINI-IOS-1', '--external-only'],
+    baseDeps
+  );
+  assert.equal(frRes.code, 0);
+  assert.equal(frRes.json.ok, true);
+  assert.equal(frRes.json.externalRelease.released, true);
+  assert.equal(frRes.json.externalRelease.method, 'session-close');
+  assert.equal(releasedScripts.length, 1);
+  assert.match(releasedScripts[0], /--state-dir .*\/Users\/demo\/\.t3\/device\/hosts\/h1/);
+  assert.match(releasedScripts[0], /--session .*t3-stale-session-1/);
+  assert.equal(releasedScripts[0].includes('--shutdown'), false);
+
+  // 4. Subsequent acquire succeeds cleanly
+  const acqOk = await runCli(
+    ['acquire', '--platform', 'ios', '--count', '1', '--owner-pid', '40001'],
+    baseDeps
+  );
+  assert.equal(acqOk.code, 0);
+  assert.equal(acqOk.json.devices[0].key, 'macmini/MINI-IOS-1');
+});

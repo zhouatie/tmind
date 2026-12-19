@@ -58,7 +58,8 @@ export function buildCoreCapabilityGuide({
    - 第四步：每次关键操作前后调用 \`device_screenshot\` 查看屏幕，基于真实画面与 UI 树共同判定断言，禁止仅凭猜测下结论。
 2. **禁止绕过 Device 工具**直接用 \`xcrun simctl\` / \`adb\` / \`idb\` 模拟点击、输入或截屏（但可用于构建、安装、日志查看、端口转发等 \`agent-device\` 不覆盖的辅助操作）。
 3. **禁止多会话抢占**：同一台设备只保持当前 T3 Code \`device_open\` 建立的会话，不要同时拉起其他自动化框架的独占设备会话。
-4. ${targetHint}${parallelNotice}`;
+4. ${targetHint}${parallelNotice}
+${parallelWorker ? '6' : '5'}. **前置阻塞快速止损红线**：若登录或环境前置遇到**人工安全门禁**（滑块/图形验证码、短信/邮箱二次验证、扫码/原设备确认、MFA/人机校验）或连续 2 次尝试仍无法完成登录/环境准备，**严禁手搓验证码或无休止重试**，必须立即将当前场景标为 \`blocked\`（说明具体阻塞原因与截图路径）并结束本轮回复，以便外层熔断该设备槽位并交由其他健康设备接管。`;
 }
 
 export function buildTreeMarkGuide(treeFile, activeCase = null) {
@@ -214,7 +215,17 @@ export function buildInitialTestPrompt(ctx, deps = {}) {
   ].filter(Boolean);
   sections.push(`## 测试上下文\n${metaLines.join('\n')}`);
 
-  const mergedEnvNotes = [ctx.envNotes, ctx.accountEnvNotes]
+  const formattedAccountNotes = (() => {
+    const raw = String(ctx.accountEnvNotes || '').trim();
+    if (!raw) return '';
+    const policy = String(ctx.accountPolicy || '').trim().toLowerCase();
+    if (policy === 'strict') {
+      return `【本设备独占隔离账号（强隔离策略）】\n${raw}`;
+    }
+    return `【备用测试账号（优先复用已有登录态）】\n若设备当前已登录可用非匿名账号且用例未指定特定账号/角色，请**直接复用当前登录态，切勿退出或强行切号**；仅当设备处于未登录/游客态或用例明确要求换号时，再使用以下账号：\n${raw}`;
+  })();
+
+  const mergedEnvNotes = [ctx.envNotes, ctx.deviceEnvNotes, formattedAccountNotes]
     .map((s) => String(s || '').trim())
     .filter(Boolean)
     .join('\n\n');

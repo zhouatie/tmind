@@ -290,7 +290,7 @@ export function acquireDevicesAtomic(
     ownerPid = process.pid,
     ownerLabel = '',
     ttlMinutes = 0,
-    accountMode = 'auto', // 'auto' | 'shared' | 'isolated'
+    accountMode = 'auto', // 'auto' | 'fallback' | 'shared' | 'isolated'
     allowPartial = false,
     nowMs = Date.now(),
     checkPidAlive = isProcessAlive,
@@ -401,12 +401,62 @@ export function acquireDevicesAtomic(
           allowPhysical: effectiveAllowPhysical,
         });
         if (chosen.length === 0) {
+          const matchingEnabled = discoveredDevices.filter((d) => {
+            if (d.availability && d.availability !== 'enabled') return false;
+            if (platform && platform !== 'auto' && d.platform !== platform) return false;
+            return true;
+          });
+          const busyDevices = matchingEnabled
+            .filter((d) => d.externalBusy || busyByDeviceKey.has(d.key))
+            .map((d) => {
+              const lease = busyByDeviceKey.get(d.key) || null;
+              return {
+                key: d.key,
+                name: d.alias || d.name || d.deviceId,
+                hostLabel: d.hostLabel || d.hostId || '',
+                platform: d.platform || '',
+                ownerLabel: lease
+                  ? lease.ownerLabel || `PID ${lease.ownerPid}`
+                  : d.externalOwnerLabel || '外部会话占用',
+                externalBusy: Boolean(d.externalBusy),
+                externalSession: d.externalSession || '',
+                leaseId: lease?.leaseId || '',
+              };
+            });
+
+          const baseMsg =
+            platform && platform !== 'auto'
+              ? `当前没有空闲的 ${platform} 设备可分配`
+              : '当前没有空闲设备可分配';
+
+          let detailSuffix = '（所有设备正被占用或未连接）';
+          if (busyDevices.length > 0) {
+            const preview = busyDevices
+              .slice(0, 4)
+              .map((b) => `${b.hostLabel}/${b.name} [${b.ownerLabel}]`)
+              .join('；');
+            const more = busyDevices.length > 4 ? ` 等共 ${busyDevices.length} 台` : '';
+            const hasExternal = busyDevices.some((b) => b.externalBusy);
+            const hint = hasExternal
+              ? '；若为已停止任务的遗留占用，可执行 device-pool force-release --device <key> 释放'
+              : '';
+            detailSuffix = `（正被占用：${preview}${more}${hint}）`;
+          } else {
+            const pausedOrDisabled = discoveredDevices.filter(
+              (d) =>
+                (!platform || platform === 'auto' || d.platform === platform) &&
+                d.availability &&
+                d.availability !== 'enabled'
+            ).length;
+            if (pausedOrDisabled > 0) {
+              detailSuffix = `（发现 ${pausedOrDisabled} 台设备，但均处于暂不可用或已停用状态）`;
+            }
+          }
+
           return {
             ok: false,
-            error:
-              platform && platform !== 'auto'
-                ? `当前没有空闲的 ${platform} 设备可分配（所有设备正被占用或未连接）`
-                : '当前没有空闲设备可分配（所有设备正被占用或未连接）',
+            error: `${baseMsg}${detailSuffix}`,
+            busyDevices,
           };
         }
         if (!allowPartial && chosen.length < count) {
@@ -415,16 +465,47 @@ export function acquireDevicesAtomic(
         }
       }
 
-      // Account slot allocation
+      // Account slot allocation:
+      // - 'isolated': strict per-device account isolation (must use assigned account)
+      // - 'auto' / 'fallback': allocate exclusive backup accounts when available, with reuse-first policy
+      //   so already-logged-in devices reuse their existing session instead of triggering unnecessary re-logins
+      // - 'shared': do not allocate per-device accounts
       const enabledAccounts = (config.accounts || []).filter((a) => a && a.enabled !== false);
       const freeAccounts = enabledAccounts.filter((a) => !busyByAccountId.has(a.id));
       const mode = String(accountMode || 'auto').trim().toLowerCase();
-      const shouldIsolateAccounts =
-        mode === 'isolated' || (mode === 'auto' && freeAccounts.length >= chosen.length && chosen.length > 0);
+      const shouldAllocateAccounts =
+        mode === 'isolated' ||
+        ((mode === 'auto' || mode === 'fallback') &&
+          freeAccounts.length >= chosen.length &&
+          chosen.length > 0);
+      const accountPolicy = !shouldAllocateAccounts
+        ? 'shared'
+        : mode === 'isolated'
+          ? 'strict'
+          : 'reuse-first';
+
+      // Prefer accounts explicitly pinned to a deviceKey first, then assign remaining free accounts
+      const remainingAccounts = [...freeAccounts];
+      const assignedByDeviceIndex = new Array(chosen.length).fill(null);
+      if (shouldAllocateAccounts) {
+        chosen.forEach((dev, idx) => {
+          const pinnedIdx = remainingAccounts.findIndex(
+            (a) => a.deviceKey && a.deviceKey === dev.key
+          );
+          if (pinnedIdx >= 0) {
+            assignedByDeviceIndex[idx] = remainingAccounts.splice(pinnedIdx, 1)[0];
+          }
+        });
+        chosen.forEach((_dev, idx) => {
+          if (!assignedByDeviceIndex[idx] && remainingAccounts.length > 0) {
+            assignedByDeviceIndex[idx] = remainingAccounts.shift();
+          }
+        });
+      }
 
       const assignedAccountIds = [];
       const leasedDevices = chosen.map((dev, idx) => {
-        const account = shouldIsolateAccounts ? freeAccounts[idx] || null : null;
+        const account = shouldAllocateAccounts ? assignedByDeviceIndex[idx] || null : null;
         if (account) assignedAccountIds.push(account.id);
         return {
           key: dev.key,
@@ -445,6 +526,12 @@ export function acquireDevicesAtomic(
                 accountId: account.id,
                 accountLabel: account.label,
                 accountEnvNotes: account.envNotes,
+                accountPolicy,
+                ...(account.username ? { accountUsername: account.username } : {}),
+                ...(account.password ? { accountPassword: account.password } : {}),
+                ...(account.loginType ? { accountLoginType: account.loginType } : {}),
+                ...(account.env ? { accountEnv: account.env } : {}),
+                ...(account.role ? { accountRole: account.role } : {}),
               }
             : {}),
         };
@@ -462,7 +549,8 @@ export function acquireDevicesAtomic(
         ownerLabel: String(ownerLabel || '').trim() || `PID ${ownerPid || process.pid}`,
         createdAt: new Date(nowMs).toISOString(),
         expiresAt: new Date(nowMs + effectiveTtlMinutes * 60_000).toISOString(),
-        accountMode: shouldIsolateAccounts ? 'isolated' : 'shared',
+        accountMode: shouldAllocateAccounts ? 'isolated' : 'shared',
+        accountPolicy,
         accountIds: assignedAccountIds,
         devices: leasedDevices,
       };
