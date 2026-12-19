@@ -69,8 +69,16 @@ import {
   releaseDevicePoolLease,
   releaseExternalDeviceSessions,
   runParallelCasePool,
+  selectInheritedDeviceSlots,
   splitDeviceSpecs,
 } from './parallel.mjs';
+import {
+  aggregateTokenUsageEntries,
+  formatShortModelName,
+  formatTokenCount,
+  matchTurnUsageToCases,
+  readT3ThreadsTokenUsage,
+} from './usage.mjs';
 
 export const CALLER_ID = 't3-autotest';
 
@@ -387,6 +395,20 @@ async function invokeAgentCliT3(
   },
   deps = {}
 ) {
+  if (typeof deps.isAborted === 'function' && deps.isAborted()) {
+    return {
+      ok: false,
+      aborted: true,
+      exitCode: 143,
+      waitingForInput: false,
+      threadId,
+      threadLink: '',
+      threadTitle: title,
+      reply: '',
+      error: '已收到停止信号，取消新会话派发',
+      raw: null,
+    };
+  }
   const execCmd = deps.execCmd || defaultExecCmd;
   const env = { ...(deps.env || process.env) };
   delete env.CLAUDECODE;
@@ -554,11 +576,35 @@ export function buildRunReportMarkdown(summary) {
     knowledgeLine = `- **经验沉淀**: ${parts.join(' · ')}`;
   }
 
+  let tokenHeaderLine = '';
+  if (summary.tokenUsage && typeof summary.tokenUsage.totalTokens === 'number') {
+    const tu = summary.tokenUsage;
+    const detailParts = [
+      `输入 ${formatTokenCount(tu.inputTokens)}`,
+      tu.cachedInputTokens > 0
+        ? `缓存命中 ${formatTokenCount(tu.cachedInputTokens)} / ${tu.cacheHitRate ?? 0}%`
+        : '',
+      tu.cacheCreationTokens > 0
+        ? `缓存写入 ${formatTokenCount(tu.cacheCreationTokens)}`
+        : '',
+      `新输入 ${formatTokenCount(tu.uncachedInputTokens ?? Math.max(0, tu.inputTokens - (tu.cachedInputTokens || 0)))}`,
+      `输出 ${formatTokenCount(tu.outputTokens)}`,
+    ].filter(Boolean);
+    const metaParts = [
+      tu.peakContextTokens > 0 ? `峰值上下文 ${formatTokenCount(tu.peakContextTokens)}` : '',
+      tu.model ? `模型 \`${formatShortModelName(tu.model)}\`` : '',
+    ].filter(Boolean);
+    tokenHeaderLine = `- **Token 消耗**: ${formatTokenCount(tu.totalTokens)}（${detailParts.join('，')}）${
+      metaParts.length > 0 ? ` · ${metaParts.join(' · ')}` : ''
+    }`;
+  }
+
   const lines = [
     `# T3 自动化测试报告`,
     '',
     `- **状态**: ${summary.status}`,
     totalMs !== null ? `- **总耗时**: ${formatDuration(totalMs)}${timeWindow}` : '',
+    tokenHeaderLine,
     `- **平台**: ${summary.platform}`,
     summary.device ? `- **设备**: ${summary.device}` : '',
     summary.parallel && Array.isArray(summary.workers)
@@ -677,28 +723,59 @@ export function buildRunReportMarkdown(summary) {
     const hasDetailedWorkerTiming = summary.workers.some(
       (w) => typeof w.activeDurationMs === 'number'
     );
+    const hasWorkerTokens = summary.workers.some(
+      (w) => typeof w.tokenUsage?.totalTokens === 'number'
+    );
     lines.push('', '## 并行设备执行明细', '');
     if (hasDetailedWorkerTiming) {
-      lines.push('| 设备 | 平台 | 场景通过 | 实际执行 | 等待同步 | 收尾耗时 | 总占用 | 状态 | T3 会话 |');
-      lines.push('| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |');
+      lines.push(
+        hasWorkerTokens
+          ? '| 设备 | 平台 | 场景通过 | 实际执行 | 等待同步 | 收尾耗时 | 总占用 | Token 消耗 | 状态 | T3 会话 |'
+          : '| 设备 | 平台 | 场景通过 | 实际执行 | 等待同步 | 收尾耗时 | 总占用 | 状态 | T3 会话 |'
+      );
+      lines.push(
+        hasWorkerTokens
+          ? '| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |'
+          : '| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |'
+      );
       for (const w of summary.workers) {
         const activeStr = formatDuration(w.activeDurationMs);
         const idleStr = formatDuration(w.idleWaitMs ?? 0);
         const finalizeStr = formatDuration(w.finalizeDurationMs ?? 0);
         const totalStr = formatDuration(w.durationMs);
+        const tokenStr =
+          typeof w.tokenUsage?.totalTokens === 'number'
+            ? formatTokenCount(w.tokenUsage.totalTokens)
+            : '-';
         const linkCell = w.t3ThreadLink ? `[打开会话](${w.t3ThreadLink})` : w.t3ThreadId || '-';
         lines.push(
-          `| ${escapeMdCell(w.deviceLabel || w.slotKey)} | ${w.platform || '-'} | ${w.casesPassed}/${w.casesRun} | ${activeStr} | ${idleStr} | ${finalizeStr} | ${totalStr} | ${w.status} | ${linkCell} |`
+          hasWorkerTokens
+            ? `| ${escapeMdCell(w.deviceLabel || w.slotKey)} | ${w.platform || '-'} | ${w.casesPassed}/${w.casesRun} | ${activeStr} | ${idleStr} | ${finalizeStr} | ${totalStr} | ${tokenStr} | ${w.status} | ${linkCell} |`
+            : `| ${escapeMdCell(w.deviceLabel || w.slotKey)} | ${w.platform || '-'} | ${w.casesPassed}/${w.casesRun} | ${activeStr} | ${idleStr} | ${finalizeStr} | ${totalStr} | ${w.status} | ${linkCell} |`
         );
       }
     } else {
-      lines.push('| 设备 | 平台 | 场景通过 | 耗时 | 状态 | T3 会话 |');
-      lines.push('| :--- | :--- | :--- | :--- | :--- | :--- |');
+      lines.push(
+        hasWorkerTokens
+          ? '| 设备 | 平台 | 场景通过 | 耗时 | Token 消耗 | 状态 | T3 会话 |'
+          : '| 设备 | 平台 | 场景通过 | 耗时 | 状态 | T3 会话 |'
+      );
+      lines.push(
+        hasWorkerTokens
+          ? '| :--- | :--- | :--- | :--- | :--- | :--- | :--- |'
+          : '| :--- | :--- | :--- | :--- | :--- | :--- |'
+      );
       for (const w of summary.workers) {
         const sec = formatDuration(w.durationMs);
+        const tokenStr =
+          typeof w.tokenUsage?.totalTokens === 'number'
+            ? formatTokenCount(w.tokenUsage.totalTokens)
+            : '-';
         const linkCell = w.t3ThreadLink ? `[打开会话](${w.t3ThreadLink})` : w.t3ThreadId || '-';
         lines.push(
-          `| ${escapeMdCell(w.deviceLabel || w.slotKey)} | ${w.platform || '-'} | ${w.casesPassed}/${w.casesRun} | ${sec} | ${w.status} | ${linkCell} |`
+          hasWorkerTokens
+            ? `| ${escapeMdCell(w.deviceLabel || w.slotKey)} | ${w.platform || '-'} | ${w.casesPassed}/${w.casesRun} | ${sec} | ${tokenStr} | ${w.status} | ${linkCell} |`
+            : `| ${escapeMdCell(w.deviceLabel || w.slotKey)} | ${w.platform || '-'} | ${w.casesPassed}/${w.casesRun} | ${sec} | ${w.status} | ${linkCell} |`
         );
       }
     }
@@ -708,14 +785,117 @@ export function buildRunReportMarkdown(summary) {
     const sortedCases = [...timing.cases].sort(
       (a, b) => (b.durationMs || 0) - (a.durationMs || 0)
     );
+    const hasCaseTokens = sortedCases.some(
+      (c) => typeof c.tokenUsage?.totalTokens === 'number'
+    );
     lines.push('', '## 场景耗时明细（按耗时降序）', '');
-    lines.push('| 场景 | 执行设备 | 尝试 | 耗时 | 占执行阶段 | 状态 |');
-    lines.push('| :--- | :--- | :--- | :--- | :--- | :--- |');
+    lines.push(
+      hasCaseTokens
+        ? '| 场景 | 执行设备 | 尝试 | 耗时 | 占执行阶段 | Token 消耗 | 状态 |'
+        : '| 场景 | 执行设备 | 尝试 | 耗时 | 占执行阶段 | 状态 |'
+    );
+    lines.push(
+      hasCaseTokens
+        ? '| :--- | :--- | :--- | :--- | :--- | :--- | :--- |'
+        : '| :--- | :--- | :--- | :--- | :--- | :--- |'
+    );
     for (const c of sortedCases) {
       const attemptLabel = Number(c.attempt) > 1 ? `第 ${c.attempt} 次(重试)` : '第 1 次';
+      const tokenStr =
+        typeof c.tokenUsage?.totalTokens === 'number'
+          ? formatTokenCount(c.tokenUsage.totalTokens)
+          : '-';
       lines.push(
-        `| ${escapeMdCell(c.title || c.caseId)} | ${escapeMdCell(c.runner || c.platform || '-')} | ${attemptLabel} | ${formatDuration(c.durationMs)} | ${formatPercent(c.durationMs, timing.casesWallMs)} | ${c.status || '-'} |`
+        hasCaseTokens
+          ? `| ${escapeMdCell(c.title || c.caseId)} | ${escapeMdCell(c.runner || c.platform || '-')} | ${attemptLabel} | ${formatDuration(c.durationMs)} | ${formatPercent(c.durationMs, timing.casesWallMs)} | ${tokenStr} | ${c.status || '-'} |`
+          : `| ${escapeMdCell(c.title || c.caseId)} | ${escapeMdCell(c.runner || c.platform || '-')} | ${attemptLabel} | ${formatDuration(c.durationMs)} | ${formatPercent(c.durationMs, timing.casesWallMs)} | ${c.status || '-'} |`
       );
+    }
+  }
+
+  if (summary.tokenUsage && typeof summary.tokenUsage.totalTokens === 'number') {
+    const tu = summary.tokenUsage;
+    const rows =
+      Array.isArray(tu.breakdown) && tu.breakdown.length > 0
+        ? tu.breakdown
+        : [{ label: summary.device || summary.platform || '主会话', ...tu }];
+    const hasCacheCreation =
+      (tu.cacheCreationTokens || 0) > 0 ||
+      rows.some((r) => (r.cacheCreationTokens || 0) > 0);
+
+    lines.push('', '## Token 消耗明细', '');
+    lines.push(
+      hasCacheCreation
+        ? '| 对象 / 环节 | 模型 | 轮次 | 总 Token | 总输入 | 缓存命中（命中率） | 缓存写入 | 非缓存输入 | 输出 | 峰值上下文 |'
+        : '| 对象 / 环节 | 模型 | 轮次 | 总 Token | 总输入 | 缓存命中（命中率） | 非缓存输入 | 输出 | 峰值上下文 |'
+    );
+    lines.push(
+      hasCacheCreation
+        ? '| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |'
+        : '| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |'
+    );
+    const formatCacheCell = (item) => {
+      const cached = item.cachedInputTokens || 0;
+      if (cached <= 0) return '0';
+      const rate =
+        typeof item.cacheHitRate === 'number'
+          ? item.cacheHitRate
+          : item.inputTokens > 0
+            ? Number(((cached / item.inputTokens) * 100).toFixed(1))
+            : 0;
+      return `${formatTokenCount(cached)} (${rate}%)`;
+    };
+    const formatPeakCell = (item) =>
+      item.peakContextTokens > 0 ? formatTokenCount(item.peakContextTokens) : '-';
+
+    for (const r of rows) {
+      const uncached =
+        typeof r.uncachedInputTokens === 'number'
+          ? r.uncachedInputTokens
+          : Math.max(0, (r.inputTokens || 0) - (r.cachedInputTokens || 0));
+      lines.push(
+        hasCacheCreation
+          ? `| ${escapeMdCell(r.label)} | ${escapeMdCell(formatShortModelName(r.model))} | ${r.turns ?? '-'} | ${formatTokenCount(r.totalTokens)} | ${formatTokenCount(r.inputTokens)} | ${formatCacheCell(r)} | ${formatTokenCount(r.cacheCreationTokens || 0)} | ${formatTokenCount(uncached)} | ${formatTokenCount(r.outputTokens)} | ${formatPeakCell(r)} |`
+          : `| ${escapeMdCell(r.label)} | ${escapeMdCell(formatShortModelName(r.model))} | ${r.turns ?? '-'} | ${formatTokenCount(r.totalTokens)} | ${formatTokenCount(r.inputTokens)} | ${formatCacheCell(r)} | ${formatTokenCount(uncached)} | ${formatTokenCount(r.outputTokens)} | ${formatPeakCell(r)} |`
+      );
+    }
+
+    if (rows.length > 1) {
+      const totalUncached =
+        typeof tu.uncachedInputTokens === 'number'
+          ? tu.uncachedInputTokens
+          : Math.max(0, (tu.inputTokens || 0) - (tu.cachedInputTokens || 0));
+      lines.push(
+        hasCacheCreation
+          ? `| **合计** | | **${tu.turns ?? '-'}** | **${formatTokenCount(tu.totalTokens)}** | **${formatTokenCount(tu.inputTokens)}** | **${formatCacheCell(tu)}** | **${formatTokenCount(tu.cacheCreationTokens || 0)}** | **${formatTokenCount(totalUncached)}** | **${formatTokenCount(tu.outputTokens)}** | **${formatPeakCell(tu)}** |`
+          : `| **合计** | | **${tu.turns ?? '-'}** | **${formatTokenCount(tu.totalTokens)}** | **${formatTokenCount(tu.inputTokens)}** | **${formatCacheCell(tu)}** | **${formatTokenCount(totalUncached)}** | **${formatTokenCount(tu.outputTokens)}** | **${formatPeakCell(tu)}** |`
+      );
+    }
+
+    const tokenHints = [];
+    if ((tu.peakContextTokens || 0) >= 60_000) {
+      tokenHints.push(
+        `单会话峰值上下文达 ${formatTokenCount(tu.peakContextTokens)}，高频截屏或大段 snapshot 输出会推高每轮上下文体积与延迟，建议减少重复截屏/精简输出。`
+      );
+    }
+    if ((tu.inputTokens || 0) >= 50_000 && (tu.cacheHitRate ?? 100) < 50) {
+      tokenHints.push(
+        `缓存命中率偏低（${tu.cacheHitRate}%），请检查是否频繁切换会话或修改前置提示词导致前缀缓存失效。`
+      );
+    }
+    const heaviestRow = rows.reduce((a, b) =>
+      (b.totalTokens || 0) > (a?.totalTokens || 0) ? b : a
+    , null);
+    if (rows.length > 1 && heaviestRow && (heaviestRow.totalTokens || 0) >= 1_000_000) {
+      tokenHints.push(
+        `消耗最高对象为 **${heaviestRow.label}**（${formatTokenCount(heaviestRow.totalTokens)}，占总消耗 ${formatPercent(heaviestRow.totalTokens, tu.totalTokens)}）。`
+      );
+    }
+    if (tokenHints.length > 0) {
+      lines.push('', '**Token 关注点**');
+      for (const h of tokenHints) {
+        lines.push(`- ${h}`);
+      }
     }
   }
 
@@ -1198,6 +1378,7 @@ async function processCapturedLearnings({
     activeTotal: listed.counts.active,
     pendingTotal: listed.counts.pending,
     usedAiDistill: Boolean(distillRes?.usedAiDistill),
+    ...(distillRes?.distillThreadId ? { distillThreadId: distillRes.distillThreadId } : {}),
     ...(distillRes?.learnedMdPath ? { learnedMdPath: distillRes.learnedMdPath } : {}),
   };
 }
@@ -1634,8 +1815,12 @@ async function handleRun(parsed, deps) {
       ? 'manual'
       : 'inherit';
   const concurrencyRaw = Number(parsed.flags.concurrency);
-  const concurrency =
-    Number.isFinite(concurrencyRaw) && concurrencyRaw >= 1 ? Math.floor(concurrencyRaw) : 1;
+  const hasExplicitConcurrency =
+    parsed.flags.concurrency !== undefined &&
+    String(parsed.flags.concurrency).trim() !== '' &&
+    Number.isFinite(concurrencyRaw) &&
+    concurrencyRaw >= 1;
+  const concurrency = hasExplicitConcurrency ? Math.floor(concurrencyRaw) : 1;
   const allowPhysical = Boolean(parsed.flags['allow-physical']);
   const accountMode = pickNonEmptyString(parsed.flags['account-mode'], 'auto').toLowerCase();
   const retryFlaky = parsed.flags['no-retry-flaky'] ? false : true;
@@ -1655,7 +1840,8 @@ async function handleRun(parsed, deps) {
   const h5Url = pickNonEmptyString(parsed.flags['h5-url']);
   const metroPort = pickNonEmptyString(parsed.flags['metro-port']);
 
-  let platform = normalizePlatform(parsed.flags.platform, '');
+  const explicitPlatform = normalizePlatform(parsed.flags.platform, '');
+  let platform = explicitPlatform;
   if (!platform || platform === 'auto') {
     const inferred =
       upstreamLeasedDevices[0]?.platform || inferPlatformFromDeviceId(bareDeviceForInfer);
@@ -1746,16 +1932,12 @@ async function handleRun(parsed, deps) {
     !pauseForChat && orchestrateCases && selectedCases.length > 1;
   const allCaseTitles = selectedCases.map((c) => c.title);
 
-  const title = pickNonEmptyString(
-    parsed.flags.title,
-    `T3 自动化测试 · ${playbookSelection.playbook?.name || path.basename(cwd)}${platform !== 'auto' ? ` (${platform})` : ''}`
-  );
-
   // Resolve device slots (inherit upstream test-env lease OR acquire from device-pool)
   const execCmd = deps.execCmd || defaultExecCmd;
   let slots = [];
   let ownedLeaseId = '';
   let activeLeaseId = upstreamLeaseId;
+  let inheritedMatched = false;
 
   const wantsPoolAcquire =
     !parsed.flags['dry-run'] &&
@@ -1767,13 +1949,31 @@ async function handleRun(parsed, deps) {
 
   if (platform !== 'web') {
     if (deviceMode === 'inherit' && upstreamLeasedDevices.length > 0) {
-      slots = upstreamLeasedDevices;
-      stderrWrite(
-        `[t3-autotest] 继承上游已租借设备（${slots.length} 台）：${slots
-          .map((s) => formatSlotLabel(s))
-          .join('、')}\n`
-      );
-    } else if (wantsPoolAcquire) {
+      const inherited = selectInheritedDeviceSlots(upstreamLeasedDevices, {
+        explicitPlatform,
+        concurrency,
+        hasExplicitConcurrency,
+        selectedCases,
+      });
+      if (inherited.noMatchingPlatform) {
+        stderrWrite(
+          `[t3-autotest] 上游已租借设备（${upstreamLeasedDevices.length} 台）中无匹配平台 ${explicitPlatform} 的设备，尝试按目标平台重新申请设备\n`
+        );
+      } else {
+        slots = inherited.slots;
+        inheritedMatched = true;
+        const filterNote =
+          inherited.filteredOutCount > 0
+            ? `（已按平台/选中场景从 ${upstreamLeasedDevices.length} 台中筛选）`
+            : '';
+        stderrWrite(
+          `[t3-autotest] 继承上游已租借设备（${slots.length} 台）${filterNote}：${slots
+            .map((s) => formatSlotLabel(s))
+            .join('、')}\n`
+        );
+      }
+    }
+    if (!inheritedMatched && (wantsPoolAcquire || (deviceMode === 'inherit' && upstreamLeasedDevices.length > 0 && !parsed.flags['dry-run']))) {
       const requestedDevices =
         deviceMode === 'manual'
           ? rawDevicesList.length > 0
@@ -1797,7 +1997,10 @@ async function handleRun(parsed, deps) {
           allowPhysical,
           accountMode,
           ownerPid: process.pid,
-          ownerLabel: title,
+          ownerLabel: pickNonEmptyString(
+            parsed.flags.title,
+            `T3 自动化测试 · ${playbookSelection.playbook?.name || path.basename(cwd)}${platform !== 'auto' ? ` (${platform})` : ''}`
+          ),
           allowPartial: requestedDevices.length === 0,
         },
         { execCmd, env }
@@ -1837,9 +2040,27 @@ async function handleRun(parsed, deps) {
     }
   }
 
+  if ((!explicitPlatform || explicitPlatform === 'auto') && slots.length > 0) {
+    const slotPlatforms = Array.from(
+      new Set(slots.map((s) => String(s?.platform || '').trim().toLowerCase()).filter(Boolean))
+    );
+    if (slotPlatforms.length === 1) {
+      platform = slotPlatforms[0];
+    } else if (slotPlatforms.length > 1) {
+      platform = slotPlatforms[0];
+    }
+  }
+
+  const title = pickNonEmptyString(
+    parsed.flags.title,
+    `T3 自动化测试 · ${playbookSelection.playbook?.name || path.basename(cwd)}${platform !== 'auto' ? ` (${platform})` : ''}`
+  );
+
   const primarySlot = slots[0] || null;
-  if (!explicitTarget && platform !== 'web' && primarySlot?.appTarget) {
-    target = primarySlot.appTarget;
+  if (!explicitTarget && platform !== 'web') {
+    const resolvedPlaybookDefaultTarget =
+      playbookSelection.playbook?.defaultTargets?.[platform] || playbookDefaultTarget;
+    target = pickNonEmptyString(primarySlot?.appTarget, resolvedPlaybookDefaultTarget);
   }
   const effectiveHostId =
     primarySlot?.t3HostId ||
@@ -1936,7 +2157,8 @@ async function handleRun(parsed, deps) {
   }
 
   const activeChildren = new Set();
-  const runDeps = { ...deps, activeChildren };
+  let aborted = false;
+  const runDeps = { ...deps, activeChildren, isAborted: () => aborted };
   const usedDeviceKeys = Array.from(
     new Set(
       (slots.length > 0
@@ -1986,6 +2208,7 @@ async function handleRun(parsed, deps) {
   const onSignal = (sig) => {
     if (signalHandling) return;
     signalHandling = true;
+    aborted = true;
     stderrWrite(`[t3-autotest] 收到 ${sig} 停止信号，正在回收子进程与设备占用...\n`);
     void cleanupResources({ terminateChildren: true, releaseExternal: true }).finally(() => {
       process.exit(sig === 'SIGTERM' ? 143 : 130);
@@ -2048,6 +2271,7 @@ async function handleRun(parsed, deps) {
         retryFlaky,
         finalizeCloseDevice,
         knowledgeEnabled,
+        isAborted: () => aborted,
         onReleaseDevice: (deviceKey) => releaseExternalForKeys([deviceKey]),
         stderrWrite,
         fsImpl,
@@ -2188,8 +2412,9 @@ async function handleRun(parsed, deps) {
       }
 
       // Multi-case sequential orchestration in the same T3 Code thread
-      if (useOrchestratedTurns && firstRes.ok && !waitingForInput && threadId) {
+      if (useOrchestratedTurns && firstRes.ok && !waitingForInput && !aborted && threadId) {
         for (let i = 1; i < selectedCases.length; i++) {
+          if (aborted) break;
           const nextCase = selectedCases[i];
           stderrWrite(
             `[t3-autotest] 推进场景 ${i + 1}/${selectedCases.length}: ${nextCase.title}...\n`
@@ -2274,7 +2499,7 @@ async function handleRun(parsed, deps) {
 
         casesWallMs = Math.max(0, Date.now() - execStartedAtMs);
 
-        if (lastExitCode === 0 && !waitingForInput) {
+        if (!aborted && lastExitCode === 0 && !waitingForInput) {
           const progressStats = activeTreeFile ? summarizeTree(activeTreeFile, fsImpl) : null;
           stderrWrite(`[t3-autotest] 全部场景执行完成，发起统一收尾...\n`);
           const finStartMs = Date.now();
@@ -2349,6 +2574,79 @@ async function handleRun(parsed, deps) {
 
     const runEndedAtMs = Date.now();
     const totalMs = Math.max(0, runEndedAtMs - runStartedAtMs);
+
+    // Best-effort read-only token usage collection from T3 local statev2.sqlite
+    let tokenUsageSummary = null;
+    try {
+      const threadIdsToQuery = [
+        ...(workers.length > 0 ? workers.map((w) => w.t3ThreadId) : [threadId]),
+        knowledgeSummary?.distillThreadId || '',
+      ].filter(Boolean);
+
+      if (threadIdsToQuery.length > 0) {
+        const usageByThread = await readT3ThreadsTokenUsage(threadIdsToQuery, {
+          sinceMs: runStartedAtMs,
+          env,
+          homeDir,
+          t3DbPath: deps.t3DbPath || '',
+          fs: fsImpl,
+        });
+
+        if (usageByThread.size > 0) {
+          const stripTurnDetails = (u) => {
+            if (!u) return null;
+            const { turnDetails: _omit, ...rest } = u;
+            return rest;
+          };
+          const breakdown = [];
+          if (workers.length > 0) {
+            for (const w of workers) {
+              const wu = w.t3ThreadId ? usageByThread.get(w.t3ThreadId) : null;
+              if (wu) {
+                const clean = stripTurnDetails(wu);
+                w.tokenUsage = clean;
+                breakdown.push({
+                  label: w.deviceLabel || w.slotKey || w.t3ThreadId,
+                  kind: 'worker',
+                  ...clean,
+                });
+              }
+            }
+          } else if (threadId && usageByThread.has(threadId)) {
+            const clean = stripTurnDetails(usageByThread.get(threadId));
+            breakdown.push({
+              label: effectiveDeviceLabel || deviceSummaryLabel || platform || '主会话',
+              kind: 'session',
+              ...clean,
+            });
+          }
+
+          if (knowledgeSummary?.distillThreadId && usageByThread.has(knowledgeSummary.distillThreadId)) {
+            const clean = stripTurnDetails(usageByThread.get(knowledgeSummary.distillThreadId));
+            knowledgeSummary.tokenUsage = clean;
+            breakdown.push({
+              label: '经验沉淀（AI 提炼）',
+              kind: 'knowledge',
+              ...clean,
+            });
+          }
+
+          matchTurnUsageToCases(caseTimings, usageByThread, { defaultThreadId: threadId });
+
+          const grandTotal = aggregateTokenUsageEntries(breakdown);
+          if (grandTotal) {
+            tokenUsageSummary = {
+              ...grandTotal,
+              source: 't3-statev2',
+              breakdown,
+            };
+          }
+        }
+      }
+    } catch {
+      // ignore token usage collection failures — never impact test run
+    }
+
     const timing = {
       startedAt: new Date(runStartedAtMs).toISOString(),
       endedAt: new Date(runEndedAtMs).toISOString(),
@@ -2367,6 +2665,7 @@ async function handleRun(parsed, deps) {
       parallel: workers.length > 1,
       durationMs: totalMs,
       timing,
+      ...(tokenUsageSummary ? { tokenUsage: tokenUsageSummary } : {}),
       summary: treeStats?.found
         ? `${threadTitle}${parallelTag}（${treeStats.passed}/${treeStats.total} 通过${treeStats.failed ? ` · ${treeStats.failed} 失败` : ''}${treeStats.blocked ? ` · ${treeStats.blocked} 阻塞` : ''}）`
         : `${threadTitle}${parallelTag}`,

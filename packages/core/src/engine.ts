@@ -844,6 +844,8 @@ export class ExecutionEngine extends EventEmitter {
     // Stop any previous active run on this node in this run scope
     await this.stopNode(doc.id, node.id, runId);
 
+    const prevTreeViewFile = this.getNodeState(doc.id, node.id, runId)?.treeViewFile;
+
     const rawMergedParams: Record<string, unknown> = {
       ...node.params,
       ...(options.paramOverrides || {}),
@@ -870,6 +872,31 @@ export class ExecutionEngine extends EventEmitter {
       effectiveInputs,
       options.baseContext
     );
+    const commandContext: Record<string, string> = { ...parentContext };
+    if (
+      manifest.treeViewSelectable &&
+      prevTreeViewFile &&
+      fs.existsSync(prevTreeViewFile)
+    ) {
+      const upstreamTreeFile = parentContext.treeViewFile;
+      let preferPrevTree = !upstreamTreeFile || !fs.existsSync(upstreamTreeFile);
+      if (!preferPrevTree && upstreamTreeFile) {
+        if (path.resolve(prevTreeViewFile) === path.resolve(upstreamTreeFile)) {
+          preferPrevTree = true;
+        } else {
+          try {
+            const prevMtime = fs.statSync(prevTreeViewFile).mtimeMs;
+            const upstreamMtime = fs.statSync(upstreamTreeFile).mtimeMs;
+            preferPrevTree = prevMtime >= upstreamMtime;
+          } catch {
+            preferPrevTree = true;
+          }
+        }
+      }
+      if (preferPrevTree) {
+        commandContext.treeViewFile = prevTreeViewFile;
+      }
+    }
     const context = resolveNodeContext(
       effectiveDoc,
       node.id,
@@ -892,7 +919,7 @@ export class ExecutionEngine extends EventEmitter {
           ? renderTemplate(v, {
               params: {},
               inputs: effectiveInputs,
-              context: parentContext,
+              context: commandContext,
               parent: parentScope,
               node: nodeScope,
             })
@@ -911,14 +938,14 @@ export class ExecutionEngine extends EventEmitter {
     const command = renderTemplate(manifest.command, {
       params: mergedParams,
       inputs: effectiveInputs,
-      context: parentContext,
+      context: commandContext,
       parent: parentScope,
       node: nodeScope,
     });
 
     const cwd =
-      parentContext.cwd && fs.existsSync(parentContext.cwd)
-        ? parentContext.cwd
+      commandContext.cwd && fs.existsSync(commandContext.cwd)
+        ? commandContext.cwd
         : context.cwd && fs.existsSync(context.cwd)
           ? context.cwd
           : process.cwd();
@@ -935,7 +962,7 @@ export class ExecutionEngine extends EventEmitter {
       manifest,
       node,
       mergedParams,
-      parentContext,
+      commandContext,
       '',
       undefined,
       effectiveInputs,
@@ -954,7 +981,7 @@ export class ExecutionEngine extends EventEmitter {
       contextFile,
       mergedParams,
       inputs: effectiveInputs,
-      baseContext: parentContext,
+      baseContext: commandContext,
       parentOutputFile: parentScope.outputFile,
       initialOutput: '',
       initialResolvedTitle,

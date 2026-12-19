@@ -268,10 +268,27 @@ export function defaultExecCmd(bin, args, options = {}) {
     let settled = false;
     let timer;
 
+    const forwardSignal = (sig) => {
+      try {
+        child.kill(sig);
+      } catch {
+        // ignore
+      }
+    };
+    const cleanupSignals = () => {
+      process.removeListener('SIGTERM', onTerm);
+      process.removeListener('SIGINT', onInt);
+    };
+    const onTerm = () => forwardSignal('SIGTERM');
+    const onInt = () => forwardSignal('SIGINT');
+    process.once('SIGTERM', onTerm);
+    process.once('SIGINT', onInt);
+
     if (timeoutMs && timeoutMs > 0) {
       timer = setTimeout(() => {
         if (settled) return;
         settled = true;
+        cleanupSignals();
         try {
           child.kill('SIGTERM');
         } catch {
@@ -302,6 +319,7 @@ export function defaultExecCmd(bin, args, options = {}) {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      cleanupSignals();
       reject(err);
     });
 
@@ -309,6 +327,7 @@ export function defaultExecCmd(bin, args, options = {}) {
       if (settled) return;
       settled = true;
       if (timer) clearTimeout(timer);
+      cleanupSignals();
       resolve({ code: code ?? 1, stdout, stderr });
     });
 

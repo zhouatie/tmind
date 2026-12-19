@@ -5,6 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { buildRunReportMarkdown, formatDuration, main } from '../src/core.mjs';
 import {
+  runParallelCasePool,
+  selectInheritedDeviceSlots,
+} from '../src/parallel.mjs';
+import {
   formatDeviceOptions,
   inferPlatformFromDeviceId,
   parseAdbDevicesOutput,
@@ -14,6 +18,10 @@ import {
   extractLearningsFromReply,
   sanitizeSensitiveText,
 } from '../src/knowledge.mjs';
+import {
+  formatTokenCount,
+  readT3ThreadsTokenUsage,
+} from '../src/usage.mjs';
 
 function makeTmpDir(prefix = 't3-autotest-test-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -1778,4 +1786,478 @@ test('parallel pool closes inline without extra Round-2 LLM finalize turn when c
     assert.match(p, /caseStats\.remainingIds/);
   }
   assert.deepEqual(externalReleased.sort(), ['macmini/DEV-1', 'macmini/DEV-2']);
+});
+
+test('reads T3 SQLite token usage per worker/case/distill, ignores stale turns, and renders Token section in report.md', async () => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const tmp = makeTmpDir();
+  const dbPath = path.join(tmp, 'statev2.sqlite');
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE orchestration_v2_projection_provider_turns (
+      provider_turn_id TEXT PRIMARY KEY,
+      thread_id TEXT NOT NULL,
+      provider_thread_id TEXT NOT NULL,
+      node_id TEXT NOT NULL,
+      run_attempt_id TEXT,
+      ordinal INTEGER NOT NULL,
+      status TEXT NOT NULL,
+      started_at TEXT,
+      completed_at TEXT,
+      payload_json TEXT NOT NULL
+    );
+  `);
+
+  const insertTurn = db.prepare(`
+    INSERT INTO orchestration_v2_projection_provider_turns
+      (provider_turn_id, thread_id, provider_thread_id, node_id, run_attempt_id, ordinal, status, started_at, completed_at, payload_json)
+    VALUES (?, ?, 'pt-1', 'node-1', 'att-1', ?, 'completed', ?, ?, ?)
+  `);
+
+  const oldIso = new Date(Date.now() - 600_000).toISOString();
+  const nowIso = new Date(Date.now() + 200).toISOString();
+
+  // Stale turn from an earlier run on th-c1 (must be ignored by sinceMs filter)
+  insertTurn.run(
+    'pt-old-1',
+    'th-c1',
+    1,
+    oldIso,
+    oldIso,
+    JSON.stringify({
+      ordinal: 1,
+      model: 'magpie/langbase/deepseek-flash',
+      turnTokenUsage: { inputTokens: 999999, cachedInputTokens: 900000, cacheCreationTokens: 0, outputTokens: 5000 },
+      tokenUsage: { usedTokens: 90000, maxTokens: 1000000 },
+    })
+  );
+
+  // Current turns for 2 parallel devices + 1 AI knowledge distill thread
+  insertTurn.run(
+    'pt-c1',
+    'th-c1',
+    2,
+    nowIso,
+    nowIso,
+    JSON.stringify({
+      ordinal: 2,
+      model: 'magpie/langbase/deepseek-flash',
+      nativeTurnRef: { driver: 'pi' },
+      turnTokenUsage: { inputTokens: 2465453, cachedInputTokens: 2420992, cacheCreationTokens: 0, outputTokens: 9598 },
+      tokenUsage: { usedTokens: 81759, maxTokens: 1000000 },
+    })
+  );
+  insertTurn.run(
+    'pt-c2',
+    'th-c2',
+    1,
+    nowIso,
+    nowIso,
+    JSON.stringify({
+      ordinal: 1,
+      model: 'magpie/langbase/deepseek-flash',
+      nativeTurnRef: { driver: 'pi' },
+      turnTokenUsage: { inputTokens: 1097376, cachedInputTokens: 1076864, cacheCreationTokens: 0, outputTokens: 5444 },
+      tokenUsage: { usedTokens: 56530, maxTokens: 1000000 },
+    })
+  );
+  insertTurn.run(
+    'pt-distill',
+    'th-distill',
+    1,
+    nowIso,
+    nowIso,
+    JSON.stringify({
+      ordinal: 1,
+      model: 'magpie/langbase/deepseek-flash',
+      nativeTurnRef: { driver: 'pi' },
+      turnTokenUsage: { inputTokens: 12000, cachedInputTokens: 8000, cacheCreationTokens: 0, outputTokens: 600 },
+      tokenUsage: { usedTokens: 12600, maxTokens: 1000000 },
+    })
+  );
+  db.close();
+
+  // Direct helper checks
+  assert.equal(formatTokenCount(0), '0');
+  assert.equal(formatTokenCount(615), '615');
+  assert.equal(formatTokenCount(9598), '9.6k');
+  assert.equal(formatTokenCount(2475051), '2.48M');
+
+  // Missing DB degrades gracefully to empty Map
+  const missingMap = await readT3ThreadsTokenUsage(['th-c1'], { t3DbPath: path.join(tmp, 'nope.sqlite') });
+  assert.equal(missingMap.size, 0);
+
+  // Full parallel run with knowledge distill
+  const treeFile = path.join(tmp, 'usage.tree.json');
+  fs.writeFileSync(
+    treeFile,
+    JSON.stringify({
+      version: 1,
+      root: {
+        id: 'root',
+        title: 'Token Usage Suite',
+        kind: 'suite',
+        children: [
+          {
+            id: 'c1',
+            title: '首页上下滑动',
+            kind: 'case',
+            enabled: true,
+            children: [{ id: 'c1-s1', title: 'Step 1', kind: 'step', enabled: true }],
+          },
+          {
+            id: 'c2',
+            title: '切换云村页签',
+            kind: 'case',
+            enabled: true,
+            children: [{ id: 'c2-s1', title: 'Step 1', kind: 'step', enabled: true }],
+          },
+        ],
+      },
+    }),
+    'utf-8'
+  );
+
+  const leasedDevices = [
+    {
+      key: 'macmini/DEV-1',
+      hostId: 'macmini',
+      t3HostId: 'host-mini',
+      hostLabel: 'Mac mini',
+      deviceId: 'DEV-1',
+      name: 'iPhone 16 Pro',
+      platform: 'ios',
+    },
+    {
+      key: 'macmini/DEV-2',
+      hostId: 'macmini',
+      t3HostId: 'host-mini',
+      hostLabel: 'Mac mini',
+      deviceId: 'DEV-2',
+      name: 'iPhone 16e',
+      platform: 'ios',
+    },
+  ];
+
+  const run = createRunner(tmp, {
+    t3DbPath: dbPath,
+    execCmd: async (cmd, args, opts) => {
+      if (cmd === 'agent-cli' && args[0] === 'start') {
+        const prompt = String(opts?.stdinText || '');
+        const m = prompt.match(/\((c\d+)\)/);
+        const cid = m ? m[1] : 'c1';
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            threadId: `th-${cid}`,
+            threadLink: `t3://thread/th-${cid}`,
+            reply:
+              cid === 'c1'
+                ? `passed\n<!-- T3_AUTOTEST_CASE_RESULT {"caseId":"c1","status":"passed","nodes":{"c1-s1":"passed"}} -->\n<!-- T3_AUTOTEST_LEARNINGS {"learnings":[{"category":"popup","platform":"ios","trigger":"首页弹出VIP浮层遮挡操作","workaround":"点击遮罩空白处关闭弹窗","verified":true}],"usedIds":[],"invalidatedIds":[]} -->`
+                : `passed\n<!-- T3_AUTOTEST_CASE_RESULT {"caseId":"c2","status":"passed","nodes":{"c2-s1":"passed"}} -->`,
+          }),
+          stderr: '',
+        };
+      }
+      if (cmd === 'agent-cli' && args[0] === 'run' && args.includes('t3-autotest-distill')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            threadId: 'th-distill',
+            reply: JSON.stringify({
+              decisions: [
+                {
+                  action: 'add',
+                  category: 'popup',
+                  platform: 'ios',
+                  trigger: '首页弹出VIP浮层遮挡操作',
+                  workaround: '点击遮罩空白处关闭弹窗',
+                },
+              ],
+              archiveIds: [],
+            }),
+          }),
+          stderr: '',
+        };
+      }
+      return { code: 0, stdout: '{}', stderr: '' };
+    },
+  });
+
+  const res = await run([
+    'run',
+    '--cwd',
+    tmp,
+    '--platform',
+    'ios',
+    '--playbook',
+    'none',
+    '--tree-file',
+    treeFile,
+    '--leased-devices-json',
+    JSON.stringify(leasedDevices),
+  ]);
+  assert.equal(res.code, 0, res.stderr);
+  const out = JSON.parse(res.stdout);
+
+  // Stale turn (999999) must NOT be counted; only current 3 threads (c1 + c2 + distill)
+  assert.equal(out.tokenUsage.inputTokens, 2465453 + 1097376 + 12000);
+  assert.equal(out.tokenUsage.outputTokens, 9598 + 5444 + 600);
+  assert.equal(out.tokenUsage.peakContextTokens, 81759);
+  assert.equal(out.tokenUsage.breakdown.length, 3);
+  assert.equal(out.workers[0].tokenUsage.totalTokens, 2465453 + 9598);
+  assert.equal(out.workers[1].tokenUsage.totalTokens, 1097376 + 5444);
+  assert.equal(out.timing.cases.every((c) => typeof c.tokenUsage?.totalTokens === 'number'), true);
+
+  const md = fs.readFileSync(out.reportPath, 'utf-8');
+  assert.match(md, /- \*\*Token 消耗\*\*: 3\.59M（输入 3\.57M，缓存命中 3\.51M \/ 98\.1%，新输入 69\.0k，输出 15\.6k） · 峰值上下文 81\.8k · 模型 `deepseek-flash`/);
+  assert.match(md, /\| 设备 \| 平台 \| 场景通过 \| 实际执行 \| 等待同步 \| 收尾耗时 \| 总占用 \| Token 消耗 \| 状态 \| T3 会话 \|/);
+  assert.match(md, /\| 场景 \| 执行设备 \| 尝试 \| 耗时 \| 占执行阶段 \| Token 消耗 \| 状态 \|/);
+  assert.match(md, /## Token 消耗明细/);
+  assert.match(md, /\| Mac mini · iPhone 16 Pro \| deepseek-flash \| 1 \| 2\.48M \| 2\.47M \| 2\.42M \(98\.2%\) \| 44\.5k \| 9\.6k \| 81\.8k \|/);
+  assert.match(md, /\| 经验沉淀（AI 提炼） \| deepseek-flash \| 1 \| 12\.6k \|/);
+  assert.match(md, /\| \*\*合计\*\* \| \| \*\*3\*\* \| \*\*3\.59M\*\* \|/);
+  assert.match(md, /\*\*Token 关注点\*\*/);
+  assert.match(md, /单会话峰值上下文达 81\.8k/);
+  assert.match(md, /消耗最高对象为 \*\*Mac mini · iPhone 16 Pro\*\*/);
+});
+
+test('selectInheritedDeviceSlots and run prune inherited devices by selected case platform, explicit platform, and concurrency', async () => {
+  const mixedDevices = [
+    {
+      key: 'macmini/IOS-1',
+      hostId: 'macmini',
+      t3HostId: 'host-mm',
+      hostLabel: 'Mac mini',
+      deviceId: 'IOS-1',
+      name: 'iPhone 16',
+      platform: 'ios',
+      appTarget: 'com.netease.cloudmusicdev',
+    },
+    {
+      key: 'macmini/IOS-2',
+      hostId: 'macmini',
+      t3HostId: 'host-mm',
+      hostLabel: 'Mac mini',
+      deviceId: 'IOS-2',
+      name: 'iPhone 16e',
+      platform: 'ios',
+      appTarget: 'com.netease.cloudmusicdev',
+    },
+    {
+      key: 'macmini/IOS-3',
+      hostId: 'macmini',
+      t3HostId: 'host-mm',
+      hostLabel: 'Mac mini',
+      deviceId: 'IOS-3',
+      name: 'iPhone 17',
+      platform: 'ios',
+      appTarget: 'com.netease.cloudmusicdev',
+    },
+    {
+      key: 'macmini/AND-1',
+      hostId: 'macmini',
+      t3HostId: 'host-mm',
+      hostLabel: 'Mac mini',
+      deviceId: 'AND-1',
+      name: 'XQ DE72',
+      platform: 'android',
+      appTarget: 'com.netease.cloudmusic',
+    },
+  ];
+
+  // 1) Only 1 Android case selected (even with platform=auto) -> ONLY Android device kept
+  const androidOnly = selectInheritedDeviceSlots(mixedDevices, {
+    explicitPlatform: 'auto',
+    selectedCases: [
+      { id: 'entry-2-case-1', title: '入口 2（Android） / 2.1 正文着色' },
+    ],
+  });
+  assert.deepEqual(
+    androidOnly.slots.map((s) => s.key),
+    ['macmini/AND-1']
+  );
+  assert.equal(androidOnly.filteredOutCount, 3);
+
+  // 2) Explicit --platform ios + --concurrency 2 -> 2 iOS devices kept
+  const iosCapped = selectInheritedDeviceSlots(mixedDevices, {
+    explicitPlatform: 'ios',
+    concurrency: 2,
+    hasExplicitConcurrency: true,
+    selectedCases: [
+      { id: 'c1', title: '入口 1（iPhone） / 1.1' },
+      { id: 'c2', title: '入口 1（iPhone） / 1.2' },
+      { id: 'c3', title: '入口 1（iPhone） / 1.3' },
+    ],
+  });
+  assert.deepEqual(
+    iosCapped.slots.map((s) => s.key),
+    ['macmini/IOS-1', 'macmini/IOS-2']
+  );
+
+  // 3) Mixed cases (1 iOS + 1 Android) -> 1 iOS + 1 Android kept (drops 2 idle iOS devices)
+  const mixedPruned = selectInheritedDeviceSlots(mixedDevices, {
+    explicitPlatform: 'auto',
+    selectedCases: [
+      { id: 'c1', title: '入口 1（iPhone） / 1.1' },
+      { id: 'c2', title: '入口 2（Android） / 2.1' },
+    ],
+  });
+  assert.deepEqual(
+    mixedPruned.slots.map((s) => s.key),
+    ['macmini/IOS-1', 'macmini/AND-1']
+  );
+
+  // 4) End-to-end CLI run with 4 inherited devices and only 1 Android case enabled in treeFile
+  const tmp = makeTmpDir();
+  const treeFile = path.join(tmp, 'only-android.tree.json');
+  fs.writeFileSync(
+    treeFile,
+    JSON.stringify({
+      version: 1,
+      title: '正文着色',
+      root: {
+        id: 'root',
+        kind: 'root',
+        title: '正文着色',
+        status: 'pending',
+        enabled: true,
+        children: [
+          {
+            id: 'entry-1',
+            kind: 'entry',
+            title: '入口 1（iPhone）',
+            status: 'skipped',
+            enabled: false,
+            children: [
+              {
+                id: 'entry-1-case-1',
+                kind: 'case',
+                title: '1.1 iOS 场景',
+                status: 'skipped',
+                enabled: false,
+                children: [
+                  { id: 'entry-1-case-1-step-1', kind: 'step', title: '步骤1', status: 'skipped', enabled: false },
+                ],
+              },
+            ],
+          },
+          {
+            id: 'entry-2',
+            kind: 'entry',
+            title: '入口 2（Android）',
+            status: 'pending',
+            enabled: true,
+            children: [
+              {
+                id: 'entry-2-case-1',
+                kind: 'case',
+                title: '2.1 Android 场景',
+                status: 'pending',
+                enabled: true,
+                children: [
+                  { id: 'entry-2-case-1-step-1', kind: 'step', title: '步骤1', status: 'pending', enabled: true },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    }),
+    'utf-8'
+  );
+
+  const startedTitles = [];
+  const run = createRunner(tmp, {
+    execCmd: async (cmd, args) => {
+      if (cmd === 'agent-cli' && args[0] === 'start') {
+        const tIdx = args.indexOf('--title');
+        startedTitles.push(tIdx >= 0 ? args[tIdx + 1] : '');
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            threadId: 'mcp:and-only',
+            threadLink: 't3://thread/and-only',
+            reply: '<!-- T3_AUTOTEST_CASE_RESULT {"caseId":"entry-2-case-1","status":"passed","nodes":{"entry-2-case-1-step-1":"passed"}} -->',
+          }),
+          stderr: '',
+        };
+      }
+      return { code: 0, stdout: '{}', stderr: '' };
+    },
+  });
+
+  const res = await run([
+    'run',
+    '--cwd',
+    tmp,
+    '--platform',
+    'auto',
+    '--playbook',
+    'none',
+    '--tree-file',
+    treeFile,
+    '--leased-devices-json',
+    JSON.stringify(mixedDevices),
+  ]);
+  assert.equal(res.code, 0, res.stderr);
+  const out = JSON.parse(res.stdout);
+  assert.equal(out.parallel, false);
+  assert.equal(out.platform, 'android');
+  assert.equal(out.device, 'macmini/AND-1');
+  assert.equal(out.target, 'com.netease.cloudmusic');
+  assert.equal(startedTitles.length, 1);
+  assert.match(startedTitles[0], /\(android\)/);
+});
+
+test('runParallelCasePool does not retry or finalize when aborted mid-flight', async () => {
+  let aborted = false;
+  let invokeCount = 0;
+  let inFlight = 0;
+  const resolvers = [];
+
+  const res = await runParallelCasePool({
+    slots: [
+      { key: 'mm/D1', hostId: 'mm', t3HostId: 'mm', hostLabel: 'Mac mini', deviceId: 'D1', name: 'iPhone 16', platform: 'ios' },
+      { key: 'mm/D2', hostId: 'mm', t3HostId: 'mm', hostLabel: 'Mac mini', deviceId: 'D2', name: 'iPhone 17', platform: 'ios' },
+    ],
+    cases: [
+      { id: 'c1', title: '入口 1（iPhone） / 1.1', leafIds: ['c1-s1'], lines: ['- (c1-s1) [step] 步骤1'] },
+      { id: 'c2', title: '入口 1（iPhone） / 1.2', leafIds: ['c2-s1'], lines: ['- (c2-s1) [step] 步骤1'] },
+      { id: 'c3', title: '入口 1（iPhone） / 1.3', leafIds: ['c3-s1'], lines: ['- (c3-s1) [step] 步骤1'] },
+    ],
+    basePromptCtx: { cwd: '/tmp', platform: 'ios' },
+    invokeT3: async () => {
+      invokeCount += 1;
+      inFlight += 1;
+      return new Promise((resolve) => {
+        resolvers.push(resolve);
+        if (inFlight === 2) {
+          // Simulate SIGTERM arriving while BOTH workers are simultaneously in flight
+          aborted = true;
+          for (const r of resolvers.splice(0)) {
+            r({ ok: false, exitCode: 143, error: 'agent-cli exit 143', reply: '' });
+          }
+        }
+      });
+    },
+    cwd: '/tmp',
+    title: 'Abort Test',
+    profile: 'fast',
+    model: '',
+    timeoutMs: 60_000,
+    activeTreeFile: '',
+    retryFlaky: true,
+    finalizeCloseDevice: true,
+    knowledgeEnabled: false,
+    isAborted: () => aborted,
+    stderrWrite: () => {},
+  });
+
+  // Must NOT spawn retry/wave-2 calls or finalize calls after abort
+  assert.equal(invokeCount, 2);
+  assert.equal(res.workers.every((w) => w.status === 'stopped'), true);
 });

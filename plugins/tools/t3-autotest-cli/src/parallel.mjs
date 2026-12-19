@@ -252,6 +252,118 @@ export function inferCasePlatform(caseItem) {
   return '';
 }
 
+function takeRoundRobinByPlatform(slots, limit) {
+  if (!Array.isArray(slots) || slots.length <= limit) return slots || [];
+  const buckets = new Map();
+  for (const s of slots) {
+    const plat = String(s?.platform || '').trim().toLowerCase() || 'other';
+    if (!buckets.has(plat)) buckets.set(plat, []);
+    buckets.get(plat).push(s);
+  }
+  const picked = [];
+  const keys = Array.from(buckets.keys());
+  let idx = 0;
+  while (picked.length < limit) {
+    let progressed = false;
+    for (const k of keys) {
+      const list = buckets.get(k);
+      if (idx < list.length && picked.length < limit) {
+        picked.push(list[idx]);
+        progressed = true;
+      }
+    }
+    if (!progressed) break;
+    idx += 1;
+  }
+  return picked;
+}
+
+/**
+ * Filter & prune inherited upstream leased devices according to:
+ * 1. Explicit `--platform` (ios | android)
+ * 2. Inferred platforms & counts of `selectedCases` (avoid spawning idle devices for platforms with 0 selected cases)
+ * 3. Explicit `--concurrency` cap (preserving platform diversity via round-robin)
+ */
+export function selectInheritedDeviceSlots(
+  upstreamDevices,
+  {
+    explicitPlatform = '',
+    concurrency = 0,
+    hasExplicitConcurrency = false,
+    selectedCases = [],
+  } = {}
+) {
+  const input = Array.isArray(upstreamDevices) ? [...upstreamDevices] : [];
+  if (input.length === 0) {
+    return { slots: [], filteredOutCount: 0, noMatchingPlatform: false };
+  }
+
+  let candidates = input;
+  const normalizedExplicit = String(explicitPlatform || '').trim().toLowerCase();
+  if (normalizedExplicit === 'ios' || normalizedExplicit === 'android') {
+    const matched = candidates.filter(
+      (s) => String(s?.platform || '').trim().toLowerCase() === normalizedExplicit
+    );
+    if (matched.length === 0) {
+      return { slots: [], filteredOutCount: input.length, noMatchingPlatform: true };
+    }
+    candidates = matched;
+  }
+
+  if (Array.isArray(selectedCases) && selectedCases.length > 0) {
+    const neededByPlatform = new Map();
+    let genericCount = 0;
+    for (const c of selectedCases) {
+      const p = inferCasePlatform(c);
+      if (p) {
+        neededByPlatform.set(p, (neededByPlatform.get(p) || 0) + 1);
+      } else {
+        genericCount += 1;
+      }
+    }
+
+    if (genericCount === 0 && neededByPlatform.size > 0) {
+      const hasAnyMatchingSlot = candidates.some((s) =>
+        neededByPlatform.has(String(s?.platform || '').trim().toLowerCase())
+      );
+      if (hasAnyMatchingSlot) {
+        const keptCountByPlatform = new Map();
+        const pruned = [];
+        for (const s of candidates) {
+          const p = String(s?.platform || '').trim().toLowerCase();
+          const needed = neededByPlatform.get(p) || 0;
+          if (needed <= 0) continue;
+          const kept = keptCountByPlatform.get(p) || 0;
+          if (kept >= needed) continue;
+          keptCountByPlatform.set(p, kept + 1);
+          pruned.push(s);
+        }
+        if (pruned.length > 0) {
+          candidates = pruned;
+        }
+      }
+    } else if (candidates.length > selectedCases.length) {
+      candidates = takeRoundRobinByPlatform(candidates, selectedCases.length);
+    }
+  }
+
+  const parsedConcurrency = Number(concurrency);
+  if (
+    hasExplicitConcurrency &&
+    Number.isFinite(parsedConcurrency) &&
+    parsedConcurrency >= 1 &&
+    candidates.length > Math.floor(parsedConcurrency)
+  ) {
+    candidates = takeRoundRobinByPlatform(candidates, Math.floor(parsedConcurrency));
+  }
+
+  return {
+    slots: candidates,
+    filteredOutCount: Math.max(0, input.length - candidates.length),
+    noMatchingPlatform: false,
+  };
+}
+
 const ENV_OR_LOGIN_BLOCKER_RE =
   /登录|账号|验证码|滑块|拼图|短信验证|安全验证|风控|原设备|门禁|人机|桥连接|bridge|captcha|sms|mfa|2fa|login|auth.*block|account.*block|device.*unavailable/i;
 
@@ -298,6 +410,7 @@ export async function runParallelCasePool({
   retryFlaky = true,
   finalizeCloseDevice = true,
   knowledgeEnabled = true,
+  isAborted = () => false,
   onReleaseDevice = null,
   onWorkersUpdated,
   stderrWrite,
@@ -422,6 +535,11 @@ export async function runParallelCasePool({
     };
 
     while (true) {
+      if (isAborted()) {
+        workerState.status = 'stopped';
+        flushIdleWait();
+        break;
+      }
       const task = claimNextTask(slot.key, workerState.platform);
       if (!task) {
         // Check if compatible excluded tasks wait in queue, OR another worker is still running a retryable task
@@ -443,7 +561,7 @@ export async function runParallelCasePool({
           const anyOtherRunning = workerStates.some(
             (w) => w.slotKey !== slot.key && w.status === 'running'
           );
-          if (anyOtherRunning) {
+          if (anyOtherRunning && !isAborted()) {
             if (!idleStartedAtMs) idleStartedAtMs = Date.now();
             await new Promise((r) => setTimeout(r, 50));
             continue;
@@ -569,6 +687,11 @@ export async function runParallelCasePool({
       }
 
       workerState.inFlightTask = null;
+      if (isAborted() || res?.aborted) {
+        workerState.status = 'stopped';
+        emitWorkers();
+        break;
+      }
       workerState.casesRun += 1;
       if (res.reply) {
         workerState.lastReply = res.reply;
@@ -620,6 +743,7 @@ export async function runParallelCasePool({
         runner: workerState.deviceLabel,
         slotKey: slot.key,
         platform: workerState.platform,
+        t3ThreadId: workerState.t3ThreadId || '',
         attempt: task.attempts,
         status: isBlockedCase ? 'blocked' : caseFailed ? 'failed' : 'passed',
         startedAt: new Date(caseStartedAtMs).toISOString(),
@@ -695,9 +819,11 @@ export async function runParallelCasePool({
     const finalizeStartedAtMs = Date.now();
     try {
       if (
+        !isAborted() &&
         finalizeCloseDevice &&
         workerState.t3ThreadId &&
         workerState.status !== 'failed' &&
+        workerState.status !== 'stopped' &&
         !workerState.closedInline
       ) {
         try {

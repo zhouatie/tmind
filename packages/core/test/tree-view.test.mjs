@@ -478,3 +478,146 @@ test('readTreeViewFile preserves runner metadata and settleRunningTreeViewNodes 
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('ExecutionEngine.runNode preserves isolated tree-select file on rerun and uses upstream tree when refreshed', async () => {
+  const prevHome = process.env.TMIND_HOME;
+  const tmpDir = makeTmpDir();
+  process.env.TMIND_HOME = path.join(tmpDir, '.tmind');
+  try {
+    const upstreamTree = path.join(tmpDir, 'upstream.tree.json');
+    const run1Tree = path.join(tmpDir, 'run1.progress.tree.json');
+    const run2Tree = path.join(tmpDir, 'run2.progress.tree.json');
+    const run3Tree = path.join(tmpDir, 'run3.progress.tree.json');
+
+    const treeData = {
+      version: 1,
+      title: '导图测试',
+      root: {
+        id: 'root',
+        kind: 'root',
+        title: '导图测试',
+        status: 'pending',
+        enabled: true,
+        children: [
+          { id: 'c1', kind: 'case', title: '用例1', status: 'pending', enabled: true },
+          { id: 'c2', kind: 'case', title: '用例2', status: 'pending', enabled: true },
+        ],
+      },
+    };
+    fs.writeFileSync(upstreamTree, JSON.stringify(treeData, null, 2), 'utf-8');
+    // Set upstream mtime slightly in the past so isolated run1 tree is clearly newer
+    const past = new Date(Date.now() - 10_000);
+    fs.utimesSync(upstreamTree, past, past);
+
+    const recordFile = path.join(tmpDir, 'received-tree-files.txt');
+    const runnerScript = path.join(tmpDir, 'fake-runner.mjs');
+    fs.writeFileSync(
+      runnerScript,
+      `
+import fs from 'node:fs';
+const inputTree = process.argv[2];
+const outTree = process.argv[3];
+fs.appendFileSync(${JSON.stringify(recordFile)}, inputTree + '\\n', 'utf-8');
+fs.copyFileSync(inputTree, outTree);
+if (process.env.TMIND_CONTEXT_FILE) {
+  fs.writeFileSync(process.env.TMIND_CONTEXT_FILE, JSON.stringify({ treeViewFile: outTree }), 'utf-8');
+}
+console.log(JSON.stringify({ ok: true, treeViewFile: outTree }));
+`,
+      'utf-8'
+    );
+
+    const toolManifest = {
+      id: 'selectable-runner',
+      name: 'Selectable Runner',
+      description: 'Test selectable tree rerun',
+      category: 'test',
+      mode: 'oneshot',
+      scope: 'global',
+      treeViewSelectable: true,
+      treeViewFile: '{{output.json.treeViewFile || output.context.treeViewFile || context.treeViewFile}}',
+      provides: {
+        treeViewFile: '{{output.json.treeViewFile || output.context.treeViewFile}}',
+      },
+      params: [{ key: 'outTree', label: 'Out Tree', type: 'text' }],
+      command: `node ${JSON.stringify(runnerScript)} {{shell:context.treeViewFile}} {{shell:params.outTree}}`,
+    };
+
+    const registry = {
+      async listTools() {
+        return [{ manifest: toolManifest, available: true, source: 'test' }];
+      },
+    };
+    const engine = new ExecutionEngine(registry);
+
+    const workflowDoc = {
+      id: 'wf-rerun-tree',
+      name: 'Rerun Tree Test',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      nodes: [
+        { id: 'root', parentId: null, kind: 'root', title: 'Root', params: {}, createdAt: '' },
+        {
+          id: 'n1',
+          parentId: 'root',
+          kind: 'tool',
+          toolId: 'selectable-runner',
+          title: 'Runner',
+          params: { outTree: run1Tree },
+          createdAt: '',
+        },
+      ],
+    };
+
+    // Attempt 1: receives upstreamTree, writes isolated run1Tree
+    const r1 = await engine.runNode(workflowDoc, 'n1', {
+      runId: 'run_test',
+      baseContext: { treeViewFile: upstreamTree },
+    });
+    assert.equal(r1.status, 'success');
+    assert.equal(r1.treeViewFile, run1Tree);
+
+    // User runs tree-select on n1 (mutates run1Tree to disable c1, keep only c2)
+    updateTreeViewSelection(run1Tree, { nodeId: 'c1', enabled: false, cascade: true });
+    const afterSelect = new Date(Date.now() - 5_000);
+    fs.utimesSync(run1Tree, afterSelect, afterSelect);
+
+    // Attempt 2: rerun n1 -> MUST inherit run1Tree (with c1 disabled), NOT upstreamTree
+    const r2 = await engine.runNode(workflowDoc, 'n1', {
+      runId: 'run_test',
+      baseContext: { treeViewFile: upstreamTree },
+      paramOverrides: { outTree: run2Tree },
+    });
+    assert.equal(r2.status, 'success');
+    assert.equal(r2.treeViewFile, run2Tree);
+    const run2Parsed = readTreeViewFile(run2Tree);
+    assert.equal(run2Parsed.tree.root.children[0].enabled, false);
+    assert.equal(run2Parsed.tree.root.children[1].enabled, true);
+
+    // Now upstreamTree is regenerated (newer mtime than run2Tree)
+    fs.writeFileSync(upstreamTree, JSON.stringify(treeData, null, 2), 'utf-8');
+    const future = new Date(Date.now() + 5_000);
+    fs.utimesSync(upstreamTree, future, future);
+
+    // Attempt 3: rerun n1 -> MUST pick up fresh upstreamTree (both c1 & c2 enabled)
+    const r3 = await engine.runNode(workflowDoc, 'n1', {
+      runId: 'run_test',
+      baseContext: { treeViewFile: upstreamTree },
+      paramOverrides: { outTree: run3Tree },
+    });
+    assert.equal(r3.status, 'success');
+    const run3Parsed = readTreeViewFile(run3Tree);
+    assert.equal(run3Parsed.tree.root.children[0].enabled, true);
+    assert.equal(run3Parsed.tree.root.children[1].enabled, true);
+
+    const received = fs.readFileSync(recordFile, 'utf-8').trim().split('\n');
+    assert.deepEqual(received, [upstreamTree, run1Tree, upstreamTree]);
+  } finally {
+    if (prevHome === undefined) {
+      delete process.env.TMIND_HOME;
+    } else {
+      process.env.TMIND_HOME = prevHome;
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

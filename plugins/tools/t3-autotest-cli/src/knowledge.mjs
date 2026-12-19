@@ -867,6 +867,7 @@ export async function distillKnowledge(
   }
 
   let usedAiDistill = false;
+  let distillThreadId = '';
   let distilled = null;
 
   if (useAi && typeof execCmd === 'function') {
@@ -898,6 +899,14 @@ export async function distillKnowledge(
       );
 
       if (res.code === 0) {
+        try {
+          const outer = JSON.parse(String(res.stdout || '').trim());
+          if (outer && typeof outer === 'object') {
+            distillThreadId = String(outer.threadId || outer.t3ThreadId || '').trim();
+          }
+        } catch {
+          // ignore
+        }
         const parsed = extractJsonObjectSafe(res.stdout);
         if (parsed && Array.isArray(parsed.decisions)) {
           const now = new Date().toISOString();
@@ -1018,6 +1027,7 @@ export async function distillKnowledge(
     ok: true,
     skipped: false,
     usedAiDistill,
+    ...(distillThreadId ? { distillThreadId } : {}),
     scope: saved.scope,
     mode: normalizedMode,
     processedInbox: inboxRecords.length,
