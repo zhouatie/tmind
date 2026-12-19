@@ -2340,7 +2340,7 @@ skillCmd
 
 skillCmd
   .command('install')
-  .description('Install built-in tmind skills (e.g. tmind-pipeline, tmind-tool) into an Agent skills directory')
+  .description('Install built-in tmind skills (e.g. tmind, tmind-pipeline) into an Agent skills directory')
   .option(
     '--dir <path>',
     'Target skills directory (defaults to ~/.agents/skills; e.g. ~/.claude/skills or ~/.pi/agent/skills)'

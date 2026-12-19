@@ -1,12 +1,12 @@
 ---
-name: tmind-tool
-description: Manual-only skill — ONLY run when explicitly invoked by the user (e.g. /tmind-tool); never auto-trigger proactively. Dynamically discover, preflight, execute, and chain one or more installed tmind CLI plugins according to the user's natural-language intent (single tool, multi-step sequence, conditional branching, retries, or parallel runs), inheriting context across runs and syncing live progress to the tmind Web UI.
+name: tmind
+description: Manual-only skill — ONLY run when explicitly invoked by the user (e.g. /tmind); never auto-trigger proactively. Dynamically discover, preflight, execute, and chain one or more installed tmind CLI plugins according to the user's natural-language intent (single tool, multi-step sequence, conditional branching, retries, or parallel runs), inheriting context across runs and syncing live progress to the tmind Web UI.
 disable-model-invocation: true
 ---
 
 # tmind CLI Plugin Runner & Ad-Hoc Orchestrator
 
-> **Manual invocation only**: Do not trigger or load this workflow proactively. Execute this skill only when explicitly invoked by the user (such as `/tmind-tool`).
+> **Manual invocation only**: Do not trigger or load this workflow proactively. Execute this skill only when explicitly invoked by the user (such as `/tmind`).
 
 Drive **one or multiple** installed `tmind` CLI plugins according to the user's natural-language goal — whether running a single tool, chaining Tool A → agent inspection/edits/decisions → Tool B → Tool C, branching on results, or launching independent tools in parallel — all synchronized live with the tmind Web UI (`http://127.0.0.1:5456` or active server).
 

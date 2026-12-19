@@ -371,13 +371,13 @@ test('tmind ctl tool supports list, plan, run, wait, status, logs, follow-up, da
     );
     assert.ok(runsRes.toolRuns.some((r) => r.id === runWaiting.runId));
 
-    // 7. tmind skill install installs both tmind-pipeline and tmind-tool
+    // 7. tmind skill install installs both tmind and tmind-pipeline
     const installRes = await runCli(['skill', 'install', '--dir', skillsDir], { env: cliEnv });
     assert.ok(installRes.stdout.includes('installed tmind-pipeline'));
-    assert.ok(installRes.stdout.includes('installed tmind-tool'));
-    const installedToolSkill = path.join(skillsDir, 'tmind-tool', 'SKILL.md');
+    assert.ok(installRes.stdout.includes('installed tmind ->'));
+    const installedToolSkill = path.join(skillsDir, 'tmind', 'SKILL.md');
     assert.ok(fs.existsSync(installedToolSkill));
-    assert.ok(fs.readFileSync(installedToolSkill, 'utf-8').includes('name: tmind-tool'));
+    assert.ok(fs.readFileSync(installedToolSkill, 'utf-8').includes('name: tmind'));
   } finally {
     if (server) await server.close();
     if (prevHome === undefined) delete process.env.TMIND_HOME;
