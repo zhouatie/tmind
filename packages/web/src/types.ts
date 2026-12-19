@@ -4,13 +4,34 @@ export type ToolParamType =
   | 'directory'
   | 'file'
   | 'select'
+  | 'multiselect'
   | 'boolean'
   | 'number'
   | 'table';
 
+export type ToolParamOptionBadgeTone =
+  | 'neutral'
+  | 'accent'
+  | 'success'
+  | 'warning'
+  | 'danger';
+
 export interface ToolParamOption {
   label: string;
   value: string;
+  group?: string;
+  groupPath?: string[];
+  meta?: string;
+  badge?: string;
+  badgeTone?: ToolParamOptionBadgeTone;
+  disabled?: boolean;
+}
+
+export interface NodeExternalLink {
+  label: string;
+  url: string;
+  status?: string;
+  meta?: string;
 }
 
 export interface ToolConfigTableInheritDisplay {
@@ -37,7 +58,11 @@ export interface ToolConfigTableColumn {
 export interface ToolConfigTableRowMeta {
   id: string;
   label: string;
+  group?: string;
+  groupPath?: string[];
   meta?: string;
+  badge?: string;
+  badgeTone?: ToolParamOptionBadgeTone;
   lockedColumns?: Record<string, string | boolean>;
   allowedOptions?: Record<string, string[]>;
 }
@@ -65,6 +90,7 @@ export interface ToolParamField {
   visibleWhen?: ToolParamVisibilityCondition | ToolParamVisibilityCondition[];
   columns?: ToolConfigTableColumn[];
   rows?: ToolConfigTableRowMeta[];
+  treeCheckColumn?: string;
 }
 
 export interface ToolFollowUpConfig {
@@ -117,6 +143,7 @@ export interface ToolManifest {
   consumes?: string[];
   configMeta?: Record<string, unknown>;
   externalUrl?: string;
+  externalLinks?: string;
   treeViewFile?: string;
   treeViewSelectable?: boolean;
   treeViewEditable?: boolean;
@@ -223,6 +250,7 @@ export interface NodeRuntimeState {
   logFile?: string;
   resolvedTitle?: string;
   externalUrl?: string;
+  externalLinks?: NodeExternalLink[];
   treeViewFile?: string;
   resolvedContext?: Record<string, string>;
   error?: string;

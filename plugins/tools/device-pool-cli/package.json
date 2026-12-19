@@ -1,0 +1,16 @@
+{
+  "name": "device-pool-cli",
+  "version": "0.1.0",
+  "description": "Multi-host device & simulator pool manager with atomic leases, dead-PID garbage collection, and optional account slot isolation.",
+  "type": "module",
+  "bin": {
+    "device-pool": "./bin/device-pool.mjs",
+    "device-pool-cli": "./bin/device-pool.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

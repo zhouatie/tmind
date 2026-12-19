@@ -374,3 +374,198 @@ test('run orchestrates multi-case tree in a single T3 thread and updates progres
   assert.equal(calls.length, 4);
   assert.equal(calls[3].args[0], 'send');
 });
+
+test('run executes decoupled case groups in parallel across MBP and Mac mini devices with flaky retry & lease release', async () => {
+  const tmp = makeTmpDir();
+  const contextFile = path.join(tmp, 'tmind-context.json');
+  const treeFile = path.join(tmp, 'batch.tree.json');
+  fs.writeFileSync(
+    treeFile,
+    JSON.stringify({
+      version: 1,
+      root: {
+        id: 'root',
+        title: 'Batch Regression',
+        kind: 'suite',
+        children: [
+          {
+            id: 'case-1',
+            title: 'Feed Flow',
+            kind: 'case',
+            enabled: true,
+            children: [
+              { id: 'c1-s1', title: 'Step 1', kind: 'step', enabled: true },
+              { id: 'c1-s2', title: 'Step 2', kind: 'assert', enabled: true },
+            ],
+          },
+          {
+            id: 'case-2',
+            title: 'Search Flow',
+            kind: 'case',
+            enabled: true,
+            children: [
+              { id: 'c2-s1', title: 'Step 1', kind: 'step', enabled: true },
+              { id: 'c2-s2', title: 'Step 2', kind: 'assert', enabled: true },
+            ],
+          },
+          {
+            id: 'case-3',
+            title: 'Profile Flow',
+            kind: 'case',
+            enabled: true,
+            children: [{ id: 'c3-s1', title: 'Step 1', kind: 'step', enabled: true }],
+          },
+        ],
+      },
+    }),
+    'utf-8'
+  );
+
+  let releasedLeaseId = '';
+  let threadSeq = 0;
+  let case2Attempts = 0;
+  const caseExecutedByThread = {};
+  const mockExecCmd = async (cmd, args, opts) => {
+    if (cmd === 'device-pool' && args[0] === 'acquire') {
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          ok: true,
+          leaseId: 'lease-batch-1',
+          devices: [
+            {
+              key: 'local/MBP-IOS-1',
+              hostId: 'local',
+              t3HostId: 'local',
+              hostLabel: 'MBP',
+              hostKind: 'local',
+              deviceId: 'MBP-IOS-1',
+              name: 'iPhone 16 Pro #1',
+              platform: 'ios',
+              kind: 'simulator',
+              booted: true,
+              accountId: 'qa-1',
+              accountEnvNotes: '账号 qa_1',
+            },
+            {
+              key: 'macmini/MINI-IOS-1',
+              hostId: 'macmini',
+              t3HostId: 'macmini',
+              hostLabel: 'Mac mini',
+              hostKind: 'ssh',
+              sshTarget: 'dev@macmini.local',
+              deviceId: 'MINI-IOS-1',
+              name: 'iPhone 16 Pro #1',
+              platform: 'ios',
+              kind: 'simulator',
+              booted: true,
+              accountId: 'qa-2',
+              accountEnvNotes: '账号 qa_2',
+            },
+          ],
+        }),
+        stderr: '',
+      };
+    }
+    if (cmd === 'device-pool' && args[0] === 'release') {
+      releasedLeaseId = args[args.indexOf('--lease') + 1];
+      return { code: 0, stdout: JSON.stringify({ ok: true, released: true }), stderr: '' };
+    }
+    if (cmd === 'agent-cli' && args[0] === 'start') {
+      threadSeq += 1;
+      const tid = `thread-w${threadSeq}`;
+      const prompt = String(opts.stdinText || '');
+      const caseMatch = prompt.match(/case-\d+/);
+      const cid = caseMatch ? caseMatch[0] : 'case-1';
+      caseExecutedByThread[cid] = (caseExecutedByThread[cid] || []).concat(tid);
+      if (cid === 'case-2') {
+        case2Attempts += 1;
+        if (case2Attempts === 1) {
+          return {
+            code: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              exitCode: 0,
+              threadId: tid,
+              threadLink: `t3://thread/${tid}`,
+              reply: `Flaky failure.\n<!-- T3_AUTOTEST_CASE_RESULT {"caseId":"case-2","status":"failed"} -->`,
+            }),
+            stderr: '',
+          };
+        }
+      }
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          ok: true,
+          exitCode: 0,
+          threadId: tid,
+          threadLink: `t3://thread/${tid}`,
+          reply: `${cid} passed.\n<!-- T3_AUTOTEST_CASE_RESULT {"caseId":"${cid}","status":"passed"} -->`,
+        }),
+        stderr: '',
+      };
+    }
+    if (cmd === 'agent-cli' && args[0] === 'send') {
+      const tid = args[args.indexOf('--thread') + 1];
+      const msg = args[args.indexOf('--message') + 1] || '';
+      if (msg.includes('device_close')) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({ ok: true, exitCode: 0, threadId: tid, reply: 'Closed cleanly.' }),
+          stderr: '',
+        };
+      }
+      const caseMatch = msg.match(/case-\d+/);
+      const cid = caseMatch ? caseMatch[0] : 'case-3';
+      caseExecutedByThread[cid] = (caseExecutedByThread[cid] || []).concat(tid);
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          ok: true,
+          exitCode: 0,
+          threadId: tid,
+          threadLink: `t3://thread/${tid}`,
+          reply: `${cid} passed on retry/next.\n<!-- T3_AUTOTEST_CASE_RESULT {"caseId":"${cid}","status":"passed"} -->`,
+        }),
+        stderr: '',
+      };
+    }
+    return { code: 127, stdout: '', stderr: '' };
+  };
+
+  const run = createRunner(tmp, {
+    execCmd: mockExecCmd,
+    env: { TMIND_CONTEXT_FILE: contextFile },
+  });
+
+  const res = await run([
+    'run',
+    '--cwd',
+    tmp,
+    '--platform',
+    'ios',
+    '--device-mode',
+    'auto',
+    '--concurrency',
+    '2',
+    '--tree-file',
+    treeFile,
+  ]);
+  assert.equal(res.code, 0, res.stderr);
+  const out = JSON.parse(res.stdout);
+  assert.equal(out.ok, true);
+  assert.equal(out.parallel, true);
+  assert.equal(out.workers.length, 2);
+  assert.equal(out.externalLinks.length, 2);
+  assert.equal(out.treeStats.passed, 5);
+  assert.equal(out.treeStats.failed, 0);
+  assert.equal(releasedLeaseId, 'lease-batch-1');
+  // case-2 failed on its first worker and was retried on the OTHER worker!
+  assert.equal(caseExecutedByThread['case-2'].length, 2);
+  assert.notEqual(caseExecutedByThread['case-2'][0], caseExecutedByThread['case-2'][1]);
+
+  const ctx = JSON.parse(fs.readFileSync(contextFile, 'utf-8'));
+  const ctxLinks = JSON.parse(ctx.externalLinks);
+  assert.equal(ctxLinks.length, 2);
+});

@@ -20,7 +20,14 @@ function readTextFileSafe(filePath, { cwd = '', fs: fsImpl = fs, maxChars = 4000
   }
 }
 
-export function buildCoreCapabilityGuide({ platform = 'auto', device = '', target = '' } = {}) {
+export function buildCoreCapabilityGuide({
+  platform = 'auto',
+  device = '',
+  hostId = '',
+  deviceLabel = '',
+  parallelWorker = false,
+  target = '',
+} = {}) {
   if (platform === 'web') {
     return `## T3 Code 自动化执行规范（Web 浏览器）
 1. **优先使用 T3 Code 内置浏览器工具**（\`preview_status\` → \`preview_open\`），让用户可在共享预览面板实时观察操作过程。
@@ -30,8 +37,14 @@ export function buildCoreCapabilityGuide({ platform = 'auto', device = '', targe
   }
 
   const deviceHint = device
-    ? `目标设备优先选用 \`${device}\`（如在 \`device_list\` 中存在请直接传入对应 \`hostId\` 与 \`deviceId\`）。`
+    ? hostId
+      ? `**必须严格绑定指定设备**：\`hostId="${hostId}"\`，\`deviceId="${device}"\`${deviceLabel ? `（${deviceLabel}）` : ''}。请直接传这两个参数调用 \`device_open\`，**严禁打开或触碰其他设备**。`
+      : `目标设备优先选用 \`${device}\`（如在 \`device_list\` 中存在请直接传入对应 \`hostId\` 与 \`deviceId\`）。`
     : '先调用 `device_list` 查看可用设备，优先选用已启动（Booted）的目标平台模拟器。';
+
+  const parallelNotice = parallelWorker
+    ? `\n5. **多设备并行隔离约束**：当前有多个并行 Worker 同时在各自独占的模拟器上执行其他解耦用例，你只能操作分配给你的设备（\`${hostId || 'local'}/${device}\`），绝不抢占其他设备会话。`
+    : '';
 
   const targetHint = target
     ? `目标应用 / 入口：\`${target}\`（调用 \`open\` 启动或深链直达）。`
@@ -39,13 +52,13 @@ export function buildCoreCapabilityGuide({ platform = 'auto', device = '', targe
 
   return `## T3 Code 自动化执行规范（Device / agent-device）
 1. **必须通过 T3 Code 内置 Device 工具驱动模拟器**，让用户可在 T3 Code 右侧 Device 面板实时观看整个测试过程：
-   - 第一步：调用 \`device_list\` 获取设备 \`hostId\` 与 \`deviceId\`（${deviceHint}）。
+   - 第一步：${hostId && device ? `直接调用 \`device_open({ hostId: "${hostId}", deviceId: "${device}" })\` 绑定专属设备（若需确认可用性可先 \`device_list({ hostId: "${hostId}" })\`）。` : `调用 \`device_list\` 获取设备 \`hostId\` 与 \`deviceId\`（${deviceHint}）。`}
    - 第二步：调用 \`device_open\` 绑定设备，获取返回的专属 \`agent-device\` 命令路径。
    - 第三步：使用该 \`agent-device\` 命令执行全部 UI 交互（如 \`open\`、\`snapshot\`、\`press\`、\`fill\`、\`scroll\`、\`metro reload\` 等；先 \`open <app>\` 再操作）。
    - 第四步：每次关键操作前后调用 \`device_screenshot\` 查看屏幕，基于真实画面与 UI 树共同判定断言，禁止仅凭猜测下结论。
 2. **禁止绕过 Device 工具**直接用 \`xcrun simctl\` / \`adb\` / \`idb\` 模拟点击、输入或截屏（但可用于构建、安装、日志查看、端口转发等 \`agent-device\` 不覆盖的辅助操作）。
 3. **禁止多会话抢占**：同一台设备只保持当前 T3 Code \`device_open\` 建立的会话，不要同时拉起其他自动化框架的独占设备会话。
-4. ${targetHint}`;
+4. ${targetHint}${parallelNotice}`;
 }
 
 export function buildTreeMarkGuide(treeFile, activeCase = null) {
@@ -138,6 +151,9 @@ export function buildInitialTestPrompt(ctx, deps = {}) {
     buildCoreCapabilityGuide({
       platform: ctx.platform,
       device: ctx.device,
+      hostId: ctx.hostId,
+      deviceLabel: ctx.deviceLabel,
+      parallelWorker: Boolean(ctx.parallelWorker),
       target: ctx.target,
     })
   );
@@ -162,7 +178,9 @@ export function buildInitialTestPrompt(ctx, deps = {}) {
   const metaLines = [
     ctx.cwd ? `- 工作目录: \`${ctx.cwd}\`` : '',
     `- 目标平台: \`${ctx.platform || 'auto'}\``,
-    ctx.device ? `- 目标设备 / 模拟器: \`${ctx.device}\`` : '',
+    ctx.hostId ? `- 目标宿主机 (hostId): \`${ctx.hostId}\`` : '',
+    ctx.device ? `- 目标设备 / 模拟器 (deviceId): \`${ctx.device}\`` : '',
+    ctx.deviceLabel ? `- 设备显示名: \`${ctx.deviceLabel}\`` : '',
     ctx.target ? `- 目标应用 / URL: \`${ctx.target}\`` : '',
     ctx.metroPort ? `- 本地 Metro 端口: \`${ctx.metroPort}\`` : '',
     ctx.h5Url ? `- 本地 H5 地址: \`${ctx.h5Url}\`` : '',
@@ -170,8 +188,12 @@ export function buildInitialTestPrompt(ctx, deps = {}) {
   ].filter(Boolean);
   sections.push(`## 测试上下文\n${metaLines.join('\n')}`);
 
-  if (ctx.envNotes && ctx.envNotes.trim()) {
-    sections.push(`## 已准备的环境与前置说明（请直接复用，无需盲猜）\n${ctx.envNotes.trim()}`);
+  const mergedEnvNotes = [ctx.envNotes, ctx.accountEnvNotes]
+    .map((s) => String(s || '').trim())
+    .filter(Boolean)
+    .join('\n\n');
+  if (mergedEnvNotes) {
+    sections.push(`## 已准备的环境与前置说明（请直接复用，无需盲猜）\n${mergedEnvNotes}`);
   }
 
   // 4. Test scope
@@ -247,7 +269,10 @@ export function buildCaseContinuePrompt({
   treeViewFile,
   platform,
   device,
+  hostId = '',
+  deviceLabel = '',
 }) {
+  const deviceDesc = [hostId, device].filter(Boolean).join('/');
   return `继续执行下一个导图场景（第 ${caseIndex + 1}/${totalCases} 个）：**${activeCase.title}**（共 ${activeCase.leafIds.length} 项）
 
 请直接复用本会话已经建立的 \`device_open\` / \`agent-device\` 会话、App 状态与账号登录态，无需重新初始化。
@@ -259,10 +284,23 @@ ${buildTreeMarkGuide(treeViewFile, activeCase)}
 
 ## 本场景要求
 1. 严格仅执行本场景的 ${activeCase.leafIds.length} 个步骤与断言（勿提前执行后续场景）。
-2. 目标平台/设备：\`${platform || 'auto'}\`${device ? ` / \`${device}\`` : ''}；每次关键判定以真实截图或 UI 树为准。
-3. 每开始/完成一个节点立即调用 \`t3-autotest-cli tree mark\` 更新导图。
+2. 目标平台/设备：\`${platform || 'auto'}\`${deviceDesc ? ` / \`${deviceDesc}\`` : ''}${deviceLabel ? `（${deviceLabel}）` : ''}；每次关键判定以真实截图或 UI 树为准。
+3. 每开始/完成一个节点立即调用 \`t3-autotest-cli tree mark\` 更新导图${deviceLabel ? `（可在 \`--note\` 中带设备名 \`[${deviceLabel}]\`）` : ''}。
 4. 完成后输出简短中文结论，并在末尾附上：
    \`<!-- T3_AUTOTEST_CASE_RESULT {"caseId":"${activeCase.id}","status":"passed|failed|blocked","nodes":{...}} -->\``;
+}
+
+export function buildWorkerFinalizePrompt({ hostId = '', device = '', deviceLabel = '' }) {
+  const closeCall =
+    hostId && device
+      ? `\`device_close({ hostId: "${hostId}", deviceId: "${device}", shutdown: false })\``
+      : '`device_close({ shutdown: false })`';
+  return `分配给本设备${deviceLabel ? `（${deviceLabel}）` : ''}的全部并行测试场景已执行完毕。
+
+请快速收尾：
+1. 如本轮有临时注入的 mock / 开关 / 状态改写，请恢复原状。
+2. 调用 ${closeCall} 释放本会话的设备面板占用（注意 \`shutdown: false\`，保持模拟器热备不关机）。
+3. 输出本设备的简短执行汇总。`;
 }
 
 export function buildFinalizePrompt({ treeViewFile, progressStats }) {

@@ -22,6 +22,59 @@ export function readTreeFile(filePath, fsImpl = fs) {
   }
 }
 
+const TREE_LOCK_TIMEOUT_MS = 10_000;
+const TREE_STALE_LOCK_MS = 30_000;
+
+function sleepSync(ms) {
+  const sab = new SharedArrayBuffer(4);
+  const ia = new Int32Array(sab);
+  Atomics.wait(ia, 0, 0, Math.max(1, ms));
+}
+
+export function withTreeLock(filePath, fn, fsImpl = fs) {
+  if (!filePath || fsImpl !== fs) {
+    return fn();
+  }
+  const lockDir = `${filePath}.lock`;
+  fsImpl.mkdirSync(path.dirname(filePath), { recursive: true });
+  const deadline = Date.now() + TREE_LOCK_TIMEOUT_MS;
+  let acquired = false;
+
+  while (!acquired) {
+    try {
+      fsImpl.mkdirSync(lockDir);
+      acquired = true;
+    } catch (err) {
+      if (err?.code !== 'EEXIST') {
+        throw err;
+      }
+      try {
+        const stat = fsImpl.statSync(lockDir);
+        if (Date.now() - stat.mtimeMs > TREE_STALE_LOCK_MS) {
+          fsImpl.rmSync(lockDir, { recursive: true, force: true });
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`等待导图文件锁超时: ${lockDir}`);
+      }
+      sleepSync(12 + Math.floor(Math.random() * 24));
+    }
+  }
+
+  try {
+    return fn();
+  } finally {
+    try {
+      fsImpl.rmSync(lockDir, { recursive: true, force: true });
+    } catch {
+      // ignore unlock cleanup failure
+    }
+  }
+}
+
 export function writeTreeFileAtomic(filePath, doc, fsImpl = fs) {
   fsImpl.mkdirSync(path.dirname(filePath), { recursive: true });
   doc.updatedAt = new Date().toISOString();
@@ -139,30 +192,36 @@ function applyStatusToNode(
 }
 
 export function resetTreeStatuses(filePath, fsImpl = fs) {
-  const doc = readTreeFile(filePath, fsImpl);
-  if (!doc) {
-    throw new Error(`找不到有效的树文件: ${filePath}`);
-  }
-  const walk = (node, ancestorEnabled = true) => {
-    const effectiveEnabled = ancestorEnabled && node.enabled !== false;
-    delete node.error;
-    delete node.durationMs;
-    delete node.startedAt;
-    delete node.finishedAt;
-    delete node.logSnippet;
-    delete node.screenshotPath;
-    delete node.reportPath;
-    delete node.note;
-    node.status = effectiveEnabled ? 'pending' : 'skipped';
-    if (Array.isArray(node.children)) {
-      for (const child of node.children) {
-        walk(child, effectiveEnabled);
+  return withTreeLock(
+    filePath,
+    () => {
+      const doc = readTreeFile(filePath, fsImpl);
+      if (!doc) {
+        throw new Error(`找不到有效的树文件: ${filePath}`);
       }
-    }
-  };
-  walk(doc.root, true);
-  syncNodeRollup(doc.root, true);
-  return writeTreeFileAtomic(filePath, doc, fsImpl);
+      const walk = (node, ancestorEnabled = true) => {
+        const effectiveEnabled = ancestorEnabled && node.enabled !== false;
+        delete node.error;
+        delete node.durationMs;
+        delete node.startedAt;
+        delete node.finishedAt;
+        delete node.logSnippet;
+        delete node.screenshotPath;
+        delete node.reportPath;
+        delete node.note;
+        node.status = effectiveEnabled ? 'pending' : 'skipped';
+        if (Array.isArray(node.children)) {
+          for (const child of node.children) {
+            walk(child, effectiveEnabled);
+          }
+        }
+      };
+      walk(doc.root, true);
+      syncNodeRollup(doc.root, true);
+      return writeTreeFileAtomic(filePath, doc, fsImpl);
+    },
+    fsImpl
+  );
 }
 
 export function prepareIsolatedRunTree(sourceTreeFile, runDir, fsImpl = fs) {
@@ -204,37 +263,43 @@ export function markTreeNode(
       `无效状态 "${status}"，允许值：${Array.from(VALID_TREE_STATUSES).join(', ')}`
     );
   }
-  const doc = readTreeFile(filePath, fsImpl);
-  if (!doc) {
-    throw new Error(`找不到有效的树文件: ${filePath}`);
-  }
-  const target = findNodeById(doc.root, nodeId);
-  if (!target) {
-    throw new Error(`树文件中未找到节点 "${nodeId}"`);
-  }
-  const nowIso = new Date().toISOString();
-  const children = Array.isArray(target.children) ? target.children : [];
-  if (children.length > 0 && cascade) {
-    const leaves = collectEnabledLeaves(target, true, []);
-    for (const leaf of leaves) {
-      applyStatusToNode(
-        leaf,
-        { status, error, screenshotPath, reportPath, note, durationMs },
-        nowIso
-      );
-    }
-    if (note && note.trim()) target.note = note.trim();
-    if (screenshotPath && screenshotPath.trim()) target.screenshotPath = screenshotPath.trim();
-    if (reportPath && reportPath.trim()) target.reportPath = reportPath.trim();
-  } else {
-    applyStatusToNode(
-      target,
-      { status, error, screenshotPath, reportPath, note, durationMs },
-      nowIso
-    );
-  }
-  syncNodeRollup(doc.root, true);
-  return writeTreeFileAtomic(filePath, doc, fsImpl);
+  return withTreeLock(
+    filePath,
+    () => {
+      const doc = readTreeFile(filePath, fsImpl);
+      if (!doc) {
+        throw new Error(`找不到有效的树文件: ${filePath}`);
+      }
+      const target = findNodeById(doc.root, nodeId);
+      if (!target) {
+        throw new Error(`树文件中未找到节点 "${nodeId}"`);
+      }
+      const nowIso = new Date().toISOString();
+      const children = Array.isArray(target.children) ? target.children : [];
+      if (children.length > 0 && cascade) {
+        const leaves = collectEnabledLeaves(target, true, []);
+        for (const leaf of leaves) {
+          applyStatusToNode(
+            leaf,
+            { status, error, screenshotPath, reportPath, note, durationMs },
+            nowIso
+          );
+        }
+        if (note && note.trim()) target.note = note.trim();
+        if (screenshotPath && screenshotPath.trim()) target.screenshotPath = screenshotPath.trim();
+        if (reportPath && reportPath.trim()) target.reportPath = reportPath.trim();
+      } else {
+        applyStatusToNode(
+          target,
+          { status, error, screenshotPath, reportPath, note, durationMs },
+          nowIso
+        );
+      }
+      syncNodeRollup(doc.root, true);
+      return writeTreeFileAtomic(filePath, doc, fsImpl);
+    },
+    fsImpl
+  );
 }
 
 export function markTreeNodesBatch(
@@ -254,30 +319,36 @@ export function markTreeNodesBatch(
       `无效状态 "${opts.status}"，允许值：${Array.from(VALID_TREE_STATUSES).join(', ')}`
     );
   }
-  const doc = readTreeFile(filePath, fsImpl);
-  if (!doc) {
-    throw new Error(`找不到有效的树文件: ${filePath}`);
-  }
-  const nowIso = new Date().toISOString();
-  const missing = [];
-  for (const nodeId of ids) {
-    const target = findNodeById(doc.root, nodeId);
-    if (!target) {
-      missing.push(nodeId);
-      continue;
-    }
-    const children = Array.isArray(target.children) ? target.children : [];
-    if (children.length > 0 && opts.cascade !== false) {
-      for (const leaf of collectEnabledLeaves(target, true, [])) {
-        applyStatusToNode(leaf, opts, nowIso);
+  return withTreeLock(
+    filePath,
+    () => {
+      const doc = readTreeFile(filePath, fsImpl);
+      if (!doc) {
+        throw new Error(`找不到有效的树文件: ${filePath}`);
       }
-    } else {
-      applyStatusToNode(target, opts, nowIso);
-    }
-  }
-  syncNodeRollup(doc.root, true);
-  writeTreeFileAtomic(filePath, doc, fsImpl);
-  return { doc, missing };
+      const nowIso = new Date().toISOString();
+      const missing = [];
+      for (const nodeId of ids) {
+        const target = findNodeById(doc.root, nodeId);
+        if (!target) {
+          missing.push(nodeId);
+          continue;
+        }
+        const children = Array.isArray(target.children) ? target.children : [];
+        if (children.length > 0 && opts.cascade !== false) {
+          for (const leaf of collectEnabledLeaves(target, true, [])) {
+            applyStatusToNode(leaf, opts, nowIso);
+          }
+        } else {
+          applyStatusToNode(target, opts, nowIso);
+        }
+      }
+      syncNodeRollup(doc.root, true);
+      writeTreeFileAtomic(filePath, doc, fsImpl);
+      return { doc, missing };
+    },
+    fsImpl
+  );
 }
 
 export function summarizeTree(filePath, fsImpl = fs) {
@@ -467,73 +538,78 @@ export function applyCaseResultFallback(filePath, replyText, activeCase = null, 
   if (!filePath || !fsImpl.existsSync(filePath)) return { updated: 0 };
   const markers = parseCaseResultMarkers(replyText);
   if (markers.length === 0) return { updated: 0 };
-  const doc = readTreeFile(filePath, fsImpl);
-  if (!doc) return { updated: 0 };
+  return withTreeLock(
+    filePath,
+    () => {
+      const doc = readTreeFile(filePath, fsImpl);
+      if (!doc) return { updated: 0 };
 
-  let updated = 0;
-  const nowIso = new Date().toISOString();
+      let updated = 0;
+      const nowIso = new Date().toISOString();
 
-  for (const marker of markers) {
-    const nodesMap =
-      marker.nodes && typeof marker.nodes === 'object' && !Array.isArray(marker.nodes)
-        ? marker.nodes
-        : null;
-    if (nodesMap) {
-      for (const [nodeId, rawStatus] of Object.entries(nodesMap)) {
-        const st =
-          typeof rawStatus === 'string'
-            ? rawStatus.trim().toLowerCase()
-            : typeof rawStatus?.status === 'string'
-              ? rawStatus.status.trim().toLowerCase()
-              : '';
-        if (!VALID_TREE_STATUSES.has(st)) continue;
-        const target = findNodeById(doc.root, nodeId);
-        if (!target) continue;
-        // Only fill in nodes still pending/running so live tree mark evidence isn't overwritten
-        if (target.status === 'pending' || target.status === 'running' || !target.status) {
-          applyStatusToNode(
-            target,
-            {
-              status: st,
-              error: typeof rawStatus === 'object' ? rawStatus.error : marker.error,
-              note: typeof rawStatus === 'object' ? rawStatus.note : marker.note,
-              screenshotPath:
-                typeof rawStatus === 'object' ? rawStatus.screenshot : marker.screenshot,
-            },
-            nowIso
-          );
-          updated += 1;
+      for (const marker of markers) {
+        const nodesMap =
+          marker.nodes && typeof marker.nodes === 'object' && !Array.isArray(marker.nodes)
+            ? marker.nodes
+            : null;
+        if (nodesMap) {
+          for (const [nodeId, rawStatus] of Object.entries(nodesMap)) {
+            const st =
+              typeof rawStatus === 'string'
+                ? rawStatus.trim().toLowerCase()
+                : typeof rawStatus?.status === 'string'
+                  ? rawStatus.status.trim().toLowerCase()
+                  : '';
+            if (!VALID_TREE_STATUSES.has(st)) continue;
+            const target = findNodeById(doc.root, nodeId);
+            if (!target) continue;
+            if (target.status === 'pending' || target.status === 'running' || !target.status) {
+              applyStatusToNode(
+                target,
+                {
+                  status: st,
+                  error: typeof rawStatus === 'object' ? rawStatus.error : marker.error,
+                  note: typeof rawStatus === 'object' ? rawStatus.note : marker.note,
+                  screenshotPath:
+                    typeof rawStatus === 'object' ? rawStatus.screenshot : marker.screenshot,
+                },
+                nowIso
+              );
+              updated += 1;
+            }
+          }
         }
-      }
-    }
 
-    const fallbackCaseId = marker.caseId || activeCase?.id;
-    const caseStatus = typeof marker.status === 'string' ? marker.status.trim().toLowerCase() : '';
-    if (fallbackCaseId && VALID_TREE_STATUSES.has(caseStatus)) {
-      const caseNode = findNodeById(doc.root, fallbackCaseId);
-      if (caseNode) {
-        for (const leaf of collectEnabledLeaves(caseNode, true, [])) {
-          if (leaf.status === 'pending' || leaf.status === 'running' || !leaf.status) {
-            applyStatusToNode(
-              leaf,
-              {
-                status: caseStatus,
-                error: marker.error,
-                note: marker.note,
-                screenshotPath: marker.screenshot,
-              },
-              nowIso
-            );
-            updated += 1;
+        const fallbackCaseId = marker.caseId || activeCase?.id;
+        const caseStatus = typeof marker.status === 'string' ? marker.status.trim().toLowerCase() : '';
+        if (fallbackCaseId && VALID_TREE_STATUSES.has(caseStatus)) {
+          const caseNode = findNodeById(doc.root, fallbackCaseId);
+          if (caseNode) {
+            for (const leaf of collectEnabledLeaves(caseNode, true, [])) {
+              if (leaf.status === 'pending' || leaf.status === 'running' || !leaf.status) {
+                applyStatusToNode(
+                  leaf,
+                  {
+                    status: caseStatus,
+                    error: marker.error,
+                    note: marker.note,
+                    screenshotPath: marker.screenshot,
+                  },
+                  nowIso
+                );
+                updated += 1;
+              }
+            }
           }
         }
       }
-    }
-  }
 
-  if (updated > 0) {
-    syncNodeRollup(doc.root, true);
-    writeTreeFileAtomic(filePath, doc, fsImpl);
-  }
-  return { updated };
+      if (updated > 0) {
+        syncNodeRollup(doc.root, true);
+        writeTreeFileAtomic(filePath, doc, fsImpl);
+      }
+      return { updated };
+    },
+    fsImpl
+  );
 }

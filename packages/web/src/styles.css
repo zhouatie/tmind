@@ -5500,6 +5500,57 @@ button {
 .config-table-body {
   display: flex;
   flex-direction: column;
+  max-height: 360px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(24, 24, 24, 0.16) transparent;
+}
+
+.config-table-group + .config-table-group {
+  margin-top: 8px;
+}
+
+.config-table-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  height: 28px;
+  padding: 0 8px 0 4px;
+  margin: 4px 0 2px;
+  border: none;
+  border-radius: 8px;
+  background: var(--bg-surface, #F5F5F7);
+  color: var(--text-primary, #181818);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.config-table-group-header:hover {
+  background: #EBEBF0;
+}
+
+.config-table-group-lead {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.config-table-group-title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.config-table-group-count {
+  font-weight: 400;
+  color: var(--text-secondary, #6A6A6A);
+  font-variant-numeric: tabular-nums;
 }
 
 .config-table-row {
@@ -6310,4 +6361,463 @@ button {
 .supervisor-composer-input {
   width: 100%;
   overflow-y: auto;
+}
+
+/* Field label utilities & compact grouped MultiSelectList (UI-rule.md compliant) */
+.field-label-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+}
+
+.field-selected-count {
+  font-size: 12px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.field-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.field-refresh-btn:hover:not(:disabled) {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.field-refresh-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.multiselect-list {
+  border: 1px solid var(--border-subtle, #E5E5E7);
+  border-radius: 10px;
+  background: var(--bg-canvas, #FFFFFF);
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 4px 0;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(24, 24, 24, 0.16) transparent;
+}
+
+.multiselect-empty {
+  padding: 16px 12px;
+  text-align: center;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.multiselect-group + .multiselect-group {
+  margin-top: 4px;
+  padding-top: 4px;
+}
+
+.multiselect-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.multiselect-group-count {
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.multiselect-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 4px 12px;
+  cursor: pointer;
+  transition: background-color 100ms ease;
+}
+
+.multiselect-row:hover:not(.is-disabled) {
+  background: var(--bg-surface, #F5F5F7);
+}
+
+.multiselect-row.is-selected {
+  background: rgba(0, 113, 227, 0.06);
+}
+
+.multiselect-row.is-disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+}
+
+.multiselect-checkbox {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  flex-shrink: 0;
+  accent-color: #0071E3;
+  cursor: inherit;
+}
+
+.multiselect-row-main {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.multiselect-row-label {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--text-primary, #181818);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.multiselect-row-meta {
+  font-size: 12px;
+  color: var(--text-secondary, #6A6A6A);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.multiselect-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 12px;
+  color: var(--text-secondary, #6A6A6A);
+  white-space: nowrap;
+  max-width: 148px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  flex-shrink: 0;
+}
+
+.multiselect-badge-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+  background: #AEAEB2;
+}
+
+.multiselect-badge-dot.is-success {
+  background: #248A3D;
+}
+
+.multiselect-badge-dot.is-warning {
+  background: #D97706;
+}
+
+.multiselect-badge-dot.is-danger {
+  background: #DC2626;
+}
+
+.multiselect-badge-dot.is-accent {
+  background: #0071E3;
+}
+
+.dropdown-option.is-disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.dropdown-option-badge {
+  font-size: 12px;
+  color: var(--text-secondary, #6A6A6A);
+  margin-right: 4px;
+}
+
+/* Parallel worker / multi external links strip in OutputDrawer */
+.drawer-links-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 16px 4px;
+}
+
+.drawer-link-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 8px 0 10px;
+  border: none;
+  border-radius: 8px;
+  background: var(--bg-surface, #F5F5F7);
+  color: var(--text-primary, #181818);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  max-width: 100%;
+  transition: background-color 120ms ease;
+}
+
+.drawer-link-pill:hover {
+  background: #EBEBF0;
+}
+
+.drawer-link-pill-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 160px;
+}
+
+.drawer-link-pill-meta {
+  font-weight: 400;
+  color: var(--text-secondary, #6A6A6A);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+/* Multi-level tree headers for MultiSelectList & ToolConfigForm tree-table (UI-rule.md compliant) */
+.multiselect-tree-group + .multiselect-tree-group.depth-0 {
+  margin-top: 4px;
+}
+
+.multiselect-tree-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding-right: 12px;
+  transition: background-color 100ms ease;
+}
+
+.multiselect-tree-header.depth-0 {
+  background: var(--bg-surface, #F5F5F7);
+  margin: 2px 4px;
+  border-radius: 8px;
+}
+
+.multiselect-tree-header:hover {
+  background: #EBEBF0;
+}
+
+.multiselect-tree-header.depth-1:hover {
+  background: var(--bg-surface, #F5F5F7);
+}
+
+.multiselect-tree-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.multiselect-tree-title {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  padding: 0;
+  background: transparent;
+  text-align: left;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary, #181818);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.multiselect-tree-header.depth-1 .multiselect-tree-title {
+  font-weight: 500;
+  color: var(--text-secondary, #6A6A6A);
+}
+
+.config-tree-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.config-tree-box {
+  border: 1px solid var(--border-subtle, #E5E5E7);
+  border-radius: 10px;
+  background: var(--bg-canvas, #FFFFFF);
+  max-height: 360px;
+  overflow-y: auto;
+  padding: 4px 0;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(24, 24, 24, 0.16) transparent;
+}
+
+.config-tree-branch.depth-0 + .config-tree-branch.depth-0 {
+  margin-top: 4px;
+}
+
+.config-tree-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding-right: 12px;
+  transition: background-color 100ms ease;
+}
+
+.config-tree-header.depth-0 {
+  margin: 2px 4px;
+  border-radius: 8px;
+  background: var(--bg-surface, #F5F5F7);
+}
+
+.config-tree-header.depth-0:hover {
+  background: #EBEBF0;
+}
+
+.config-tree-header.depth-1:hover {
+  background: var(--bg-surface, #F5F5F7);
+}
+
+.config-tree-header-title {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  padding: 0;
+  background: transparent;
+  text-align: left;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary, #181818);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.config-tree-header.depth-1 .config-tree-header-title {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary, #6A6A6A);
+}
+
+.config-tree-leaf {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 34px;
+  padding: 4px 12px 4px 0;
+  transition: background-color 100ms ease, opacity 120ms ease;
+}
+
+.config-tree-leaf:hover {
+  background: var(--bg-surface, #F5F5F7);
+}
+
+.config-tree-leaf.is-disabled {
+  opacity: 0.56;
+}
+
+.config-tree-leaf-main {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex: 1;
+  min-width: 0;
+}
+
+.config-tree-leaf-name {
+  font-size: 13px;
+  font-weight: 400;
+  color: var(--text-primary, #181818);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.config-tree-leaf-meta {
+  font-size: 12px;
+  color: var(--text-secondary, #6A6A6A);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.config-tree-leaf-meta.is-success {
+  color: #248A3D;
+}
+
+.config-tree-leaf-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.config-tree-input {
+  height: 26px !important;
+  padding: 0 8px !important;
+  font-size: 12px !important;
+  border-radius: 8px !important;
+}
+
+.config-tree-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 8px;
+  border: none;
+  border-radius: 8px;
+  background: var(--bg-surface, #F5F5F7);
+  color: var(--text-secondary, #6A6A6A);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.config-tree-chip:hover:not(:disabled) {
+  background: #EBEBF0;
+  color: var(--text-primary, #181818);
+}
+
+.config-tree-chip.is-active {
+  background: rgba(217, 119, 6, 0.12);
+  color: #B45309;
+}
+
+.config-tree-chip-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.config-tree-chip-dot.is-ready {
+  background: #248A3D;
+}
+
+.config-tree-chip-dot.is-paused {
+  background: #D97706;
 }

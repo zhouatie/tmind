@@ -9,6 +9,7 @@ import {
   collectSubtreesIds,
   computeCleanupResourceLabel,
   computeNodeTitle,
+  extractExternalLinks,
   extractExternalUrl,
   extractRuntimeProvides,
   extractTreeViewFile,
@@ -509,6 +510,7 @@ export class ExecutionEngine extends EventEmitter {
     const prevJson = JSON.stringify(state.resolvedContext || {});
     const prevCleanupStatus = state.cleanupStatus;
     const prevExternalUrl = state.externalUrl;
+    const prevExternalLinksJson = JSON.stringify(state.externalLinks || []);
     const prevTreeViewFile = state.treeViewFile;
 
     if (Object.keys(merged).length > 0) {
@@ -537,6 +539,20 @@ export class ExecutionEngine extends EventEmitter {
       state.externalUrl = extUrl;
     }
 
+    const extLinks = extractExternalLinks(
+      meta.manifest,
+      meta.node,
+      meta.mergedParams,
+      meta.baseContext,
+      '',
+      fileContext,
+      meta.inputs,
+      merged
+    );
+    if (extLinks) {
+      state.externalLinks = extLinks;
+    }
+
     const treeFile = extractTreeViewFile(
       meta.manifest,
       meta.node,
@@ -555,6 +571,7 @@ export class ExecutionEngine extends EventEmitter {
       JSON.stringify(state.resolvedContext || {}) !== prevJson ||
       state.cleanupStatus !== prevCleanupStatus ||
       state.externalUrl !== prevExternalUrl ||
+      JSON.stringify(state.externalLinks || []) !== prevExternalLinksJson ||
       state.treeViewFile !== prevTreeViewFile
     );
   }
@@ -1501,6 +1518,20 @@ export class ExecutionEngine extends EventEmitter {
           state.externalUrl = extUrl;
         }
 
+        const extLinks = extractExternalLinks(
+          manifest,
+          node,
+          mergedParams,
+          baseContext,
+          stdoutText,
+          fileContext,
+          inputs,
+          merged
+        );
+        if (extLinks) {
+          state.externalLinks = extLinks;
+        }
+
         const treeFile = extractTreeViewFile(
           manifest,
           node,
@@ -2219,6 +2250,20 @@ export class ExecutionEngine extends EventEmitter {
             )
           : undefined;
 
+      const persistedExternalLinks =
+        !existing?.externalLinks && effectiveResolvedContext
+          ? extractExternalLinks(
+              manifest,
+              node,
+              node.params,
+              getParentContext(),
+              '',
+              undefined,
+              undefined,
+              effectiveResolvedContext
+            )
+          : undefined;
+
       const persistedTreeViewFile = !existing?.treeViewFile
         ? extractTreeViewFile(
             manifest,
@@ -2253,6 +2298,12 @@ export class ExecutionEngine extends EventEmitter {
             externalUrl: persistedExternalUrl,
           };
         }
+        if (persistedExternalLinks && !next.externalLinks) {
+          next = {
+            ...next,
+            externalLinks: persistedExternalLinks,
+          };
+        }
         if (persistedTreeViewFile && !next.treeViewFile) {
           next = {
             ...next,
@@ -2265,7 +2316,7 @@ export class ExecutionEngine extends EventEmitter {
         continue;
       }
 
-      if (isCleanable || persistedExternalUrl || persistedTreeViewFile) {
+      if (isCleanable || persistedExternalUrl || persistedExternalLinks || persistedTreeViewFile) {
         const label = isCleanable
           ? computeCleanupResourceLabel(
               manifest,
@@ -2281,6 +2332,7 @@ export class ExecutionEngine extends EventEmitter {
           output: '',
           resolvedContext: { ...(node.resolvedContext || {}) },
           ...(persistedExternalUrl ? { externalUrl: persistedExternalUrl } : {}),
+          ...(persistedExternalLinks ? { externalLinks: persistedExternalLinks } : {}),
           ...(persistedTreeViewFile ? { treeViewFile: persistedTreeViewFile } : {}),
           ...(isCleanable
             ? {

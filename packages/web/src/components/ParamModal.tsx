@@ -22,6 +22,7 @@ import { useModalEscape } from '../use-modal-escape';
 import { Dropdown } from './Dropdown';
 import { Icon } from './Icon';
 import { ImageTextarea } from './ImageTextarea';
+import { MultiSelectList, parseMultiSelectValue } from './MultiSelectList';
 import { ToolConfigModal } from './ToolConfigModal';
 
 export interface ParamModalProps {
@@ -105,6 +106,7 @@ export const ParamModal: React.FC<ParamModalProps> = ({
   const [dynamicOptionsByKey, setDynamicOptionsByKey] = useState<
     Record<string, ToolParamOption[]>
   >({});
+  const [loadingDynamicOptions, setLoadingDynamicOptions] = useState(false);
   const [configOpen, setConfigOpen] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -125,6 +127,7 @@ export const ParamModal: React.FC<ParamModalProps> = ({
 
   const loadDynamicOptions = useCallback(async () => {
     if (!hasDynamicOptions) return;
+    setLoadingDynamicOptions(true);
     try {
       const res = await api.getToolParamOptions(tool.manifest.id, {
         scope: 'params',
@@ -133,6 +136,8 @@ export const ParamModal: React.FC<ParamModalProps> = ({
       setDynamicOptionsByKey(res.optionsByKey || {});
     } catch {
       // Silently keep static fallback options
+    } finally {
+      setLoadingDynamicOptions(false);
     }
   }, [hasDynamicOptions, tool.manifest.id, effectiveParentContext]);
 
@@ -444,6 +449,27 @@ export const ParamModal: React.FC<ParamModalProps> = ({
           <label className="field-label" htmlFor={`field-${field.key}`}>
             {field.label}
           </label>
+          {(field.type === 'multiselect' || field.optionsCommand) && (
+            <div className="field-label-tools">
+              {field.type === 'multiselect' && (
+                <span className="field-selected-count">
+                  已选 {parseMultiSelectValue(String(values[field.key] ?? '')).length} 项
+                </span>
+              )}
+              {field.optionsCommand && (
+                <button
+                  type="button"
+                  className="field-refresh-btn"
+                  title="刷新可选项"
+                  aria-label={`刷新 ${field.label}`}
+                  disabled={loadingDynamicOptions}
+                  onClick={() => void loadDynamicOptions()}
+                >
+                  <Icon name="refresh" />
+                </button>
+              )}
+            </div>
+          )}
           {supportsInputTemplate && (
             <div className="input-chip-list">
               {showUpstreamCwdChip && (
@@ -522,6 +548,19 @@ export const ParamModal: React.FC<ParamModalProps> = ({
               )
             }
           />
+        ) : field.type === 'multiselect' ? (
+          <MultiSelectList
+            id={`field-${field.key}`}
+            value={String(values[field.key] ?? '')}
+            options={
+              dynamicOptionsByKey[field.key] && dynamicOptionsByKey[field.key].length > 0
+                ? dynamicOptionsByKey[field.key]
+                : field.options || []
+            }
+            loading={loadingDynamicOptions}
+            emptyText={field.placeholder || '暂无可选项'}
+            onChange={(val) => setField(field.key, val)}
+          />
         ) : field.type === 'select' ? (
           <Dropdown
             id={`field-${field.key}`}
@@ -533,6 +572,8 @@ export const ParamModal: React.FC<ParamModalProps> = ({
             ).map((opt) => ({
               value: opt.value,
               label: opt.label,
+              badge: opt.badge,
+              disabled: opt.disabled,
             }))}
             onChange={(val) => setField(field.key, val)}
             ariaLabel={field.label}
@@ -584,7 +625,10 @@ export const ParamModal: React.FC<ParamModalProps> = ({
             {primaryFields.map((field, idx) =>
               renderField(
                 field,
-                idx === 0 && field.type !== 'select' && field.type !== 'boolean'
+                idx === 0 &&
+                  field.type !== 'select' &&
+                  field.type !== 'multiselect' &&
+                  field.type !== 'boolean'
               )
             )}
 

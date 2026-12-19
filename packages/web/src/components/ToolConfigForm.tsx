@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../api';
 import {
   buildInitialParamValues,
@@ -33,6 +33,95 @@ export interface ToolConfigFormProps {
 
 type TableValueMap = Record<string, Record<string, unknown>>;
 
+interface ConfigTreeNode {
+  key: string;
+  label: string;
+  depth: number;
+  children: ConfigTreeNode[];
+  rows: ToolConfigTableRowMeta[];
+  allRows: ToolConfigTableRowMeta[];
+}
+
+function buildConfigRowTree(rows: ToolConfigTableRowMeta[]): ConfigTreeNode[] {
+  const roots: ConfigTreeNode[] = [];
+  const rootMap = new Map<string, ConfigTreeNode>();
+
+  for (const row of rows) {
+    const path =
+      Array.isArray(row.groupPath) && row.groupPath.length > 0
+        ? row.groupPath
+        : row.group
+          ? [row.group]
+          : [];
+    if (path.length === 0) {
+      const key = '__root__';
+      let bucket = rootMap.get(key);
+      if (!bucket) {
+        bucket = { key, label: '', depth: 0, children: [], rows: [], allRows: [] };
+        rootMap.set(key, bucket);
+        roots.push(bucket);
+      }
+      bucket.rows.push(row);
+      bucket.allRows.push(row);
+      continue;
+    }
+
+    let siblings = roots;
+    let map = rootMap;
+    let prefix = '';
+    let current: ConfigTreeNode | null = null;
+    for (let depth = 0; depth < path.length; depth += 1) {
+      const segment = path[depth];
+      prefix = prefix ? `${prefix}/${segment}` : segment;
+      let node = map.get(prefix);
+      if (!node) {
+        node = { key: prefix, label: segment, depth, children: [], rows: [], allRows: [] };
+        map.set(prefix, node);
+        siblings.push(node);
+      }
+      node.allRows.push(row);
+      current = node;
+      siblings = node.children;
+      const nextMap = new Map<string, ConfigTreeNode>();
+      for (const child of node.children) {
+        nextMap.set(child.key, child);
+      }
+      map = nextMap;
+    }
+    if (current) {
+      current.rows.push(row);
+    }
+  }
+  return roots;
+}
+
+const TreeCheckbox: React.FC<{
+  checked: boolean;
+  indeterminate?: boolean;
+  disabled?: boolean;
+  ariaLabel?: string;
+  onChange: (nextChecked: boolean) => void;
+}> = ({ checked, indeterminate = false, disabled = false, ariaLabel, onChange }) => {
+  const ref = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    if (ref.current) {
+      ref.current.indeterminate = indeterminate && !checked;
+    }
+  }, [indeterminate, checked]);
+
+  return (
+    <input
+      ref={ref}
+      type="checkbox"
+      className="multiselect-checkbox"
+      checked={checked}
+      disabled={disabled}
+      aria-label={ariaLabel}
+      onChange={(e) => onChange(e.target.checked)}
+    />
+  );
+};
+
 export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
   tool,
   embedded = false,
@@ -52,6 +141,7 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [pickingKey, setPickingKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -205,7 +295,235 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
     }
   };
 
+  const setTableRowsBatchCell = (
+    field: ToolParamField,
+    targetRows: ToolConfigTableRowMeta[],
+    columnKey: string,
+    nextVal: unknown
+  ) => {
+    setSavedNotice(false);
+    const columns = field.columns || [];
+    setValues((prev) => {
+      const prevTable =
+        prev[field.key] && typeof prev[field.key] === 'object' && !Array.isArray(prev[field.key])
+          ? (prev[field.key] as TableValueMap)
+          : {};
+      const nextTable: TableValueMap = { ...prevTable };
+      for (const rowMeta of targetRows) {
+        const currentRow =
+          nextTable[rowMeta.id] && typeof nextTable[rowMeta.id] === 'object'
+            ? nextTable[rowMeta.id]
+            : {};
+        nextTable[rowMeta.id] = applyTableCellChange(
+          columns,
+          rowMeta,
+          currentRow,
+          columnKey,
+          nextVal,
+          prev
+        );
+      }
+      return {
+        ...prev,
+        [field.key]: nextTable,
+      };
+    });
+  };
+
+  const renderTreeTableField = (field: ToolParamField) => {
+    const checkColKey = field.treeCheckColumn!;
+    const allColumns = field.columns || [];
+    const inlineColumns = allColumns.filter((c) => c.key !== checkColKey);
+    const rows = field.rows || [];
+    const tableVal =
+      values[field.key] && typeof values[field.key] === 'object' && !Array.isArray(values[field.key])
+        ? (values[field.key] as TableValueMap)
+        : {};
+    const tree = buildConfigRowTree(rows);
+
+    const isRowChecked = (rowId: string) => Boolean(tableVal[rowId]?.[checkColKey]);
+    const totalChecked = rows.filter((r) => isRowChecked(r.id)).length;
+
+    const renderLeafRow = (rowMeta: ToolConfigTableRowMeta, depth: number) => {
+      const rowVal =
+        tableVal[rowMeta.id] && typeof tableVal[rowMeta.id] === 'object'
+          ? tableVal[rowMeta.id]
+          : {};
+      const checked = Boolean(rowVal[checkColKey]);
+
+      return (
+        <div
+          key={rowMeta.id}
+          className={`config-tree-leaf${checked ? ' is-enabled' : ' is-disabled'}`}
+          style={{ paddingLeft: `${12 + depth * 16}px` }}
+        >
+          <TreeCheckbox
+            checked={checked}
+            disabled={loading || saving}
+            ariaLabel={`启用 ${rowMeta.label}`}
+            onChange={(next) => setTableCell(field, rowMeta, checkColKey, next)}
+          />
+          <div className="config-tree-leaf-main" title={rowMeta.meta || rowMeta.label}>
+            <span className="config-tree-leaf-name">{rowMeta.label}</span>
+            {rowMeta.badge && (
+              <span className={`config-tree-leaf-meta is-${rowMeta.badgeTone || 'neutral'}`}>
+                {rowMeta.badge}
+              </span>
+            )}
+          </div>
+          {checked && (
+            <div className="config-tree-leaf-controls">
+              {inlineColumns.map((col) => {
+                const editable = isTableCellEditable(col, rowVal);
+                if (!editable) return null;
+
+                if (col.type === 'boolean') {
+                  const isActive = Boolean(rowVal[col.key]);
+                  return (
+                    <button
+                      key={col.key}
+                      type="button"
+                      className={`config-tree-chip${isActive ? ' is-active' : ''}`}
+                      disabled={loading || saving}
+                      title={isActive ? `点击恢复可用` : `点击设为${col.label}`}
+                      onClick={() => setTableCell(field, rowMeta, col.key, !isActive)}
+                    >
+                      <span
+                        className={`config-tree-chip-dot${isActive ? ' is-paused' : ' is-ready'}`}
+                        aria-hidden="true"
+                      />
+                      <span>{isActive ? col.label : '可用'}</span>
+                    </button>
+                  );
+                }
+
+                if (col.type === 'select') {
+                  const opts = resolveTableCellOptions(col, rowMeta, rowVal);
+                  return (
+                    <div key={col.key} style={{ width: col.width || '108px' }}>
+                      <Dropdown
+                        value={String(rowVal[col.key] ?? '')}
+                        options={opts}
+                        onChange={(val) => setTableCell(field, rowMeta, col.key, val)}
+                        placeholder={col.placeholder || ''}
+                        ariaLabel={`${rowMeta.label} ${col.label}`}
+                        variant="compact"
+                        disabled={loading || saving}
+                      />
+                    </div>
+                  );
+                }
+
+                if (col.type === 'readonly') {
+                  return (
+                    <span key={col.key} className="config-tree-leaf-meta">
+                      {String(rowVal[col.key] ?? '')}
+                    </span>
+                  );
+                }
+
+                return (
+                  <input
+                    key={col.key}
+                    type="text"
+                    className="text-input config-tree-input"
+                    style={{ width: col.width || '104px' }}
+                    value={String(rowVal[col.key] ?? '')}
+                    placeholder={col.placeholder || col.label}
+                    aria-label={`${rowMeta.label} ${col.label}`}
+                    disabled={loading || saving}
+                    onChange={(e) => setTableCell(field, rowMeta, col.key, e.target.value)}
+                  />
+                );
+              })}
+            </div>
+          )}
+        </div>
+      );
+    };
+
+    const renderTreeNode = (node: ConfigTreeNode): React.ReactNode => {
+      if (!node.label) {
+        return node.rows.map((r) => renderLeafRow(r, 0));
+      }
+      const groupKey = `${field.key}:${node.key}`;
+      const isCollapsed = Boolean(collapsedGroups[groupKey]);
+      const checkedCount = node.allRows.filter((r) => isRowChecked(r.id)).length;
+      const allChecked = node.allRows.length > 0 && checkedCount === node.allRows.length;
+      const someChecked = checkedCount > 0 && !allChecked;
+
+      return (
+        <div key={groupKey} className={`config-tree-branch depth-${node.depth}`}>
+          <div
+            className={`config-tree-header depth-${node.depth}`}
+            style={{ paddingLeft: `${8 + node.depth * 16}px` }}
+          >
+            <button
+              type="button"
+              className="multiselect-tree-toggle"
+              aria-expanded={!isCollapsed}
+              aria-label={isCollapsed ? `展开 ${node.label}` : `收起 ${node.label}`}
+              onClick={() =>
+                setCollapsedGroups((prev) => ({
+                  ...prev,
+                  [groupKey]: !prev[groupKey],
+                }))
+              }
+            >
+              <Icon name={isCollapsed ? 'chevron-right' : 'chevron-down'} color="#6A6A6A" />
+            </button>
+            <TreeCheckbox
+              checked={allChecked}
+              indeterminate={someChecked}
+              disabled={loading || saving}
+              ariaLabel={`全选 ${node.label}`}
+              onChange={(next) => setTableRowsBatchCell(field, node.allRows, checkColKey, next)}
+            />
+            <button
+              type="button"
+              className="config-tree-header-title"
+              onClick={() =>
+                setCollapsedGroups((prev) => ({
+                  ...prev,
+                  [groupKey]: !prev[groupKey],
+                }))
+              }
+            >
+              {node.label}
+            </button>
+            <span className="config-table-group-count">
+              {checkedCount}/{node.allRows.length} 已启用
+            </span>
+          </div>
+          {!isCollapsed && (
+            <div className="config-tree-children">
+              {node.children.map((child) => renderTreeNode(child))}
+              {node.rows.map((r) => renderLeafRow(r, node.depth + 1))}
+            </div>
+          )}
+        </div>
+      );
+    };
+
+    return (
+      <section key={field.key} className="config-table-section">
+        <div className="config-tree-title-row">
+          <span className="config-table-title">{field.label}</span>
+          <span className="config-table-group-count">
+            已启用 {totalChecked}/{rows.length}
+          </span>
+        </div>
+        <div className="config-tree-box">
+          {tree.map((node) => renderTreeNode(node))}
+        </div>
+      </section>
+    );
+  };
+
   const renderTableField = (field: ToolParamField) => {
+    if (field.treeCheckColumn) {
+      return renderTreeTableField(field);
+    }
     const columns = field.columns || [];
     const rows = field.rows || [];
     const tableVal =
@@ -217,6 +535,136 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
       'minmax(128px, 1.15fr)',
       ...columns.map((col) => col.width || 'minmax(156px, 1.4fr)'),
     ].join(' ');
+
+    const hasGroups = rows.some((r) => Boolean(r.group));
+    const groupedRows: Array<{ group: string; items: ToolConfigTableRowMeta[] }> = [];
+    if (hasGroups) {
+      const byGroup = new Map<string, ToolConfigTableRowMeta[]>();
+      for (const r of rows) {
+        const g = r.group || '其他';
+        if (!byGroup.has(g)) {
+          const bucket: ToolConfigTableRowMeta[] = [];
+          byGroup.set(g, bucket);
+          groupedRows.push({ group: g, items: bucket });
+        }
+        byGroup.get(g)!.push(r);
+      }
+    } else {
+      groupedRows.push({ group: '', items: rows });
+    }
+
+    const renderRow = (rowMeta: ToolConfigTableRowMeta) => {
+      const rowVal =
+        tableVal[rowMeta.id] && typeof tableVal[rowMeta.id] === 'object'
+          ? tableVal[rowMeta.id]
+          : {};
+      return (
+        <div
+          key={rowMeta.id}
+          className="config-table-row"
+          style={{ gridTemplateColumns }}
+        >
+          <div className="config-table-row-label" title={rowMeta.meta || rowMeta.label}>
+            <span className="config-table-row-name">{rowMeta.label}</span>
+          </div>
+
+          {columns.map((col) => {
+            const locked = rowMeta.lockedColumns?.[col.key];
+            const editable = isTableCellEditable(col, rowVal);
+
+            if (!editable) {
+              const inheritedText = resolveInheritedCellDisplay(
+                col,
+                rowMeta,
+                rowVal,
+                fields,
+                values
+              );
+              return (
+                <div key={col.key} className="config-table-cell">
+                  <span className="config-table-inherited" title={inheritedText}>
+                    {inheritedText}
+                  </span>
+                </div>
+              );
+            }
+
+            if (locked !== undefined && locked !== false) {
+              const lockedText =
+                typeof locked === 'string' && locked.trim()
+                  ? locked
+                  : String(rowVal[col.key] ?? '');
+              return (
+                <div key={col.key} className="config-table-cell">
+                  <span className="config-table-locked">{lockedText}</span>
+                </div>
+              );
+            }
+
+            if (col.type === 'readonly') {
+              return (
+                <div key={col.key} className="config-table-cell">
+                  <span className="config-table-locked" title={String(rowVal[col.key] ?? '')}>
+                    {String(rowVal[col.key] ?? '')}
+                  </span>
+                </div>
+              );
+            }
+
+            if (col.type === 'select') {
+              const opts = resolveTableCellOptions(col, rowMeta, rowVal);
+              return (
+                <div key={col.key} className="config-table-cell">
+                  <Dropdown
+                    value={String(rowVal[col.key] ?? '')}
+                    options={opts}
+                    onChange={(val) => setTableCell(field, rowMeta, col.key, val)}
+                    placeholder={col.placeholder || ''}
+                    ariaLabel={`${rowMeta.label} ${col.label}`}
+                    variant="compact"
+                    disabled={loading || saving}
+                  />
+                </div>
+              );
+            }
+
+            if (col.type === 'boolean') {
+              return (
+                <div key={col.key} className="config-table-cell">
+                  <label className="toggle-control">
+                    <input
+                      type="checkbox"
+                      className="toggle-input"
+                      checked={Boolean(rowVal[col.key])}
+                      disabled={loading || saving}
+                      aria-label={`${rowMeta.label} ${col.label}`}
+                      onChange={(e) =>
+                        setTableCell(field, rowMeta, col.key, e.target.checked)
+                      }
+                    />
+                    <span className="toggle-track" aria-hidden="true" />
+                  </label>
+                </div>
+              );
+            }
+
+            return (
+              <div key={col.key} className="config-table-cell">
+                <input
+                  type="text"
+                  className="text-input config-table-input"
+                  value={String(rowVal[col.key] ?? '')}
+                  placeholder={col.placeholder || ''}
+                  aria-label={`${rowMeta.label} ${col.label}`}
+                  disabled={loading || saving}
+                  onChange={(e) => setTableCell(field, rowMeta, col.key, e.target.value)}
+                />
+              </div>
+            );
+          })}
+        </div>
+      );
+    };
 
     return (
       <section key={field.key} className="config-table-section">
@@ -232,115 +680,32 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
           </div>
 
           <div className="config-table-body">
-            {rows.map((rowMeta) => {
-              const rowVal =
-                tableVal[rowMeta.id] && typeof tableVal[rowMeta.id] === 'object'
-                  ? tableVal[rowMeta.id]
-                  : {};
+            {groupedRows.map(({ group, items }) => {
+              if (!group) {
+                return items.map(renderRow);
+              }
+              const groupKey = `${field.key}:${group}`;
+              const isCollapsed = Boolean(collapsedGroups[groupKey]);
               return (
-                <div
-                  key={rowMeta.id}
-                  className="config-table-row"
-                  style={{ gridTemplateColumns }}
-                >
-                  <div className="config-table-row-label" title={rowMeta.meta || rowMeta.label}>
-                    <span className="config-table-row-name">{rowMeta.label}</span>
-                  </div>
-
-                  {columns.map((col) => {
-                    const locked = rowMeta.lockedColumns?.[col.key];
-                    const editable = isTableCellEditable(col, rowVal);
-
-                    if (!editable) {
-                      const inheritedText = resolveInheritedCellDisplay(
-                        col,
-                        rowMeta,
-                        rowVal,
-                        fields,
-                        values
-                      );
-                      return (
-                        <div key={col.key} className="config-table-cell">
-                          <span className="config-table-inherited" title={inheritedText}>
-                            {inheritedText}
-                          </span>
-                        </div>
-                      );
+                <div key={groupKey} className="config-table-group">
+                  <button
+                    type="button"
+                    className="config-table-group-header"
+                    aria-expanded={!isCollapsed}
+                    onClick={() =>
+                      setCollapsedGroups((prev) => ({
+                        ...prev,
+                        [groupKey]: !prev[groupKey],
+                      }))
                     }
-
-                    if (locked !== undefined && locked !== false) {
-                      const lockedText =
-                        typeof locked === 'string' && locked.trim()
-                          ? locked
-                          : String(rowVal[col.key] ?? '');
-                      return (
-                        <div key={col.key} className="config-table-cell">
-                          <span className="config-table-locked">{lockedText}</span>
-                        </div>
-                      );
-                    }
-
-                    if (col.type === 'readonly') {
-                      return (
-                        <div key={col.key} className="config-table-cell">
-                          <span className="config-table-locked">
-                            {String(rowVal[col.key] ?? '')}
-                          </span>
-                        </div>
-                      );
-                    }
-
-                    if (col.type === 'select') {
-                      const opts = resolveTableCellOptions(col, rowMeta, rowVal);
-                      return (
-                        <div key={col.key} className="config-table-cell">
-                          <Dropdown
-                            value={String(rowVal[col.key] ?? '')}
-                            options={opts}
-                            onChange={(val) => setTableCell(field, rowMeta, col.key, val)}
-                            placeholder={col.placeholder || ''}
-                            ariaLabel={`${rowMeta.label} ${col.label}`}
-                            variant="compact"
-                            disabled={loading || saving}
-                          />
-                        </div>
-                      );
-                    }
-
-                    if (col.type === 'boolean') {
-                      return (
-                        <div key={col.key} className="config-table-cell">
-                          <label className="toggle-control">
-                            <input
-                              type="checkbox"
-                              className="toggle-input"
-                              checked={Boolean(rowVal[col.key])}
-                              disabled={loading || saving}
-                              aria-label={`${rowMeta.label} ${col.label}`}
-                              onChange={(e) =>
-                                setTableCell(field, rowMeta, col.key, e.target.checked)
-                              }
-                            />
-                            <span className="toggle-track" aria-hidden="true" />
-                          </label>
-                        </div>
-                      );
-                    }
-
-                    return (
-                      <div key={col.key} className="config-table-cell">
-                        <input
-                          type="text"
-                          className="text-input config-table-input"
-                          value={String(rowVal[col.key] ?? '')}
-                          placeholder={col.placeholder || ''}
-                          aria-label={`${rowMeta.label} ${col.label}`}
-                          disabled={loading || saving}
-                          onChange={(e) => setTableCell(field, rowMeta, col.key, e.target.value)}
-                        />
-                      </div>
-                    );
-                  })}
+                  >
+                    <span className="config-table-group-lead">
+                      <Icon name={isCollapsed ? 'chevron-right' : 'chevron-down'} color="#6A6A6A" />
+                      <span className="config-table-group-title">{group}</span>
+                    </span>
+                    <span className="config-table-group-count">{items.length}</span>
+                  </button>
+                  {!isCollapsed && items.map(renderRow)}
                 </div>
               );
             })}

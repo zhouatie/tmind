@@ -6,6 +6,9 @@ import { Icon } from './Icon';
 export interface DropdownOption {
   value: string;
   label: string;
+  meta?: string;
+  badge?: string;
+  disabled?: boolean;
   statusDot?: string;
   renamable?: boolean;
   deletable?: boolean;
@@ -327,11 +330,16 @@ export const Dropdown: React.FC<DropdownProps> = ({
                   id={`${listboxId}-opt-${idx}`}
                   role="option"
                   aria-selected={isSelected}
+                  aria-disabled={opt.disabled ? true : undefined}
                   tabIndex={-1}
-                  className={`dropdown-option ${isSelected ? 'is-selected' : ''} ${isHighlighted ? 'is-highlighted' : ''} ${hasActions ? 'has-actions' : ''}`}
-                  onMouseEnter={() => setHighlightedIndex(idx)}
+                  className={`dropdown-option ${isSelected ? 'is-selected' : ''} ${isHighlighted ? 'is-highlighted' : ''} ${opt.disabled ? 'is-disabled' : ''} ${hasActions ? 'has-actions' : ''}`}
+                  onMouseEnter={() => {
+                    if (!opt.disabled) setHighlightedIndex(idx);
+                  }}
                   onMouseDown={(e) => e.preventDefault()}
-                  onClick={() => commitSelection(opt)}
+                  onClick={() => {
+                    if (!opt.disabled) commitSelection(opt);
+                  }}
                 >
                   <span className="dropdown-option-lead">
                     {opt.statusDot && (
@@ -340,6 +348,9 @@ export const Dropdown: React.FC<DropdownProps> = ({
                     <span className="dropdown-option-label">{opt.label}</span>
                   </span>
                   <span className="dropdown-option-trailing">
+                    {opt.badge && (
+                      <span className="dropdown-option-badge">{opt.badge}</span>
+                    )}
                     <span className="dropdown-option-check" aria-hidden="true">
                       {isSelected && <Icon name="check" color="#0071E3" />}
                     </span>

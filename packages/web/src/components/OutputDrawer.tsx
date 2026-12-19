@@ -97,6 +97,7 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
   const isRunning = status === 'running';
   const isWaiting = status === 'waiting';
   const externalUrl = runtime?.externalUrl;
+  const externalLinks = runtime?.externalLinks || [];
   const treeViewFile = runtime?.treeViewFile;
   const showComposer = Boolean(followUp && canFollowUp && onFollowUp);
   const showHeaderCleanup =
@@ -544,6 +545,41 @@ export const OutputDrawer: React.FC<OutputDrawerProps> = ({
           >
             <Icon name={commandCopied ? 'check' : 'copy'} color={commandCopied ? '#248A3D' : undefined} />
           </button>
+        </div>
+      )}
+
+      {externalLinks.length > 0 && (
+        <div className="drawer-links-bar" aria-label="关联会话链接">
+          {externalLinks.map((item) => {
+            const dotClass =
+              item.status === 'running'
+                ? 'running'
+                : item.status === 'failed'
+                  ? 'failed'
+                  : item.status === 'passed' || item.status === 'success'
+                    ? 'success'
+                    : 'idle';
+            return (
+              <button
+                key={item.url}
+                type="button"
+                className="drawer-link-pill"
+                title={item.meta ? `${item.label} · ${item.meta}` : item.label}
+                onClick={() => {
+                  if (onOpenExternal) {
+                    onOpenExternal(item.url);
+                  } else {
+                    window.open(item.url, '_blank', 'noopener,noreferrer');
+                  }
+                }}
+              >
+                <span className={`status-dot ${dotClass}`} aria-hidden="true" />
+                <span className="drawer-link-pill-label">{item.label}</span>
+                {item.meta && <span className="drawer-link-pill-meta">{item.meta}</span>}
+                <Icon name="external" color="#6A6A6A" />
+              </button>
+            );
+          })}
         </div>
       )}
 

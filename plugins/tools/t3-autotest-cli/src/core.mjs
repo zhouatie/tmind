@@ -38,6 +38,15 @@ import {
   buildFollowUpPrompt,
   buildInitialTestPrompt,
 } from './prompt.mjs';
+import {
+  acquireFromDevicePool,
+  buildWorkerExternalLinks,
+  formatSlotLabel,
+  parseLeasedDevicesJson,
+  releaseDevicePoolLease,
+  runParallelCasePool,
+  splitDeviceSpecs,
+} from './parallel.mjs';
 
 export const CALLER_ID = 't3-autotest';
 
@@ -62,7 +71,17 @@ run 常用选项:
   --cwd, -C <dir>                 工作目录（默认当前目录）
   --platform <auto|ios|android|web>
                                   目标平台（默认跟随全局配置或自动推断）
-  --device <id>                   目标设备 / 模拟器 UDID 或序列号
+  --device-mode <inherit|auto|manual>
+                                  设备分配策略（inherit 继承上游/单机；auto 自动分配空闲池；manual 手动多选）
+  --device <id>                   单个目标设备 / 模拟器 UDID 或复合键
+  --devices <k1,k2,...>           并行多设备列表（逗号分隔，如 local/UDID1,macmini/UDID2）
+  --concurrency <n>               自动分配空闲设备并发数（默认 1）
+  --allow-physical                自动分配时允许使用真机
+  --account-mode <auto|shared|isolated>
+                                  并行测试账号模式（默认 auto）
+  --lease-id <id>                 继承上游设备租约 ID（不重复申请也不提前释放）
+  --leased-devices-json <json>    继承上游已租借设备明细 JSON 数组
+  --no-retry-flaky                关闭并行失败用例换设备自动复跑
   --target <app-or-url>           目标应用包名 / Bundle ID / 深链 / Web URL
   --metro-port <port>             可选：本地 Metro 端口（供 RN 热重载复用）
   --h5-url <url>                  可选：本地 H5 地址
@@ -239,6 +258,10 @@ export function parseArgs(argv) {
     'no-cascade',
     'schema',
     'stdin',
+    'allow-physical',
+    'retry-flaky',
+    'no-retry-flaky',
+    'no-finalize-close',
   ]);
 
   const flags = {};
@@ -404,6 +427,9 @@ function buildRunReportMarkdown(summary) {
     `- **状态**: ${summary.status}`,
     `- **平台**: ${summary.platform}`,
     summary.device ? `- **设备**: ${summary.device}` : '',
+    summary.parallel && Array.isArray(summary.workers)
+      ? `- **并行设备数**: ${summary.workers.length} 台`
+      : '',
     summary.target ? `- **目标**: ${summary.target}` : '',
     summary.playbook ? `- **领域提示词包**: ${summary.playbook}` : '',
     summary.t3ThreadId ? `- **T3 Thread ID**: ${summary.t3ThreadId}` : '',
@@ -411,12 +437,22 @@ function buildRunReportMarkdown(summary) {
     summary.treeStats?.found
       ? `- **导图进度**: ${summary.treeStats.passed}/${summary.treeStats.total} 通过 · ${summary.treeStats.failed} 失败 · ${summary.treeStats.blocked} 阻塞 · ${summary.treeStats.pending} 未执行`
       : '',
-    '',
-    '## 执行结论',
-    '',
-    summary.reply || summary.error || '（无详细文本回复）',
-    '',
   ].filter((line) => line !== '');
+
+  if (Array.isArray(summary.workers) && summary.workers.length > 0) {
+    lines.push('', '## 并行设备执行明细', '');
+    lines.push('| 设备 | 平台 | 场景通过 | 耗时 | 状态 | T3 会话 |');
+    lines.push('| :--- | :--- | :--- | :--- | :--- | :--- |');
+    for (const w of summary.workers) {
+      const sec = w.durationMs ? `${Math.round(w.durationMs / 1000)}s` : '-';
+      const linkCell = w.t3ThreadLink ? `[打开会话](${w.t3ThreadLink})` : w.t3ThreadId || '-';
+      lines.push(
+        `| ${w.deviceLabel || w.slotKey} | ${w.platform || '-'} | ${w.casesPassed}/${w.casesRun} | ${sec} | ${w.status} | ${linkCell} |`
+      );
+    }
+  }
+
+  lines.push('', '## 执行结论', '', summary.reply || summary.error || '（无详细文本回复）', '');
   return `${lines.join('\n')}\n`;
 }
 
@@ -468,10 +504,32 @@ function readOptionalFile(filePath, cwd, fsImpl = fs, maxChars = 40000) {
 
 async function handleDevices(parsed, deps) {
   const stdoutWrite = deps.stdoutWrite || ((s) => process.stdout.write(s));
+  const execCmd = deps.execCmd || defaultExecCmd;
   const platform = normalizePlatform(parsed.flags.platform, 'auto');
   const format = String(parsed.flags.format || 'json').trim().toLowerCase();
   const includeAuto = Boolean(parsed.flags['include-auto']);
-  const devices = await listAvailableDevices({ platform }, { execCmd: deps.execCmd || defaultExecCmd });
+
+  // Prefer multi-host device-pool CLI so remote SSH hosts + live busy/free status are shown
+  try {
+    const poolArgs = ['list', '--format', format];
+    if (platform && platform !== 'auto' && platform !== 'web') {
+      poolArgs.push('--platform', platform);
+    }
+    if (includeAuto) poolArgs.push('--include-auto');
+    const poolRes = await execCmd('device-pool', poolArgs, {
+      env: deps.env || process.env,
+      timeoutMs: 12_000,
+      forwardStderr: false,
+    });
+    if (poolRes.code === 0 && poolRes.stdout.trim()) {
+      stdoutWrite(poolRes.stdout);
+      return 0;
+    }
+  } catch {
+    // Fallback to local device discovery
+  }
+
+  const devices = await listAvailableDevices({ platform }, { execCmd });
 
   if (format === 'options') {
     const options = formatDeviceOptions(devices, { includeAuto, platform });
@@ -843,17 +901,44 @@ async function handleRun(parsed, deps) {
   }
 
   const cwd = path.resolve(pickNonEmptyString(parsed.flags.cwd, process.cwd()));
-  const device = pickNonEmptyString(parsed.flags.device);
+  const rawDevice = pickNonEmptyString(parsed.flags.device);
+  const rawDevicesList = splitDeviceSpecs(parsed.flags.devices);
+  const deviceModeRaw = String(parsed.flags['device-mode'] || '').trim().toLowerCase();
+  const deviceMode = ['inherit', 'auto', 'manual'].includes(deviceModeRaw)
+    ? deviceModeRaw
+    : rawDevicesList.length > 0
+      ? 'manual'
+      : 'inherit';
+  const concurrencyRaw = Number(parsed.flags.concurrency);
+  const concurrency =
+    Number.isFinite(concurrencyRaw) && concurrencyRaw >= 1 ? Math.floor(concurrencyRaw) : 1;
+  const allowPhysical = Boolean(parsed.flags['allow-physical']);
+  const accountMode = pickNonEmptyString(parsed.flags['account-mode'], 'auto').toLowerCase();
+  const retryFlaky = parsed.flags['no-retry-flaky'] ? false : true;
+  const finalizeCloseDevice = !parsed.flags['no-finalize-close'];
+  const upstreamLeaseId = pickNonEmptyString(parsed.flags['lease-id']);
+  const upstreamLeasedDevices = parseLeasedDevicesJson(parsed.flags['leased-devices-json']);
+
+  const firstSpecForInfer =
+    rawDevice ||
+    rawDevicesList[0] ||
+    upstreamLeasedDevices[0]?.deviceId ||
+    '';
+  const bareDeviceForInfer = firstSpecForInfer.includes('/')
+    ? firstSpecForInfer.slice(firstSpecForInfer.indexOf('/') + 1)
+    : firstSpecForInfer;
+
   const h5Url = pickNonEmptyString(parsed.flags['h5-url']);
   const metroPort = pickNonEmptyString(parsed.flags['metro-port']);
 
   let platform = normalizePlatform(parsed.flags.platform, '');
   if (!platform || platform === 'auto') {
-    const inferred = inferPlatformFromDeviceId(device);
+    const inferred =
+      upstreamLeasedDevices[0]?.platform || inferPlatformFromDeviceId(bareDeviceForInfer);
     if (inferred) {
       platform = inferred;
     } else if (
-      !device &&
+      !firstSpecForInfer &&
       (h5Url || /^https?:\/\//i.test(String(parsed.flags.target || '').trim()))
     ) {
       platform = 'web';
@@ -929,31 +1014,139 @@ async function handleRun(parsed, deps) {
     `T3 自动化测试 · ${playbookSelection.playbook?.name || path.basename(cwd)}${platform !== 'auto' ? ` (${platform})` : ''}`
   );
 
+  // Resolve device slots (inherit upstream test-env lease OR acquire from device-pool)
+  const execCmd = deps.execCmd || defaultExecCmd;
+  let slots = [];
+  let ownedLeaseId = '';
+  let activeLeaseId = upstreamLeaseId;
+
+  const wantsPoolAcquire =
+    !parsed.flags['dry-run'] &&
+    platform !== 'web' &&
+    (deviceMode === 'manual' ||
+      deviceMode === 'auto' ||
+      concurrency > 1 ||
+      rawDevicesList.length > 0);
+
+  if (platform !== 'web') {
+    if (deviceMode === 'inherit' && upstreamLeasedDevices.length > 0) {
+      slots = upstreamLeasedDevices;
+      stderrWrite(
+        `[t3-autotest] 继承上游已租借设备（${slots.length} 台）：${slots
+          .map((s) => formatSlotLabel(s))
+          .join('、')}\n`
+      );
+    } else if (wantsPoolAcquire) {
+      const requestedDevices =
+        deviceMode === 'manual'
+          ? rawDevicesList.length > 0
+            ? rawDevicesList
+            : rawDevice
+              ? [rawDevice]
+              : []
+          : [];
+      const desiredCount =
+        requestedDevices.length > 0
+          ? requestedDevices.length
+          : Math.max(
+              1,
+              selectedCases.length > 0 ? Math.min(concurrency, selectedCases.length) : concurrency
+            );
+      const acq = await acquireFromDevicePool(
+        {
+          requestedDevices,
+          count: desiredCount,
+          platform,
+          allowPhysical,
+          accountMode,
+          ownerPid: process.pid,
+          ownerLabel: title,
+          allowPartial: requestedDevices.length === 0,
+        },
+        { execCmd, env }
+      );
+      if (acq.ok && acq.devices.length > 0) {
+        slots = acq.devices;
+        ownedLeaseId = acq.leaseId;
+        activeLeaseId = acq.leaseId;
+        stderrWrite(
+          `[t3-autotest] 已从设备池租借 ${slots.length} 台空闲设备${
+            acq.partial ? `（请求 ${desiredCount} 台，当前空闲 ${slots.length} 台）` : ''
+          }：${slots.map((s) => formatSlotLabel(s)).join('、')}\n`
+        );
+      } else if (acq.available) {
+        // device-pool is installed and explicitly rejected (e.g. selected device busy / no free devices)
+        stderrWrite(`[t3-autotest] 申请设备失败：${acq.error}\n`);
+        stdoutWrite(`${JSON.stringify({ ok: false, status: 'failed', error: acq.error }, null, 2)}\n`);
+        return 1;
+      } else if (requestedDevices.length > 0) {
+        // Fallback synthetic slots when device-pool CLI is not installed
+        slots = requestedDevices.map((spec) => {
+          const slashIdx = spec.indexOf('/');
+          const hostId = slashIdx > 0 ? spec.slice(0, slashIdx) : 'local';
+          const deviceId = slashIdx > 0 ? spec.slice(slashIdx + 1) : spec;
+          return {
+            key: `${hostId}/${deviceId}`,
+            hostId,
+            t3HostId: hostId,
+            hostLabel: hostId === 'local' ? '本机' : hostId,
+            hostKind: hostId === 'local' ? 'local' : 'ssh',
+            deviceId,
+            name: deviceId,
+            platform: inferPlatformFromDeviceId(deviceId) || platform,
+          };
+        });
+      }
+    }
+  }
+
+  const primarySlot = slots[0] || null;
+  const effectiveHostId =
+    primarySlot?.t3HostId ||
+    (rawDevice.includes('/') ? rawDevice.slice(0, rawDevice.indexOf('/')) : '');
+  const device =
+    primarySlot?.deviceId ||
+    (rawDevice.includes('/') ? rawDevice.slice(rawDevice.indexOf('/') + 1) : rawDevice);
+  const effectiveDeviceLabel = primarySlot ? formatSlotLabel(primarySlot) : '';
+  const deviceSummaryLabel =
+    slots.length > 1
+      ? slots.map((s) => formatSlotLabel(s)).join(', ')
+      : primarySlot
+        ? primarySlot.key
+        : rawDevice;
+
+  const basePromptCtx = {
+    cwd,
+    platform,
+    hostId: effectiveHostId,
+    device,
+    deviceLabel: effectiveDeviceLabel,
+    accountEnvNotes: primarySlot?.accountEnvNotes || '',
+    target,
+    metroPort,
+    h5Url,
+    runDir,
+    envNotes,
+    playbook: playbookSelection.playbook,
+    globalSystemPrompt: config.systemPrompt,
+    globalPromptFiles: config.promptFiles,
+    extraPrompt,
+    promptFile,
+    treeViewFile: activeTreeFile,
+    treeSummary,
+    casesText,
+    casesFile,
+    casesFileContent,
+    parentOutputText,
+  };
+
   const initialPrompt = buildInitialTestPrompt(
     {
-      cwd,
-      platform,
-      device,
-      target,
-      metroPort,
-      h5Url,
-      runDir,
-      envNotes,
-      playbook: playbookSelection.playbook,
-      globalSystemPrompt: config.systemPrompt,
-      globalPromptFiles: config.promptFiles,
-      extraPrompt,
-      promptFile,
-      treeViewFile: activeTreeFile,
-      treeSummary,
+      ...basePromptCtx,
       activeCase: useOrchestratedTurns ? selectedCases[0] : null,
       caseIndex: 0,
       totalCases: selectedCases.length,
       allCaseTitles,
-      casesText,
-      casesFile,
-      casesFileContent,
-      parentOutputText,
     },
     { fs: fsImpl }
   );
@@ -965,7 +1158,9 @@ async function handleRun(parsed, deps) {
       status: 'dry-run',
       cwd,
       platform,
-      device,
+      device: deviceSummaryLabel,
+      deviceMode,
+      concurrency,
       target,
       playbook: playbookSelection.id,
       title,
@@ -979,184 +1174,275 @@ async function handleRun(parsed, deps) {
     return 0;
   }
 
-  writeTmindContext(
-    {
-      platform,
-      ...(device ? { device } : {}),
-      ...(playbookSelection.id ? { t3AutotestPlaybook: playbookSelection.id } : {}),
-      ...(activeTreeFile ? { treeViewFile: activeTreeFile } : {}),
-    },
-    { env, fs: fsImpl }
-  );
+  const cleanupOwnedLease = async () => {
+    if (!ownedLeaseId) return;
+    const toRelease = ownedLeaseId;
+    ownedLeaseId = '';
+    await releaseDevicePoolLease(toRelease, { execCmd, env });
+  };
 
-  stderrWrite(
-    `[t3-autotest] 启动 T3 Code 自动化测试会话（platform=${platform}${device ? `, device=${device}` : ''}${playbookSelection.id ? `, playbook=${playbookSelection.id}` : ''}）...\n`
-  );
+  const onSignal = () => {
+    void cleanupOwnedLease().finally(() => {
+      process.exit(130);
+    });
+  };
+  if (ownedLeaseId) {
+    process.once('SIGINT', onSignal);
+    process.once('SIGTERM', onSignal);
+  }
 
-  const firstRes = await invokeAgentCliT3(
-    {
-      action: pauseForChat ? 'create' : 'start',
-      cwd,
-      prompt: initialPrompt,
-      title,
-      threadId: pickNonEmptyString(parsed.flags.thread),
-      profile: pickNonEmptyString(parsed.flags['ai-profile']),
-      model: pickNonEmptyString(parsed.flags['ai-model']),
-      timeoutMs,
-      pauseForChat,
-      autoOpen,
-    },
-    deps
-  );
-
-  let threadId = firstRes.threadId;
-  let threadLink = firstRes.threadLink;
-  let threadTitle = firstRes.threadTitle || title;
-  let lastReply = firstRes.reply;
-  let lastExitCode = firstRes.exitCode;
-  let lastError = firstRes.error;
-  let waitingForInput = firstRes.waitingForInput;
-
-  if (threadId || threadLink) {
+  try {
     writeTmindContext(
       {
-        ...(threadId ? { t3ThreadId: threadId } : {}),
-        ...(threadLink ? { t3ThreadLink: threadLink } : {}),
-        ...(threadTitle ? { t3ThreadTitle: threadTitle } : {}),
+        platform,
+        ...(deviceSummaryLabel ? { device: deviceSummaryLabel } : {}),
+        ...(activeLeaseId ? { deviceLeaseId: activeLeaseId } : {}),
+        ...(playbookSelection.id ? { t3AutotestPlaybook: playbookSelection.id } : {}),
+        ...(activeTreeFile ? { treeViewFile: activeTreeFile } : {}),
       },
       { env, fs: fsImpl }
     );
-  }
 
-  if (activeTreeFile && !pauseForChat) {
-    applyCaseResultFallback(
-      activeTreeFile,
-      firstRes.reply,
-      useOrchestratedTurns ? selectedCases[0] : null,
-      fsImpl
-    );
-  }
+    const canRunParallel =
+      !pauseForChat &&
+      platform !== 'web' &&
+      slots.length > 1 &&
+      selectedCases.length > 1 &&
+      orchestrateCases;
 
-  // Multi-case sequential orchestration in the same T3 Code thread
-  if (useOrchestratedTurns && firstRes.ok && !waitingForInput && threadId) {
-    for (let i = 1; i < selectedCases.length; i++) {
-      const nextCase = selectedCases[i];
+    let threadId = '';
+    let threadLink = '';
+    let threadTitle = title;
+    let lastReply = '';
+    let lastExitCode = 0;
+    let lastError = '';
+    let waitingForInput = false;
+    let workers = [];
+    let externalLinks = [];
+
+    if (canRunParallel) {
       stderrWrite(
-        `[t3-autotest] 推进场景 ${i + 1}/${selectedCases.length}: ${nextCase.title}...\n`
+        `[t3-autotest] 启动多设备并行自动化测试（${Math.min(slots.length, selectedCases.length)} 台设备并发执行 ${selectedCases.length} 个解耦场景）...\n`
       );
-      const contPrompt = buildCaseContinuePrompt({
-        activeCase: nextCase,
-        caseIndex: i,
-        totalCases: selectedCases.length,
-        treeViewFile: activeTreeFile,
-        platform,
-        device,
+      const parallelRes = await runParallelCasePool({
+        slots,
+        cases: selectedCases,
+        basePromptCtx,
+        invokeT3: (req) => invokeAgentCliT3(req, deps),
+        cwd,
+        title,
+        profile: pickNonEmptyString(parsed.flags['ai-profile']),
+        model: pickNonEmptyString(parsed.flags['ai-model']),
+        timeoutMs,
+        activeTreeFile,
+        retryFlaky,
+        finalizeCloseDevice,
+        stderrWrite,
+        fsImpl,
+        onWorkersUpdated: (liveWorkers) => {
+          const liveLinks = buildWorkerExternalLinks(liveWorkers);
+          const first = liveWorkers.find((w) => w.t3ThreadId) || liveWorkers[0];
+          writeTmindContext(
+            {
+              ...(first?.t3ThreadId ? { t3ThreadId: first.t3ThreadId } : {}),
+              ...(first?.t3ThreadLink ? { t3ThreadLink: first.t3ThreadLink } : {}),
+              ...(liveLinks.length > 0 ? { externalLinks: JSON.stringify(liveLinks) } : {}),
+            },
+            { env, fs: fsImpl }
+          );
+        },
       });
-      const stepRes = await invokeAgentCliT3(
+
+      workers = parallelRes.workers;
+      externalLinks = parallelRes.externalLinks;
+      threadId = parallelRes.primaryThreadId;
+      threadLink = parallelRes.primaryThreadLink;
+      threadTitle = parallelRes.primaryThreadTitle;
+      lastReply = parallelRes.reply;
+      lastError = parallelRes.lastError;
+      lastExitCode = parallelRes.anyHardError ? 1 : 0;
+    } else {
+      stderrWrite(
+        `[t3-autotest] 启动 T3 Code 自动化测试会话（platform=${platform}${deviceSummaryLabel ? `, device=${deviceSummaryLabel}` : ''}${playbookSelection.id ? `, playbook=${playbookSelection.id}` : ''}）...\n`
+      );
+
+      const firstRes = await invokeAgentCliT3(
         {
-          action: 'send',
+          action: pauseForChat ? 'create' : 'start',
           cwd,
-          threadId,
-          prompt: contPrompt,
+          prompt: initialPrompt,
+          title,
+          threadId: pickNonEmptyString(parsed.flags.thread),
+          profile: pickNonEmptyString(parsed.flags['ai-profile']),
+          model: pickNonEmptyString(parsed.flags['ai-model']),
           timeoutMs,
+          pauseForChat,
+          autoOpen,
         },
         deps
       );
-      if (stepRes.threadLink) threadLink = stepRes.threadLink;
-      lastReply = stepRes.reply || lastReply;
-      lastExitCode = stepRes.exitCode;
-      lastError = stepRes.error;
-      waitingForInput = stepRes.waitingForInput;
-      if (activeTreeFile) {
-        applyCaseResultFallback(activeTreeFile, stepRes.reply, nextCase, fsImpl);
-      }
-      if (!stepRes.ok || waitingForInput) {
-        break;
-      }
-    }
 
-    if (lastExitCode === 0 && !waitingForInput) {
-      const progressStats = activeTreeFile ? summarizeTree(activeTreeFile, fsImpl) : null;
-      stderrWrite(`[t3-autotest] 全部场景执行完成，发起统一收尾...\n`);
-      const finalRes = await invokeAgentCliT3(
-        {
-          action: 'send',
-          cwd,
-          threadId,
-          prompt: buildFinalizePrompt({
+      threadId = firstRes.threadId;
+      threadLink = firstRes.threadLink;
+      threadTitle = firstRes.threadTitle || title;
+      lastReply = firstRes.reply;
+      lastExitCode = firstRes.exitCode;
+      lastError = firstRes.error;
+      waitingForInput = firstRes.waitingForInput;
+
+      if (threadId || threadLink) {
+        writeTmindContext(
+          {
+            ...(threadId ? { t3ThreadId: threadId } : {}),
+            ...(threadLink ? { t3ThreadLink: threadLink } : {}),
+            ...(threadTitle ? { t3ThreadTitle: threadTitle } : {}),
+          },
+          { env, fs: fsImpl }
+        );
+      }
+
+      if (activeTreeFile && !pauseForChat) {
+        applyCaseResultFallback(
+          activeTreeFile,
+          firstRes.reply,
+          useOrchestratedTurns ? selectedCases[0] : null,
+          fsImpl
+        );
+      }
+
+      // Multi-case sequential orchestration in the same T3 Code thread
+      if (useOrchestratedTurns && firstRes.ok && !waitingForInput && threadId) {
+        for (let i = 1; i < selectedCases.length; i++) {
+          const nextCase = selectedCases[i];
+          stderrWrite(
+            `[t3-autotest] 推进场景 ${i + 1}/${selectedCases.length}: ${nextCase.title}...\n`
+          );
+          const contPrompt = buildCaseContinuePrompt({
+            activeCase: nextCase,
+            caseIndex: i,
+            totalCases: selectedCases.length,
             treeViewFile: activeTreeFile,
-            progressStats,
-          }),
-          timeoutMs,
-        },
-        deps
-      );
-      if (finalRes.threadLink) threadLink = finalRes.threadLink;
-      if (finalRes.reply) lastReply = finalRes.reply;
-      if (finalRes.exitCode !== 0) {
-        lastExitCode = finalRes.exitCode;
-        lastError = finalRes.error;
-        waitingForInput = finalRes.waitingForInput;
+            platform,
+            device,
+            hostId: effectiveHostId,
+            deviceLabel: effectiveDeviceLabel,
+          });
+          const stepRes = await invokeAgentCliT3(
+            {
+              action: 'send',
+              cwd,
+              threadId,
+              prompt: contPrompt,
+              timeoutMs,
+            },
+            deps
+          );
+          if (stepRes.threadLink) threadLink = stepRes.threadLink;
+          lastReply = stepRes.reply || lastReply;
+          lastExitCode = stepRes.exitCode;
+          lastError = stepRes.error;
+          waitingForInput = stepRes.waitingForInput;
+          if (activeTreeFile) {
+            applyCaseResultFallback(activeTreeFile, stepRes.reply, nextCase, fsImpl);
+          }
+          if (!stepRes.ok || waitingForInput) {
+            break;
+          }
+        }
+
+        if (lastExitCode === 0 && !waitingForInput) {
+          const progressStats = activeTreeFile ? summarizeTree(activeTreeFile, fsImpl) : null;
+          stderrWrite(`[t3-autotest] 全部场景执行完成，发起统一收尾...\n`);
+          const finalRes = await invokeAgentCliT3(
+            {
+              action: 'send',
+              cwd,
+              threadId,
+              prompt: buildFinalizePrompt({
+                treeViewFile: activeTreeFile,
+                progressStats,
+              }),
+              timeoutMs,
+            },
+            deps
+          );
+          if (finalRes.threadLink) threadLink = finalRes.threadLink;
+          if (finalRes.reply) lastReply = finalRes.reply;
+          if (finalRes.exitCode !== 0) {
+            lastExitCode = finalRes.exitCode;
+            lastError = finalRes.error;
+            waitingForInput = finalRes.waitingForInput;
+          }
+        }
       }
     }
-  }
 
-  const treeStats = activeTreeFile ? summarizeTree(activeTreeFile, fsImpl) : null;
-  const hasTreeFailure = Boolean(
-    treeStats?.found && (treeStats.failed > 0 || treeStats.blocked > 0)
-  );
-  const status = waitingForInput
-    ? 'waiting'
-    : lastExitCode !== 0
-      ? 'failed'
-      : hasTreeFailure
+    const treeStats = activeTreeFile ? summarizeTree(activeTreeFile, fsImpl) : null;
+    const hasTreeFailure = Boolean(
+      treeStats?.found && (treeStats.failed > 0 || treeStats.blocked > 0)
+    );
+    const status = waitingForInput
+      ? 'waiting'
+      : lastExitCode !== 0
         ? 'failed'
-        : 'passed';
+        : hasTreeFailure
+          ? 'failed'
+          : 'passed';
 
-  const summary = {
-    ok: status === 'passed',
-    status,
-    summary: treeStats?.found
-      ? `${threadTitle}（${treeStats.passed}/${treeStats.total} 通过${treeStats.failed ? ` · ${treeStats.failed} 失败` : ''}${treeStats.blocked ? ` · ${treeStats.blocked} 阻塞` : ''}）`
-      : threadTitle,
-    cwd,
-    platform,
-    device,
-    target,
-    playbook: playbookSelection.id,
-    t3ThreadId: threadId,
-    t3ThreadLink: threadLink,
-    t3ThreadTitle: threadTitle,
-    ...(activeTreeFile ? { treeViewFile: activeTreeFile } : {}),
-    ...(treeStats?.found ? { treeStats } : {}),
-    reply: lastReply,
-    ...(lastError ? { error: lastError } : {}),
-  };
-
-  const reportPath = writeRunReport(runDir, summary, fsImpl);
-  if (reportPath) {
-    summary.reportPath = reportPath;
-  }
-
-  writeTmindContext(
-    {
+    const parallelTag = workers.length > 1 ? ` · ${workers.length}机并行` : '';
+    const summary = {
+      ok: status === 'passed',
+      status,
+      parallel: workers.length > 1,
+      summary: treeStats?.found
+        ? `${threadTitle}${parallelTag}（${treeStats.passed}/${treeStats.total} 通过${treeStats.failed ? ` · ${treeStats.failed} 失败` : ''}${treeStats.blocked ? ` · ${treeStats.blocked} 阻塞` : ''}）`
+        : `${threadTitle}${parallelTag}`,
+      cwd,
       platform,
-      ...(device ? { device } : {}),
-      ...(threadId ? { t3ThreadId: threadId } : {}),
-      ...(threadLink ? { t3ThreadLink: threadLink } : {}),
-      ...(threadTitle ? { t3ThreadTitle: threadTitle } : {}),
+      device: deviceSummaryLabel,
+      target,
+      playbook: playbookSelection.id,
+      t3ThreadId: threadId,
+      t3ThreadLink: threadLink,
+      t3ThreadTitle: threadTitle,
+      ...(workers.length > 0 ? { workers } : {}),
+      ...(externalLinks.length > 0 ? { externalLinks } : {}),
       ...(activeTreeFile ? { treeViewFile: activeTreeFile } : {}),
-      t3AutotestStatus: status,
-      ...(playbookSelection.id ? { t3AutotestPlaybook: playbookSelection.id } : {}),
-      ...(reportPath ? { t3AutotestReportPath: reportPath } : {}),
-    },
-    { env, fs: fsImpl }
-  );
+      ...(treeStats?.found ? { treeStats } : {}),
+      reply: lastReply,
+      ...(lastError ? { error: lastError } : {}),
+    };
 
-  stdoutWrite(`${JSON.stringify(summary, null, 2)}\n`);
-  if (waitingForInput) return 2;
-  if (lastExitCode !== 0) return lastExitCode;
-  return hasTreeFailure ? 1 : 0;
+    const reportPath = writeRunReport(runDir, summary, fsImpl);
+    if (reportPath) {
+      summary.reportPath = reportPath;
+    }
+
+    writeTmindContext(
+      {
+        platform,
+        ...(deviceSummaryLabel ? { device: deviceSummaryLabel } : {}),
+        ...(threadId ? { t3ThreadId: threadId } : {}),
+        ...(threadLink ? { t3ThreadLink: threadLink } : {}),
+        ...(threadTitle ? { t3ThreadTitle: threadTitle } : {}),
+        ...(externalLinks.length > 0 ? { externalLinks: JSON.stringify(externalLinks) } : {}),
+        ...(activeTreeFile ? { treeViewFile: activeTreeFile } : {}),
+        t3AutotestStatus: status,
+        ...(playbookSelection.id ? { t3AutotestPlaybook: playbookSelection.id } : {}),
+        ...(reportPath ? { t3AutotestReportPath: reportPath } : {}),
+      },
+      { env, fs: fsImpl }
+    );
+
+    stdoutWrite(`${JSON.stringify(summary, null, 2)}\n`);
+    if (waitingForInput) return 2;
+    if (lastExitCode !== 0) return lastExitCode;
+    return hasTreeFailure ? 1 : 0;
+  } finally {
+    process.removeListener('SIGINT', onSignal);
+    process.removeListener('SIGTERM', onSignal);
+    await cleanupOwnedLease();
+  }
 }
 
 export async function main(argv, deps = {}) {

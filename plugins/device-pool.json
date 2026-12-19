@@ -1,0 +1,16 @@
+{
+  "id": "device-pool",
+  "name": "设备池与宿主机",
+  "description": "统一管理本机与远程 SSH 宿主机的 iOS/Android 模拟器与真机设备池、空闲占用租约与并行测试账号池",
+  "category": "测试",
+  "icon": "server",
+  "mode": "config",
+  "checkCommand": "which device-pool",
+  "installCommand": "if [ -d ./plugins/tools/device-pool-cli ]; then npm install -g ./plugins/tools/device-pool-cli; else echo '请进入 tmind 仓库目录执行: npm install -g ./plugins/tools/device-pool-cli' >&2; exit 1; fi",
+  "configure": {
+    "title": "设备池与宿主机",
+    "readCommand": "device-pool config read-form --schema",
+    "saveCommand": "device-pool config write-form --stdin",
+    "saveInput": "json-stdin"
+  }
+}

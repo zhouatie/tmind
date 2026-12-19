@@ -297,6 +297,10 @@ export function validateToolManifest(raw: unknown): ToolManifest {
       typeof obj.externalUrl === 'string' && obj.externalUrl.trim()
         ? obj.externalUrl.trim()
         : undefined,
+    externalLinks:
+      typeof obj.externalLinks === 'string' && obj.externalLinks.trim()
+        ? obj.externalLinks.trim()
+        : undefined,
     treeViewFile:
       typeof obj.treeViewFile === 'string' && obj.treeViewFile.trim()
         ? obj.treeViewFile.trim()
@@ -568,13 +572,37 @@ export class ToolRegistry {
           continue;
         }
         if (!item || typeof item !== 'object') continue;
-        const obj = item as { label?: unknown; value?: unknown };
+        const obj = item as {
+          label?: unknown;
+          value?: unknown;
+          group?: unknown;
+          groupPath?: unknown;
+          meta?: unknown;
+          badge?: unknown;
+          badgeTone?: unknown;
+          disabled?: unknown;
+        };
         if (typeof obj.value !== 'string') continue;
         if (seen.has(obj.value)) continue;
         seen.add(obj.value);
         const label =
           typeof obj.label === 'string' && obj.label.trim() ? obj.label.trim() : obj.value;
-        options.push({ label, value: obj.value });
+        const validTones = new Set(['neutral', 'accent', 'success', 'warning', 'danger']);
+        const option: ToolParamOption = { label, value: obj.value };
+        if (typeof obj.group === 'string' && obj.group.trim()) option.group = obj.group.trim();
+        if (Array.isArray(obj.groupPath)) {
+          const gp = obj.groupPath
+            .filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+            .map((x) => x.trim());
+          if (gp.length > 0) option.groupPath = gp;
+        }
+        if (typeof obj.meta === 'string' && obj.meta.trim()) option.meta = obj.meta.trim();
+        if (typeof obj.badge === 'string' && obj.badge.trim()) option.badge = obj.badge.trim();
+        if (typeof obj.badgeTone === 'string' && validTones.has(obj.badgeTone)) {
+          option.badgeTone = obj.badgeTone as ToolParamOption['badgeTone'];
+        }
+        if (obj.disabled === true) option.disabled = true;
+        options.push(option);
       }
       return options.length > 0 ? options : null;
     } catch {

@@ -11,6 +11,7 @@ import {
   type TemplateOutputScope,
 } from './template.js';
 import type {
+  NodeExternalLink,
   NodeRuntimeState,
   TemplateDocument,
   ToolManifest,
@@ -250,6 +251,88 @@ export function extractExternalUrl(
   for (const [, v] of entries) {
     if (isLaunchableUrl(v)) {
       return v.trim();
+    }
+  }
+
+  return undefined;
+}
+
+function parseExternalLinksArray(raw: unknown): NodeExternalLink[] | undefined {
+  let parsed = raw;
+  if (typeof parsed === 'string') {
+    const trimmed = parsed.trim();
+    if (!trimmed || (!trimmed.startsWith('[') && !trimmed.startsWith('{'))) {
+      return undefined;
+    }
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch {
+      return undefined;
+    }
+  }
+  if (!Array.isArray(parsed)) return undefined;
+
+  const links: NodeExternalLink[] = [];
+  const seen = new Set<string>();
+  for (const item of parsed) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const url = typeof obj.url === 'string' ? obj.url.trim() : '';
+    if (!url || !isLaunchableUrl(url) || seen.has(url)) continue;
+    seen.add(url);
+    const label =
+      typeof obj.label === 'string' && obj.label.trim() ? obj.label.trim() : url;
+    const status =
+      typeof obj.status === 'string' && obj.status.trim() ? obj.status.trim() : undefined;
+    const meta =
+      typeof obj.meta === 'string' && obj.meta.trim() ? obj.meta.trim() : undefined;
+    links.push({
+      label,
+      url,
+      ...(status ? { status } : {}),
+      ...(meta ? { meta } : {}),
+    });
+  }
+  return links.length > 0 ? links : undefined;
+}
+
+export function extractExternalLinks(
+  manifest: ToolManifest,
+  node: WorkflowNode,
+  params: Record<string, unknown>,
+  context: Record<string, string>,
+  rawStdout: string = '',
+  fileContext?: Record<string, string>,
+  inputs?: Record<string, unknown>,
+  resolvedContext?: Record<string, string>
+): NodeExternalLink[] | undefined {
+  const mergedContext = {
+    ...context,
+    ...(resolvedContext || {}),
+    ...(fileContext || {}),
+  };
+
+  if (manifest.externalLinks) {
+    const parsedJson = rawStdout ? parseOutputJson(rawStdout) : undefined;
+    const rendered = renderTemplate(manifest.externalLinks, {
+      params,
+      inputs,
+      context: mergedContext,
+      parent: { output: '', outputFile: '' },
+      node: { id: node.id, title: node.title },
+      output: { raw: rawStdout, json: parsedJson, context: fileContext },
+    }).trim();
+    const parsed = parseExternalLinksArray(rendered);
+    if (parsed && parsed.length > 0) {
+      return parsed;
+    }
+  }
+
+  const ownContext = { ...(fileContext || {}), ...(resolvedContext || {}) };
+  if (ownContext.externalLinks) {
+    const parsed = parseExternalLinksArray(ownContext.externalLinks);
+    if (parsed && parsed.length > 0) {
+      return parsed;
     }
   }
 

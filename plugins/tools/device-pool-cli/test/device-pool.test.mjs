@@ -1,0 +1,327 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { main } from '../src/core.mjs';
+import { writeConfig } from '../src/config.mjs';
+
+function makeTempEnv() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'device-pool-test-'));
+  const configPath = path.join(dir, 'config.json');
+  const leasesPath = path.join(dir, 'leases.json');
+  return { dir, configPath, leasesPath };
+}
+
+function makeMockExec() {
+  const localSimctl = JSON.stringify({
+    devices: {
+      'com.apple.CoreSimulator.SimRuntime.iOS-18-2': [
+        { udid: 'MBP-IOS-1', name: 'iPhone 16 Pro #1', state: 'Booted', isAvailable: true },
+        { udid: 'MBP-IOS-2', name: 'iPhone 16 Pro #2', state: 'Booted', isAvailable: true },
+      ],
+    },
+  });
+  const miniSimctl = JSON.stringify({
+    devices: {
+      'com.apple.CoreSimulator.SimRuntime.iOS-18-2': [
+        { udid: 'MINI-IOS-1', name: 'iPhone 16 Pro #1', state: 'Booted', isAvailable: true },
+        { udid: 'MINI-IOS-2', name: 'iPhone 16 Pro #2', state: 'Shutdown', isAvailable: true },
+      ],
+    },
+  });
+  const localAdb = [
+    'List of devices attached',
+    'emulator-5554          device product:sdk_gphone model:Pixel_6',
+    'SONY123                device product:pdx model:Sony_XQ_DE72',
+  ].join('\n');
+  const miniAdb = [
+    'List of devices attached',
+    'emulator-5554          device product:sdk_gphone model:Pixel_7',
+    'PIXEL999               device product:husky model:Pixel_8_Pro',
+  ].join('\n');
+
+  return async (cmd, args) => {
+    if (cmd === 'xcrun' && args[0] === 'simctl') {
+      return { code: 0, stdout: localSimctl, stderr: '' };
+    }
+    if (cmd === 'xcrun' && args[0] === 'xctrace') {
+      return { code: 0, stdout: '== Devices ==\n== Simulators ==\n', stderr: '' };
+    }
+    if (cmd === 'adb') {
+      return { code: 0, stdout: localAdb, stderr: '' };
+    }
+    if (cmd === 'emulator') {
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    if (cmd === 'ssh') {
+      const batched = [
+        '___SIMCTL___',
+        miniSimctl,
+        '___XCTRACE___',
+        '== Devices ==',
+        '== Simulators ==',
+        '___ADB___',
+        miniAdb,
+        '___AVD___',
+        '___END___',
+      ].join('\n');
+      return { code: 0, stdout: batched, stderr: '' };
+    }
+    return { code: 127, stdout: '', stderr: 'not found' };
+  };
+}
+
+async function runCli(argv, opts) {
+  let stdout = '';
+  let stderr = '';
+  const code = await main(argv, {
+    ...opts,
+    stdoutWrite: (s) => {
+      stdout += s;
+    },
+    stderrWrite: (s) => {
+      stderr += s;
+    },
+  });
+  return { code, stdout, stderr, json: stdout.trim() ? JSON.parse(stdout) : null };
+}
+
+test('discovers MBP + Mac mini 8 devices and enforces exclusive leases across concurrent tasks', async () => {
+  const { configPath, leasesPath } = makeTempEnv();
+  writeConfig(
+    {
+      hosts: [
+        { id: 'local', label: 'MBP', kind: 'local', enabled: true, t3HostId: 'local' },
+        {
+          id: 'macmini',
+          label: 'Mac mini',
+          kind: 'ssh',
+          sshTarget: 'dev@macmini.local',
+          enabled: true,
+          t3HostId: 'macmini',
+        },
+      ],
+      accounts: [
+        { id: 'qa-1', label: 'QA 1', envNotes: '账号 qa_1', enabled: true },
+        { id: 'qa-2', label: 'QA 2', envNotes: '账号 qa_2', enabled: true },
+        { id: 'qa-3', label: 'QA 3', envNotes: '账号 qa_3', enabled: true },
+        { id: 'qa-4', label: 'QA 4', envNotes: '账号 qa_4', enabled: true },
+      ],
+    },
+    { configPath }
+  );
+
+  const baseDeps = {
+    configPath,
+    leasesPath,
+    execCmd: makeMockExec(),
+    checkPidAlive: () => true,
+  };
+
+  // 1. List shows all 8 devices (4 local + 4 macmini)
+  const list1 = await runCli(['list'], baseDeps);
+  assert.equal(list1.code, 0);
+  assert.equal(list1.json.totalCount, 8);
+  assert.equal(list1.json.freeCount, 8);
+
+  // 2. Task A acquires 2 iOS devices automatically -> balanced 1 MBP + 1 Mac mini + isolated accounts
+  const acqA = await runCli(
+    ['acquire', '--platform', 'ios', '--count', '2', '--owner-pid', '10001', '--owner-label', '支付回归'],
+    baseDeps
+  );
+  assert.equal(acqA.code, 0);
+  assert.equal(acqA.json.devices.length, 2);
+  const hostsA = new Set(acqA.json.devices.map((d) => d.hostId));
+  assert.deepEqual(hostsA, new Set(['local', 'macmini']));
+  assert.equal(acqA.json.devices[0].accountId, 'qa-1');
+  assert.equal(acqA.json.devices[1].accountId, 'qa-2');
+
+  // 3. Options output marks busy devices as disabled with warning badge
+  const optsRes = await runCli(['list', '--format', 'options'], baseDeps);
+  assert.equal(optsRes.code, 0);
+  const busyOpts = optsRes.json.filter((o) => o.disabled);
+  assert.equal(busyOpts.length, 2);
+  assert.ok(busyOpts.every((o) => o.badge.includes('占用中 · 支付回归')));
+
+  // 4. Task B requesting the same device fails atomically
+  const conflictB = await runCli(
+    ['acquire', '--devices', acqA.json.devices[0].key, '--owner-pid', '10002', '--owner-label', '首页冒烟'],
+    baseDeps
+  );
+  assert.equal(conflictB.code, 1);
+  assert.equal(conflictB.json.ok, false);
+  assert.match(conflictB.json.error, /已被占用/);
+
+  // 5. Task B auto-acquiring 2 iOS devices gets ONLY the remaining 2 free iOS devices & qa-3/qa-4
+  const acqB = await runCli(
+    ['acquire', '--platform', 'ios', '--count', '2', '--owner-pid', '10002', '--owner-label', '首页冒烟'],
+    baseDeps
+  );
+  assert.equal(acqB.code, 0);
+  assert.equal(acqB.json.devices.length, 2);
+  const keysA = new Set(acqA.json.devices.map((d) => d.key));
+  for (const d of acqB.json.devices) {
+    assert.ok(!keysA.has(d.key), `unexpected overlap on ${d.key}`);
+  }
+  assert.equal(acqB.json.devices[0].accountId, 'qa-3');
+  assert.equal(acqB.json.devices[1].accountId, 'qa-4');
+
+  // 6. Task C requesting iOS auto-acquire when all 4 iOS simulators are busy fails cleanly
+  const acqC = await runCli(
+    ['acquire', '--platform', 'ios', '--count', '1', '--owner-pid', '10003'],
+    baseDeps
+  );
+  assert.equal(acqC.code, 1);
+
+  // 7. Auto-acquire android excludes physical devices by default (picks 2 emulators: 1 local + 1 macmini)
+  const acqAnd = await runCli(
+    ['acquire', '--platform', 'android', '--count', '4', '--owner-pid', '10004'],
+    baseDeps
+  );
+  assert.equal(acqAnd.code, 0);
+  assert.equal(acqAnd.json.devices.length, 2);
+  assert.ok(acqAnd.json.devices.every((d) => !d.physical));
+
+  // 8. Releasing Task A frees its 2 devices immediately
+  const relA = await runCli(['release', '--lease', acqA.json.leaseId], baseDeps);
+  assert.equal(relA.code, 0);
+  assert.equal(relA.json.released, true);
+
+  // 9. Dead PID garbage collection automatically frees Task B when PID 10002 dies
+  const listAfterCrash = await runCli(['list'], {
+    ...baseDeps,
+    checkPidAlive: (pid) => pid !== 10002,
+  });
+  assert.equal(listAfterCrash.code, 0);
+  // Only Task Android (2 devices) remains busy; all 4 iOS devices are free again!
+  assert.equal(listAfterCrash.json.busyCount, 2);
+  assert.equal(listAfterCrash.json.freeCount, 6);
+});
+
+test('config form read-form and write-form roundtrips remote hosts and accounts', async () => {
+  const { configPath, leasesPath } = makeTempEnv();
+  const baseDeps = { configPath, leasesPath };
+
+  const writeRes = await runCli(['config', 'write-form', '--stdin'], {
+    ...baseDeps,
+    stdinText: JSON.stringify({
+      localLabel: 'MBP 16',
+      remoteHosts: 'macmini | dev@macmini.local | Mac mini M4',
+      accounts: 'qa-1 | 测试账号 qa1\nqa-2 | 测试账号 qa2',
+      allowPhysicalInAuto: true,
+    }),
+  });
+  assert.equal(writeRes.code, 0);
+  assert.equal(writeRes.json.config.hosts.length, 2);
+  assert.equal(writeRes.json.config.hosts[1].sshTarget, 'dev@macmini.local');
+  assert.equal(writeRes.json.config.accounts.length, 2);
+  assert.equal(writeRes.json.config.allowPhysicalInAuto, true);
+
+  const readRes = await runCli(['config', 'read-form', '--schema'], {
+    ...baseDeps,
+    skipDiscoveryInConfigForm: true,
+  });
+  assert.equal(readRes.code, 0);
+  assert.equal(readRes.json.values.localLabel, 'MBP 16');
+  assert.match(readRes.json.values.remoteHosts, /macmini \| dev@macmini\.local \| Mac mini M4/);
+  assert.equal(readRes.json.params.length, 7);
+});
+
+test('per-device enabled/paused/disabled status, alias, allowlist mode, and config table roundtrip', async () => {
+  const { configPath, leasesPath } = makeTempEnv();
+  writeConfig(
+    {
+      hosts: [
+        { id: 'local', label: 'MBP', kind: 'local', enabled: true, t3HostId: 'local' },
+        {
+          id: 'macmini',
+          label: 'Mac mini',
+          kind: 'ssh',
+          sshTarget: 'dev@macmini.local',
+          enabled: true,
+          t3HostId: 'macmini',
+        },
+      ],
+    },
+    { configPath }
+  );
+
+  const baseDeps = {
+    configPath,
+    leasesPath,
+    execCmd: makeMockExec(),
+    checkPidAlive: () => true,
+  };
+
+  // 1. Mark one iOS simulator paused (with reason) and one disabled (hidden)
+  const pauseRes = await runCli(
+    ['pause', 'local/MBP-IOS-1', '--reason', '真机借出调试'],
+    baseDeps
+  );
+  assert.equal(pauseRes.code, 0);
+  const disableRes = await runCli(['disable', 'local/MBP-IOS-2'], baseDeps);
+  assert.equal(disableRes.code, 0);
+  const enableAliasRes = await runCli(
+    ['enable', 'macmini/MINI-IOS-1', '--alias', 'Mini主力iOS'],
+    baseDeps
+  );
+  assert.equal(enableAliasRes.code, 0);
+
+  // 2. List hides disabled device, shows paused device with disabled:true + badge, uses alias
+  const optsRes = await runCli(['list', '--platform', 'ios', '--format', 'options'], baseDeps);
+  assert.equal(optsRes.code, 0);
+  const byVal = Object.fromEntries(optsRes.json.map((o) => [o.value, o]));
+  assert.equal(byVal['local/MBP-IOS-2'], undefined); // hidden!
+  assert.equal(byVal['local/MBP-IOS-1'].disabled, true);
+  assert.match(byVal['local/MBP-IOS-1'].badge, /暂不可用 · 真机借出调试/);
+  assert.match(byVal['macmini/MINI-IOS-1'].label, /^Mini主力iOS/);
+
+  // 3. Manual acquire on paused device is rejected cleanly
+  const manualPaused = await runCli(['acquire', '--devices', 'local/MBP-IOS-1'], baseDeps);
+  assert.equal(manualPaused.code, 1);
+  assert.match(manualPaused.json.error, /暂不可用/);
+
+  // 4. Auto acquire skips paused and disabled devices
+  const autoRes = await runCli(['acquire', '--platform', 'ios', '--count', '4'], baseDeps);
+  assert.equal(autoRes.code, 0);
+  assert.deepEqual(
+    autoRes.json.devices.map((d) => d.key).sort(),
+    ['macmini/MINI-IOS-1', 'macmini/MINI-IOS-2']
+  );
+
+  // 5. Config read-form --schema includes live 3-level tree devices table & write-form supports allowlist mode
+  const formRes = await runCli(['config', 'read-form', '--schema'], baseDeps);
+  assert.equal(formRes.code, 0);
+  const devTableField = formRes.json.params.find((p) => p.key === 'devices');
+  assert.ok(devTableField && devTableField.type === 'table');
+  assert.equal(devTableField.treeCheckColumn, 'enabled');
+  assert.equal(devTableField.rows.length, 8);
+  assert.deepEqual(devTableField.rows[0].groupPath, ['MBP (local)', 'iOS']);
+  assert.equal(formRes.json.values.devices['local/MBP-IOS-1'].enabled, true);
+  assert.equal(formRes.json.values.devices['local/MBP-IOS-1'].paused, true);
+  assert.equal(formRes.json.values.devices['local/MBP-IOS-2'].enabled, false);
+
+  const saveAllowlist = await runCli(['config', 'write-form', '--stdin'], {
+    ...baseDeps,
+    stdinText: JSON.stringify({
+      defaultDevicePolicy: 'allowlist',
+      devices: {
+        'local/MBP-IOS-1': { enabled: true, paused: false, alias: 'MBP #1', reason: '' },
+        'macmini/MINI-IOS-1': { enabled: true, paused: true, alias: 'Mini #1', reason: '维护中' },
+        'macmini/MINI-IOS-2': { enabled: false, paused: false, alias: '', reason: '' },
+      },
+    }),
+  });
+  assert.equal(saveAllowlist.code, 0);
+
+  // In allowlist mode, ONLY explicitly enabled/paused devices appear, with 2-level groupPath!
+  const allowListRes = await runCli(['list', '--format', 'options'], baseDeps);
+  assert.equal(allowListRes.code, 0);
+  assert.equal(allowListRes.json.length, 2);
+  assert.deepEqual(allowListRes.json[0].groupPath, ['MBP (local)', 'iOS']);
+  assert.deepEqual(
+    allowListRes.json.map((o) => o.value).sort(),
+    ['local/MBP-IOS-1', 'macmini/MINI-IOS-1']
+  );
+});
