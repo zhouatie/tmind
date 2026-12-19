@@ -84,7 +84,7 @@ import {
 import { NodeSupervisorModal } from './components/NodeSupervisorModal';
 import { RunsSidebar } from './components/RunsSidebar';
 import { ToolsModal } from './components/ToolsModal';
-import { SettingsModal } from './components/SettingsModal';
+import { SettingsPage } from './components/SettingsPage';
 import { SaveModal } from './components/SaveModal';
 import { CleanupConfirmModal } from './components/CleanupConfirmModal';
 import { TreeViewModal } from './components/TreeViewModal';
@@ -264,7 +264,65 @@ const WorkspaceCanvas: React.FC = () => {
   const [settingsModalState, setSettingsModalState] = useState<{
     open: boolean;
     toolId?: string;
-  }>({ open: false });
+  }>(() => {
+    if (typeof window === 'undefined') return { open: false };
+    const hash = window.location.hash || '';
+    if (hash === '#settings') return { open: true };
+    if (hash.startsWith('#settings/')) {
+      const toolId = decodeURIComponent(hash.slice('#settings/'.length)).trim();
+      return { open: true, toolId: toolId || undefined };
+    }
+    return { open: false };
+  });
+
+  const openSettingsPage = useCallback((toolId?: string) => {
+    setShowToolsModal(false);
+    setSettingsModalState({ open: true, toolId });
+    if (typeof window !== 'undefined') {
+      const nextHash = toolId ? `#settings/${encodeURIComponent(toolId)}` : '#settings';
+      if (window.location.hash !== nextHash) {
+        window.history.pushState(null, '', `${window.location.pathname}${window.location.search}${nextHash}`);
+      }
+    }
+  }, []);
+
+  const selectSettingsTool = useCallback((toolId: string) => {
+    setSettingsModalState((prev) => (prev.open ? { open: true, toolId } : prev));
+    if (typeof window !== 'undefined' && window.location.hash.startsWith('#settings')) {
+      const nextHash = `#settings/${encodeURIComponent(toolId)}`;
+      if (window.location.hash !== nextHash) {
+        window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}${nextHash}`);
+      }
+    }
+  }, []);
+
+  const closeSettingsPage = useCallback(() => {
+    setSettingsModalState({ open: false });
+    if (typeof window !== 'undefined' && window.location.hash.startsWith('#settings')) {
+      window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const syncFromHash = () => {
+      const hash = window.location.hash || '';
+      if (hash === '#settings') {
+        setSettingsModalState({ open: true });
+      } else if (hash.startsWith('#settings/')) {
+        const toolId = decodeURIComponent(hash.slice('#settings/'.length)).trim();
+        setSettingsModalState({ open: true, toolId: toolId || undefined });
+      } else {
+        setSettingsModalState({ open: false });
+      }
+    };
+    window.addEventListener('hashchange', syncFromHash);
+    window.addEventListener('popstate', syncFromHash);
+    return () => {
+      window.removeEventListener('hashchange', syncFromHash);
+      window.removeEventListener('popstate', syncFromHash);
+    };
+  }, []);
   const [showSaveModal, setShowSaveModal] = useState(false);
   const [treeModalTarget, setTreeModalTarget] = useState<{
     workflowId: string;
@@ -921,9 +979,10 @@ const WorkspaceCanvas: React.FC = () => {
     setTools(toolRes.tools);
     setTemplates(tplRes.templates);
     setGlobalRuns(allRunsRes.runs);
+    const searchParams =
+      typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+    const toolRunParam = searchParams?.get('toolRun')?.trim() || '';
     if (wfRes.workflows.length > 0) {
-      const searchParams =
-        typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
       const wfParam = searchParams?.get('workflow')?.trim() || '';
       const runParam = searchParams?.get('run')?.trim() || '';
       const supParam = searchParams?.get('supervisor')?.trim() || '';
@@ -947,7 +1006,20 @@ const WorkspaceCanvas: React.FC = () => {
         scheduleSmartViewport('smart', { duration: 0, delayMs: 60 });
       }
     }
-  }, [loadWorkflowById, scheduleSmartViewport]);
+    if (toolRunParam) {
+      try {
+        const trRes = await api.getToolRun(toolRunParam);
+        viewSwitchGuardRef.current.begin();
+        setShowMemoDrawer(false);
+        setShowSupervisorDrawer(false);
+        clearSelection();
+        setActiveToolRun(trRes.toolRun);
+        activeToolRunIdRef.current = trRes.toolRun.id;
+      } catch {
+        // ignore missing deep-linked standalone tool run
+      }
+    }
+  }, [clearSelection, loadWorkflowById, scheduleSmartViewport]);
 
   useEffect(() => {
     void loadInitial();
@@ -2767,7 +2839,7 @@ const WorkspaceCanvas: React.FC = () => {
     (tool: InstalledTool) => {
       setShowToolsModal(false);
       if (tool.manifest.mode === 'config') {
-        setSettingsModalState({ open: true, toolId: tool.manifest.id });
+        openSettingsPage(tool.manifest.id);
         return;
       }
       const defaultCwd = readStandaloneCwdPreference(workspaceCwd);
@@ -4773,7 +4845,7 @@ const WorkspaceCanvas: React.FC = () => {
           setShowNewWorkflowModal(true);
         }}
         onOpenTools={() => setShowToolsModal(true)}
-        onOpenSettings={() => setSettingsModalState({ open: true })}
+        onOpenSettings={() => openSettingsPage()}
         onSelectRun={(item) => void handleSelectGlobalRun(item)}
         onStopRun={(item) => void handleStopGlobalRun(item)}
         onCleanupRun={(item) => void handleCleanupGlobalRun(item)}
@@ -4928,7 +5000,7 @@ const WorkspaceCanvas: React.FC = () => {
                 className="icon-btn icon-btn--ghost icon-btn-square"
                 title="设置"
                 aria-label="设置"
-                onClick={() => setSettingsModalState({ open: true })}
+                onClick={() => openSettingsPage()}
               >
                 <Icon name="settings" />
               </button>
@@ -6025,14 +6097,15 @@ const WorkspaceCanvas: React.FC = () => {
           onClose={() => setShowToolsModal(false)}
           onChanged={loadTools}
           onRunTool={handleTriggerStandaloneTool}
-          onOpenSettings={(toolId) => setSettingsModalState({ open: true, toolId })}
+          onOpenSettings={(toolId) => openSettingsPage(toolId)}
         />
       )}
 
       {settingsModalState.open && (
-        <SettingsModal
+        <SettingsPage
           initialToolId={settingsModalState.toolId}
-          onClose={() => setSettingsModalState({ open: false })}
+          onSelectTool={selectSettingsTool}
+          onClose={closeSettingsPage}
           onChanged={loadTools}
         />
       )}

@@ -7,6 +7,7 @@ export * from './execution-scope.js';
 export * from './run-store.js';
 export * from './supervisor-store.js';
 export * from './workflow-plan.js';
+export * from './tool-plan.js';
 export * from './tool-run-store.js';
 export * from './tree-view.js';
 export * from './engine.js';

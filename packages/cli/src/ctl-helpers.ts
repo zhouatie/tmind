@@ -9,6 +9,8 @@ import {
   type SupervisorActionType,
   type SupervisorEvent,
   type SupervisorStatus,
+  type ToolManifest,
+  type ToolRun,
 } from '@tmind/core';
 
 export interface ServerDiscoveryResult {
@@ -256,6 +258,14 @@ export function buildWebRunUrl(
   if (supervisorId) {
     params.set('supervisor', supervisorId);
   }
+  return `${base}/?${params.toString()}`;
+}
+
+export function buildWebToolRunUrl(serverUrl: string, runId: string): string {
+  const base = serverUrl.replace(/\/+$/, '');
+  const params = new URLSearchParams({
+    toolRun: runId,
+  });
   return `${base}/?${params.toString()}`;
 }
 
@@ -828,4 +838,230 @@ export function buildSupervisorReportPayload(opts: {
   }
 
   return payload;
+}
+
+export type StandaloneToolOutcome =
+  | 'success'
+  | 'ready'
+  | 'waiting'
+  | 'failed'
+  | 'stopped'
+  | 'timeout';
+
+export interface StandaloneToolRunResult {
+  ok: boolean;
+  outcome: StandaloneToolOutcome;
+  serverUrl: string;
+  webUrl: string;
+  runId: string;
+  toolId: string;
+  toolName: string;
+  name: string;
+  cwd?: string;
+  status: string;
+  exitCode?: number | null;
+  pid?: number;
+  error?: string;
+  waitingReason?: string;
+  handoffInstruction?: string;
+  externalUrl?: string;
+  externalLinks?: Array<{ label: string; url: string; status?: string; meta?: string }>;
+  treeViewFile?: string;
+  logFile?: string;
+  resolvedContext?: Record<string, string>;
+  canFollowUp?: boolean;
+  outputTail: string;
+}
+
+export function tailTextLines(rawText: string | undefined, maxLines = 120, maxChars = 12_000): string {
+  if (!rawText) return '';
+  const normalized = rawText.replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+  const sliced = lines.slice(-Math.max(1, maxLines)).join('\n');
+  return sliced.length > maxChars ? sliced.slice(-maxChars) : sliced;
+}
+
+function canFollowUpToolRun(toolRun: ToolRun, manifest?: ToolManifest): boolean | undefined {
+  if (!manifest) return undefined;
+  if (!manifest.followUp) return false;
+  const st = toolRun.state?.status || toolRun.status;
+  if (st === 'running') return false;
+  const req = manifest.followUp.requiresContext;
+  if (!req || req.length === 0) return true;
+  const mergedCtx: Record<string, string> = {
+    ...(toolRun.baseContext || {}),
+    ...(toolRun.cwd ? { cwd: toolRun.cwd } : {}),
+    ...(toolRun.state?.resolvedContext || {}),
+  };
+  return req.every((key) => Boolean(mergedCtx[key]?.trim()));
+}
+
+export function buildStandaloneToolRunResult(options: {
+  serverUrl: string;
+  toolRun: ToolRun;
+  outcome?: StandaloneToolOutcome;
+  tailLines?: number;
+  manifest?: ToolManifest;
+}): StandaloneToolRunResult {
+  const { serverUrl, toolRun, manifest } = options;
+  const st = toolRun.state?.status || toolRun.status;
+  const outcome: StandaloneToolOutcome =
+    options.outcome ||
+    (st === 'success' ||
+    st === 'ready' ||
+    st === 'waiting' ||
+    st === 'failed' ||
+    st === 'stopped'
+      ? st
+      : 'timeout');
+
+  const resolvedContext =
+    toolRun.state?.resolvedContext && Object.keys(toolRun.state.resolvedContext).length > 0
+      ? toolRun.state.resolvedContext
+      : undefined;
+  const canFollowUp = canFollowUpToolRun(toolRun, manifest);
+  const outputTail = tailTextLines(toolRun.state?.output, options.tailLines ?? 120);
+
+  return {
+    ok: outcome === 'success' || outcome === 'ready',
+    outcome,
+    serverUrl,
+    webUrl: buildWebToolRunUrl(serverUrl, toolRun.id),
+    runId: toolRun.id,
+    toolId: toolRun.toolId,
+    toolName: toolRun.toolName,
+    name: toolRun.name,
+    ...(toolRun.cwd ? { cwd: toolRun.cwd } : {}),
+    status: st,
+    ...(toolRun.state?.exitCode !== undefined ? { exitCode: toolRun.state.exitCode } : {}),
+    ...(toolRun.state?.pid ? { pid: toolRun.state.pid } : {}),
+    ...(toolRun.state?.error ? { error: toolRun.state.error } : {}),
+    ...(toolRun.state?.waitingReason ? { waitingReason: toolRun.state.waitingReason } : {}),
+    ...(toolRun.state?.handoffInstruction
+      ? { handoffInstruction: toolRun.state.handoffInstruction }
+      : {}),
+    ...(toolRun.state?.externalUrl ? { externalUrl: toolRun.state.externalUrl } : {}),
+    ...(toolRun.state?.externalLinks?.length
+      ? { externalLinks: toolRun.state.externalLinks }
+      : {}),
+    ...(toolRun.state?.treeViewFile ? { treeViewFile: toolRun.state.treeViewFile } : {}),
+    ...(toolRun.state?.logFile ? { logFile: toolRun.state.logFile } : {}),
+    ...(resolvedContext ? { resolvedContext } : {}),
+    ...(canFollowUp !== undefined ? { canFollowUp } : {}),
+    outputTail,
+  };
+}
+
+export async function waitForStandaloneToolRun(options: {
+  serverUrl: string;
+  runId: string;
+  timeoutSeconds?: number;
+  pollIntervalMs?: number;
+  tailLines?: number;
+  manifest?: ToolManifest;
+}): Promise<StandaloneToolRunResult> {
+  const { serverUrl, runId, manifest } = options;
+  const timeoutMs = Math.max(1, (options.timeoutSeconds ?? 300) * 1000);
+  const pollIntervalMs = Math.max(100, Math.min(2000, options.pollIntervalMs ?? 300));
+  const deadline = Date.now() + timeoutMs;
+
+  let latest: ToolRun | undefined;
+  while (true) {
+    const res = await ctlFetchJson<{ toolRun: ToolRun }>(
+      serverUrl,
+      `/api/tool-runs/${encodeURIComponent(runId)}`
+    );
+    latest = res.toolRun;
+    const st = latest.state?.status || latest.status;
+    if (st && st !== 'running' && st !== 'idle') {
+      return buildStandaloneToolRunResult({
+        serverUrl,
+        toolRun: latest,
+        tailLines: options.tailLines,
+        manifest,
+      });
+    }
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) {
+      return buildStandaloneToolRunResult({
+        serverUrl,
+        toolRun: latest,
+        outcome: 'timeout',
+        tailLines: options.tailLines,
+        manifest,
+      });
+    }
+    await new Promise((r) => setTimeout(r, Math.min(pollIntervalMs, remaining)));
+  }
+}
+
+export function formatStandaloneToolResultMarkdown(result: StandaloneToolRunResult): string {
+  const lines: string[] = [];
+  lines.push(`## Tool Run Result: \`${result.outcome}\``);
+  lines.push(`- Tool: ${result.toolName} (\`${result.toolId}\`)`);
+  lines.push(`- Run: ${result.name} (\`${result.runId}\`, status=\`${result.status}\`)`);
+  if (result.cwd) {
+    lines.push(`- Working Directory: \`${result.cwd}\``);
+  }
+  if (result.pid) {
+    lines.push(`- PID: \`${result.pid}\``);
+  }
+  if (result.exitCode !== undefined && result.exitCode !== null) {
+    lines.push(`- Exit Code: \`${result.exitCode}\``);
+  }
+  if (result.waitingReason) {
+    lines.push(`- Waiting Reason: \`${result.waitingReason}\``);
+  }
+  if (result.canFollowUp !== undefined) {
+    lines.push(`- Follow-Up Available: \`${result.canFollowUp}\``);
+  }
+  lines.push(`- Web UI: ${result.webUrl}`);
+  if (result.externalUrl) {
+    lines.push(`- External URL: ${result.externalUrl}`);
+  }
+  if (result.externalLinks && result.externalLinks.length > 0) {
+    lines.push('- External Links:');
+    for (const link of result.externalLinks) {
+      const meta = [link.status, link.meta].filter(Boolean).join(' · ');
+      lines.push(`  - [${link.label}](${link.url})${meta ? ` (${meta})` : ''}`);
+    }
+  }
+  if (result.treeViewFile) {
+    lines.push(`- Tree View File: \`${result.treeViewFile}\``);
+  }
+  if (result.logFile) {
+    lines.push(`- Log File: \`${result.logFile}\``);
+  }
+
+  if (result.resolvedContext && Object.keys(result.resolvedContext).length > 0) {
+    lines.push('');
+    lines.push('### Resolved Context');
+    for (const [k, v] of Object.entries(result.resolvedContext)) {
+      lines.push(`- \`${k}\`: ${v}`);
+    }
+  }
+
+  if (result.handoffInstruction) {
+    lines.push('');
+    lines.push('### Handoff Instructions');
+    lines.push('```markdown');
+    lines.push(result.handoffInstruction.trim());
+    lines.push('```');
+  }
+
+  if (result.error) {
+    lines.push('');
+    lines.push('### Error');
+    lines.push(result.error);
+  }
+
+  if (result.outputTail.trim()) {
+    lines.push('');
+    lines.push('### Output Tail');
+    lines.push('```');
+    lines.push(result.outputTail.trimEnd());
+    lines.push('```');
+  }
+
+  return lines.join('\n');
 }

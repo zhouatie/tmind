@@ -22,6 +22,9 @@ const {
   applyTableCellChange,
   isTableCellEditable,
   resolveInheritedCellDisplay,
+  classifyListTableColumns,
+  hasListRowTextContent,
+  resolveListRowTone,
 } = await loadTsModule('../src/config-table.ts');
 
 test('resolveTableCellOptions resolves cascading options and filters allowedOptions', () => {
@@ -218,4 +221,62 @@ test('isTableCellEditable, resolveInheritedCellDisplay, and seedFromInheritOnEna
   assert.equal(customRow.backend, 't3');
   assert.equal(customRow.model, 'antigravity_2/gemini-4-hydrogen');
   assert.equal(isTableCellEditable(callerCols[1], customRow), true);
+});
+
+test('classifyListTableColumns, hasListRowTextContent, and resolveListRowTone work generically', () => {
+  const columns = [
+    {
+      key: 'platform',
+      label: '平台',
+      type: 'select',
+      role: 'meta',
+      options: [{ label: 'iOS', value: 'ios' }],
+    },
+    {
+      key: 'trigger',
+      label: '触发场景',
+      type: 'textarea',
+      role: 'primary',
+    },
+    {
+      key: 'workaround',
+      label: '解法',
+      type: 'textarea',
+      role: 'secondary',
+    },
+    {
+      key: 'status',
+      label: '状态',
+      type: 'select',
+      role: 'meta',
+      options: [
+        { label: '生效中', value: 'active', badgeTone: 'success' },
+        { label: '删除', value: 'delete', badgeTone: 'danger' },
+      ],
+    },
+  ];
+
+  const classified = classifyListTableColumns(columns);
+  assert.equal(classified.primaryColumn?.key, 'trigger');
+  assert.deepEqual(
+    classified.secondaryColumns.map((c) => c.key),
+    ['workaround']
+  );
+  assert.deepEqual(
+    classified.metaColumns.map((c) => c.key),
+    ['platform', 'status']
+  );
+
+  assert.equal(hasListRowTextContent(columns, { trigger: '', workaround: '   ' }), false);
+  assert.equal(hasListRowTextContent(columns, { trigger: '弹窗', workaround: '' }), true);
+
+  const rowMeta = { id: 'k1', label: 'K-01' };
+  assert.equal(
+    resolveListRowTone(classified.metaColumns, rowMeta, { platform: 'ios', status: 'active' }),
+    'success'
+  );
+  assert.equal(
+    resolveListRowTone(classified.metaColumns, rowMeta, { platform: 'ios', status: 'delete' }),
+    'danger'
+  );
 });

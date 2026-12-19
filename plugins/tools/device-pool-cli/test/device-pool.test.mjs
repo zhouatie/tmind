@@ -325,3 +325,167 @@ test('per-device enabled/paused/disabled status, alias, allowlist mode, and conf
     ['local/MBP-IOS-1', 'macmini/MINI-IOS-1']
   );
 });
+
+test('detects external agent-device live claims on local & SSH hosts and auto-skips occupied devices', async () => {
+  const { configPath, leasesPath } = makeTempEnv();
+  writeConfig(
+    {
+      hosts: [
+        { id: 'local', label: 'MBP', kind: 'local', enabled: true, t3HostId: 'local' },
+        {
+          id: 'macmini',
+          label: 'Mac mini',
+          kind: 'ssh',
+          sshTarget: 'dev@macmini.local',
+          enabled: true,
+          t3HostId: 'macmini',
+        },
+      ],
+    },
+    { configPath }
+  );
+
+  const baseExec = makeMockExec();
+  const execWithClaims = async (cmd, args) => {
+    if (cmd === 'raven' && args[0] === 'device' && args[1] === 'device' && args[2] === 'status') {
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          success: true,
+          data: {
+            claims: [
+              {
+                classification: 'live',
+                device: { id: 'MBP-IOS-1', name: 'iPhone 16 Pro #1', platform: 'ios' },
+                owner: { session: 't3-local-live', workspace: '/work/demo-app', pid: 4321 },
+              },
+            ],
+          },
+        }),
+        stderr: '',
+      };
+    }
+    if (cmd === 'ssh') {
+      const baseRes = await baseExec(cmd, args);
+      const miniClaims = JSON.stringify({
+        success: true,
+        data: {
+          claims: [
+            {
+              classification: 'live',
+              device: { id: 'PIXEL999', name: 'Pixel 8 Pro', platform: 'android' },
+              owner: { session: 't3-mini-busy', workspace: '/work/note-pub', pid: 39164 },
+            },
+          ],
+        },
+      });
+      return {
+        ...baseRes,
+        stdout: baseRes.stdout.replace('___END___', `___CLAIMS___\n${miniClaims}\n___END___`),
+      };
+    }
+    return baseExec(cmd, args);
+  };
+
+  const baseDeps = {
+    configPath,
+    leasesPath,
+    execCmd: execWithClaims,
+    checkPidAlive: () => true,
+  };
+
+  // 1. list marks both externally claimed devices as busy with session label
+  const listRes = await runCli(['list'], baseDeps);
+  assert.equal(listRes.code, 0);
+  const mbp1 = listRes.json.devices.find((d) => d.key === 'local/MBP-IOS-1');
+  const miniPix = listRes.json.devices.find((d) => d.key === 'macmini/PIXEL999');
+  assert.equal(mbp1.busy, true);
+  assert.equal(mbp1.externalBusy, true);
+  assert.match(mbp1.ownerLabel, /t3-local-live/);
+  assert.equal(miniPix.busy, true);
+  assert.equal(miniPix.externalBusy, true);
+  assert.match(miniPix.ownerLabel, /t3-mini-busy/);
+  assert.equal(listRes.json.busyCount, 2);
+  assert.equal(listRes.json.freeCount, 6);
+
+  // 2. auto-acquire automatically skips externally occupied devices and leases remaining free ones
+  const acqIos = await runCli(['acquire', '--platform', 'ios', '--count', '4', '--allow-partial'], baseDeps);
+  assert.equal(acqIos.code, 0);
+  assert.equal(acqIos.json.devices.length, 3);
+  assert.equal(acqIos.json.devices.some((d) => d.key === 'local/MBP-IOS-1'), false);
+
+  const acqAnd = await runCli(
+    ['acquire', '--platform', 'android', '--count', '4', '--allow-physical', '--allow-partial'],
+    baseDeps
+  );
+  assert.equal(acqAnd.code, 0);
+  assert.equal(acqAnd.json.devices.length, 3);
+  assert.equal(acqAnd.json.devices.some((d) => d.key === 'macmini/PIXEL999'), false);
+
+  // 3. manual acquire on externally occupied device fails cleanly with conflict message
+  const manualConflict = await runCli(['acquire', '--devices', 'macmini/PIXEL999'], baseDeps);
+  assert.equal(manualConflict.code, 1);
+  assert.match(manualConflict.json.error, /已被占用.*t3-mini-busy/);
+});
+
+test('auto accountMode allocates isolated accounts for single-device leases and avoids collisions across concurrent single-device tasks', async () => {
+  const { configPath, leasesPath } = makeTempEnv();
+  writeConfig(
+    {
+      hosts: [
+        { id: 'local', label: 'MBP', kind: 'local', enabled: true, t3HostId: 'local' },
+      ],
+      accounts: [
+        { id: 'cm-1', label: 'cm-1', envNotes: '云音乐账号 1', enabled: true },
+        { id: 'cm-2', label: 'cm-2', envNotes: '云音乐账号 2', enabled: true },
+      ],
+    },
+    { configPath }
+  );
+
+  const baseDeps = {
+    configPath,
+    leasesPath,
+    execCmd: makeMockExec(),
+    checkPidAlive: () => true,
+  };
+
+  // 1. First single-device auto acquire gets cm-1
+  const acq1 = await runCli(
+    ['acquire', '--platform', 'ios', '--count', '1', '--owner-pid', '20001'],
+    baseDeps
+  );
+  assert.equal(acq1.code, 0);
+  assert.equal(acq1.json.lease.accountMode, 'isolated');
+  assert.equal(acq1.json.devices[0].accountId, 'cm-1');
+  assert.equal(acq1.json.devices[0].accountEnvNotes, '云音乐账号 1');
+
+  // 2. Second concurrent single-device auto acquire gets cm-2 (not colliding with cm-1)
+  const acq2 = await runCli(
+    ['acquire', '--platform', 'ios', '--count', '1', '--owner-pid', '20002'],
+    baseDeps
+  );
+  assert.equal(acq2.code, 0);
+  assert.equal(acq2.json.lease.accountMode, 'isolated');
+  assert.equal(acq2.json.devices[0].accountId, 'cm-2');
+  assert.equal(acq2.json.devices[0].accountEnvNotes, '云音乐账号 2');
+
+  // 3. Third concurrent single-device auto acquire falls back to shared when account pool is exhausted
+  const acq3 = await runCli(
+    ['acquire', '--platform', 'android', '--count', '1', '--owner-pid', '20003'],
+    baseDeps
+  );
+  assert.equal(acq3.code, 0);
+  assert.equal(acq3.json.lease.accountMode, 'shared');
+  assert.equal(acq3.json.devices[0].accountId, undefined);
+
+  // 4. Releasing acq1 frees cm-1; explicit shared mode skips account allocation even with free accounts
+  await runCli(['release', '--lease', acq1.json.leaseId], baseDeps);
+  const acqShared = await runCli(
+    ['acquire', '--platform', 'ios', '--count', '1', '--account-mode', 'shared', '--owner-pid', '20004'],
+    baseDeps
+  );
+  assert.equal(acqShared.code, 0);
+  assert.equal(acqShared.json.lease.accountMode, 'shared');
+  assert.equal(acqShared.json.devices[0].accountId, undefined);
+});

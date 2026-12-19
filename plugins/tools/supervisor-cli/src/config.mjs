@@ -36,11 +36,13 @@ export function normalizeSupervisorGlobalConfig(raw) {
   const systemPrompt = typeof obj.systemPrompt === 'string' ? obj.systemPrompt.replace(/\r\n/g, '\n').trim() : '';
   const autoApproveTools = Boolean(obj.autoApproveTools);
   const autoApproveToolIds = parseToolIdList(obj.autoApproveToolIds);
+  const enableRunbook = obj.enableRunbook === undefined ? true : Boolean(obj.enableRunbook);
   return {
     version: 1,
     systemPrompt,
     autoApproveTools,
     autoApproveToolIds,
+    enableRunbook,
   };
 }
 
@@ -90,6 +92,13 @@ export function buildSupervisorConfigFormSchema() {
         equals: false,
       },
     },
+    {
+      key: 'enableRunbook',
+      label: '自主沉淀跨节点自愈与纠偏经验',
+      type: 'boolean',
+      required: false,
+      default: true,
+    },
   ];
 }
 
@@ -100,6 +109,7 @@ export function readSupervisorConfigForm(configPath = getSupervisorConfigPath(),
       systemPrompt: cfg.systemPrompt,
       autoApproveTools: cfg.autoApproveTools,
       autoApproveToolIds: cfg.autoApproveToolIds.join(', '),
+      enableRunbook: cfg.enableRunbook,
     },
     optionsByKey: {},
     ...(includeSchema ? { params: buildSupervisorConfigFormSchema() } : {}),
@@ -113,6 +123,7 @@ export function writeSupervisorConfigForm(formValues, configPath = getSupervisor
       systemPrompt: typeof raw.systemPrompt === 'string' ? raw.systemPrompt : '',
       autoApproveTools: Boolean(raw.autoApproveTools),
       autoApproveToolIds: parseToolIdList(raw.autoApproveToolIds),
+      enableRunbook: raw.enableRunbook === undefined ? true : Boolean(raw.enableRunbook),
     },
     configPath
   );

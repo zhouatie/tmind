@@ -52,7 +52,8 @@ node packages/cli/dist/index.js
 | `tmind ctl start <workflow>` | 通过运行中的 `tmind` 服务启动一轮工作流（Web 端实时可见），支持注入 `--cwd`、附着当前会话为外部监工（`--supervisor-mode external --goal <目标>`），服务未启动时默认后台静默拉起 `tmind --no-open` |
 | `tmind ctl plan <workflow>` | 预检工作流匹配、`cwd` 绑定与缺失的必填输入 |
 | `tmind ctl supervisor wait / report` | 外部监工事件驱动阻塞等待（含日志打包与噪音过滤）及向 Web 端实时上报诊断/动作/结论 |
-| `tmind skill install [--dir <path>]` | 安装通用 Agent Skill（`tmind-pipeline`）到指定目录（默认 `~/.agents/skills`，适用于 T3 Code、pi cli、Claude Code、Codex 等） |
+| `tmind ctl tool list / plan / run` | 通过运行中的 `tmind` 服务发现、预检并按需执行或串联多个 CLI 插件（支持 `--from-run` / `--context` 继承上游插件上下文，Web 端「独立工具」实时可见），并支持 `wait`、`status`、`logs`、`follow-up`、`stop`、`cleanup` |
+| `tmind skill install [--dir <path>]` | 安装通用 Agent Skills（`tmind-pipeline`、`tmind-tool`）到指定目录（默认 `~/.agents/skills`，适用于 T3 Code、pi cli、Claude Code、Codex 等） |
 
 ---
 

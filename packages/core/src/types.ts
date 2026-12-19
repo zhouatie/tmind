@@ -44,7 +44,8 @@ export interface ToolConfigTableInheritDisplay {
 export interface ToolConfigTableColumn {
   key: string;
   label: string;
-  type: 'text' | 'select' | 'boolean' | 'readonly';
+  type: 'text' | 'textarea' | 'select' | 'boolean' | 'readonly';
+  role?: 'primary' | 'secondary' | 'meta';
   width?: string;
   placeholder?: string;
   options?: ToolParamOption[];
@@ -58,6 +59,8 @@ export interface ToolConfigTableColumn {
 export interface ToolConfigTableRowMeta {
   id: string;
   label: string;
+  code?: string;
+  kind?: 'item' | 'create';
   group?: string;
   groupPath?: string[];
   meta?: string;
@@ -90,6 +93,8 @@ export interface ToolParamField {
   visibleWhen?: ToolParamVisibilityCondition | ToolParamVisibilityCondition[];
   columns?: ToolConfigTableColumn[];
   rows?: ToolConfigTableRowMeta[];
+  layout?: 'grid' | 'list';
+  summary?: string;
   treeCheckColumn?: string;
 }
 

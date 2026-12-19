@@ -220,11 +220,14 @@ export function enrichDevicesWithLeases(devices, leases) {
   const { busyByDeviceKey } = buildBusyMaps(leases);
   return (devices || []).map((dev) => {
     const lease = busyByDeviceKey.get(dev.key) || null;
+    const externalBusy = Boolean(dev.externalBusy);
     return {
       ...dev,
-      busy: Boolean(lease),
+      busy: Boolean(lease || externalBusy),
+      externalBusy,
+      externalSession: dev.externalSession || '',
       leaseId: lease?.leaseId || '',
-      ownerLabel: lease?.ownerLabel || '',
+      ownerLabel: lease?.ownerLabel || dev.externalOwnerLabel || '',
       ownerPid: lease?.ownerPid || null,
       leasedSince: lease?.createdAt || '',
     };

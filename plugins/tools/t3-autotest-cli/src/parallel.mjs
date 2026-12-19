@@ -206,6 +206,7 @@ export async function runParallelCasePool({
   activeTreeFile,
   retryFlaky = true,
   finalizeCloseDevice = true,
+  knowledgeEnabled = true,
   onWorkersUpdated,
   stderrWrite,
   fsImpl,
@@ -302,6 +303,7 @@ export async function runParallelCasePool({
     return null;
   }
 
+  const collectedReplies = [];
   const runWorker = async (slot, workerState) => {
     const workerTag = `[worker ${workerState.workerIndex + 1} · ${workerState.deviceLabel}]`;
     stderrWrite(`[t3-autotest] ${workerTag} 启动并行执行槽位 (${slot.t3HostId}/${slot.deviceId})\n`);
@@ -404,7 +406,10 @@ export async function runParallelCasePool({
       }
 
       workerState.casesRun += 1;
-      if (res.reply) workerState.lastReply = res.reply;
+      if (res.reply) {
+        workerState.lastReply = res.reply;
+        collectedReplies.push({ text: res.reply, platform: workerState.platform });
+      }
       if (res.error) workerState.lastError = res.error;
 
       if (activeTreeFile) {
@@ -425,8 +430,8 @@ export async function runParallelCasePool({
           workerState.consecutiveInfraErrors = 0;
         }
 
-        // Cross-slot flaky retry (max 1 retry on a different device)
-        if (retryFlaky && task.attempts < 2 && activeSlots.length > 1) {
+        // Cross-slot flaky retry (max 1 retry on a different platform-compatible device)
+        if (retryFlaky && task.attempts < 2 && hasAliveCompatibleSlot(task, slot.key)) {
           task.excludeSlotKeys.add(slot.key);
           queue.push(task);
           stderrWrite(
@@ -454,7 +459,7 @@ export async function runParallelCasePool({
     // Release T3 device session cleanly (shutdown: false keeps simulator warm)
     if (finalizeCloseDevice && workerState.t3ThreadId && workerState.status !== 'failed') {
       try {
-        await invokeT3({
+        const finalRes = await invokeT3({
           action: 'send',
           cwd,
           threadId: workerState.t3ThreadId,
@@ -462,9 +467,14 @@ export async function runParallelCasePool({
             hostId: slot.t3HostId || slot.hostId,
             device: slot.deviceId,
             deviceLabel: workerState.deviceLabel,
+            platform: workerState.platform,
+            knowledgeEnabled,
           }),
           timeoutMs: Math.min(timeoutMs || 120_000, 120_000),
         });
+        if (finalRes?.reply) {
+          collectedReplies.push({ text: finalRes.reply, platform: workerState.platform });
+        }
       } catch {
         // best-effort finalize
       }
@@ -487,6 +497,7 @@ export async function runParallelCasePool({
   return {
     workers: workerStates,
     externalLinks,
+    collectedReplies,
     primaryThreadId: firstWithThread?.t3ThreadId || '',
     primaryThreadLink: firstWithThread?.t3ThreadLink || '',
     primaryThreadTitle: firstWithThread?.t3ThreadTitle || title,

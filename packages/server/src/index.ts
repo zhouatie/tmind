@@ -1672,17 +1672,42 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
       params?: Record<string, unknown>;
       cwd?: string;
       name?: string;
+      baseContext?: Record<string, unknown>;
     };
 
     const params =
       body.params && typeof body.params === 'object' && !Array.isArray(body.params)
         ? body.params
         : {};
-    const cwd = typeof body.cwd === 'string' && body.cwd.trim() ? body.cwd.trim() : workspaceCwd;
+    const parsedBaseContext: Record<string, string> = {};
+    if (
+      body.baseContext &&
+      typeof body.baseContext === 'object' &&
+      !Array.isArray(body.baseContext)
+    ) {
+      for (const [k, v] of Object.entries(body.baseContext)) {
+        if (v === undefined || v === null) continue;
+        const trimmed = String(v).trim();
+        if (trimmed) {
+          parsedBaseContext[k] = trimmed;
+        }
+      }
+    }
+    const cwd =
+      (typeof body.cwd === 'string' && body.cwd.trim()) ||
+      parsedBaseContext.cwd ||
+      workspaceCwd;
+    const effectiveBaseContext: Record<string, string> = {
+      ...parsedBaseContext,
+      ...(cwd ? { cwd } : {}),
+    };
     const toolRun = toolRuns.create(tool.manifest, {
       params,
       cwd,
       name: typeof body.name === 'string' ? body.name : undefined,
+      ...(Object.keys(effectiveBaseContext).length > 0
+        ? { baseContext: effectiveBaseContext }
+        : {}),
     });
     activeToolRuns.set(toolRun.id, toolRun);
     broadcast({
@@ -1694,7 +1719,7 @@ export async function startServer(options: StartServerOptions = {}): Promise<Run
     void engine
       .runNode(doc, STANDALONE_NODE_ID, {
         runId: toolRun.id,
-        baseContext: toolRun.cwd ? { cwd: toolRun.cwd } : undefined,
+        baseContext: getToolRunBaseContext(toolRun),
       })
       .catch(() => {});
 

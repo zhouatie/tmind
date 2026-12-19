@@ -8,6 +8,7 @@ import {
   expandHome,
   formatPlaybookOptions,
   getConfigPath,
+  getKnowledgeDir,
   getPlaybooksDir,
   loadRegisteredPlaybooks,
   normalizePlatform,
@@ -18,6 +19,24 @@ import {
   toBool,
   writeConfigForm,
 } from './config.mjs';
+import {
+  CATEGORY_LABELS,
+  appendInboxRecords,
+  applyKnowledgeConfigTableEdits,
+  applyKnowledgeFeedback,
+  approveKnowledge,
+  buildKnowledgeConfigTable,
+  distillKnowledge,
+  extractLearningsFromReplies,
+  formatKnowledgeForPrompt,
+  listKnowledge,
+  listKnowledgeScopes,
+  normalizeKnowledgeMode,
+  promoteKnowledge,
+  pruneKnowledge,
+  rejectKnowledge,
+  resolveKnowledgeScope,
+} from './knowledge.mjs';
 import {
   formatDeviceOptions,
   inferPlatformFromDeviceId,
@@ -61,6 +80,13 @@ export function formatHelp() {
   t3-autotest-cli playbooks show <id>             查看指定领域提示词包详情
   t3-autotest-cli playbooks register --file <p>   注册/更新领域提示词包（支持 .json / .md）
   t3-autotest-cli playbooks remove <id>           移除指定领域提示词包
+  t3-autotest-cli knowledge list [options]        查看自动沉淀的实操经验（~/.config/t3-autotest/knowledge）
+  t3-autotest-cli knowledge record [options]      手动/外部（如监工）记录一条实操经验
+  t3-autotest-cli knowledge distill [options]     将 inbox 候选经验精炼合并到 learned 知识库
+  t3-autotest-cli knowledge approve [options]     批准 suggest 模式下的待审核经验生效
+  t3-autotest-cli knowledge reject [options]      丢弃待审核经验
+  t3-autotest-cli knowledge promote [options]     将高频稳定经验晋升到静态领域提示词包
+  t3-autotest-cli knowledge prune [options]       清理指定 ID、已归档或全部经验
   t3-autotest-cli tree mark [options]             实时更新导图节点状态
   t3-autotest-cli tree mark-batch [options]       批量更新导图节点状态
   t3-autotest-cli tree reset --file <path>        重置导图节点状态
@@ -91,6 +117,9 @@ run 常用选项:
   --parent-output-file <file>     上游节点输出文件
   --tree-file <file>              实时进度导图文件路径（treeViewFile）
   --playbook <id|none>            领域提示词包 ID（留空跟随全局默认；none 表示纯通用模式）
+  --knowledge-mode <auto|suggest|off>
+                                  实操经验自主沉淀模式（留空跟随全局配置）
+  --no-learn                      本次运行关闭经验读取与自主沉淀
   --extra-prompt <text>           本次运行附加底层提示词
   --prompt-file <file>            本次运行附加提示词文件
   --title <text>                  自定义 T3 会话标题
@@ -225,12 +254,14 @@ export function parseArgs(argv) {
 
   if (!first.startsWith('-')) {
     if (
-      ['run', 'follow-up', 'devices', 'playbooks', 'tree', 'config', 'help'].includes(first)
+      ['run', 'follow-up', 'devices', 'playbooks', 'knowledge', 'tree', 'config', 'help'].includes(
+        first
+      )
     ) {
       command = first;
       idx = 1;
       if (
-        ['playbooks', 'tree', 'config'].includes(command) &&
+        ['playbooks', 'knowledge', 'tree', 'config'].includes(command) &&
         args[idx] &&
         !args[idx].startsWith('-')
       ) {
@@ -262,6 +293,11 @@ export function parseArgs(argv) {
     'retry-flaky',
     'no-retry-flaky',
     'no-finalize-close',
+    'no-learn',
+    'no-ai',
+    'distill',
+    'all',
+    'archived',
   ]);
 
   const flags = {};
@@ -450,6 +486,18 @@ function buildRunReportMarkdown(summary) {
         `| ${w.deviceLabel || w.slotKey} | ${w.platform || '-'} | ${w.casesPassed}/${w.casesRun} | ${sec} | ${w.status} | ${linkCell} |`
       );
     }
+  }
+
+  if (summary.knowledge && summary.knowledge.mode !== 'off') {
+    const k = summary.knowledge;
+    const parts = [`领域 \`${k.scope}\` (${k.mode})`];
+    if (k.injectedCount > 0) parts.push(`注入 ${k.injectedCount} 条`);
+    if (k.addedCount > 0) parts.push(`新增 ${k.addedCount} 条`);
+    if (k.mergedCount > 0) parts.push(`合并 ${k.mergedCount} 条`);
+    if (k.usedCount > 0) parts.push(`命中 ${k.usedCount} 条`);
+    if (k.invalidatedCount > 0) parts.push(`失效反馈 ${k.invalidatedCount} 条`);
+    if (k.pendingTotal > 0) parts.push(`待审核 ${k.pendingTotal} 条`);
+    lines.push(`- **经验沉淀**: ${parts.join(' · ')}`);
   }
 
   lines.push('', '## 执行结论', '', summary.reply || summary.error || '（无详细文本回复）', '');
@@ -734,6 +782,245 @@ async function handleTree(parsed, deps) {
   return 1;
 }
 
+async function processCapturedLearnings({
+  replies,
+  scope,
+  mode,
+  maxItems,
+  useAi,
+  cwd,
+  platform,
+  source = 'autotest',
+  injectedCount = 0,
+  execCmd,
+  env,
+  homeDir,
+  configPath,
+  knowledgeDir,
+  fsImpl,
+  stderrWrite,
+}) {
+  const normalizedMode = normalizeKnowledgeMode(mode, 'auto');
+  if (normalizedMode === 'off') {
+    return { scope, mode: 'off', injectedCount: 0, capturedCount: 0, addedCount: 0, mergedCount: 0 };
+  }
+
+  const storeOpts = { env, homeDir, configPath, knowledgeDir, fs: fsImpl };
+  const extracted = extractLearningsFromReplies(replies, { platform, source });
+
+  const feedback = applyKnowledgeFeedback(
+    scope,
+    { usedIds: extracted.usedIds, invalidatedIds: extracted.invalidatedIds },
+    storeOpts
+  );
+
+  let distillRes = null;
+  if (extracted.learnings.length > 0) {
+    appendInboxRecords(scope, extracted.learnings, storeOpts);
+    distillRes = await distillKnowledge(scope, {
+      mode: normalizedMode,
+      maxItems,
+      useAi,
+      cwd,
+      execCmd,
+      ...storeOpts,
+    });
+    if (typeof stderrWrite === 'function') {
+      const actionHint =
+        normalizedMode === 'suggest'
+          ? `已沉淀至待审核区（运行 \`t3-autotest-cli knowledge approve --scope ${scope} --all\` 生效）`
+          : `已更新生效知识库`;
+      stderrWrite(
+        `[t3-autotest] 经验沉淀 (${scope}): 捕获 ${extracted.learnings.length} 条 → 新增 ${distillRes.addedCount} / 合并 ${distillRes.mergedCount}，${actionHint}\n`
+      );
+    }
+  } else if (feedback.updated && typeof stderrWrite === 'function') {
+    stderrWrite(
+      `[t3-autotest] 经验反馈 (${scope}): 命中 ${feedback.usedCount} 条，失效 ${feedback.invalidatedCount} 条${
+        feedback.archivedIds.length > 0 ? `（自动归档 ${feedback.archivedIds.join(', ')}）` : ''
+      }\n`
+    );
+  }
+
+  const listed = listKnowledge(scope, { status: 'all', ...storeOpts });
+  return {
+    scope,
+    mode: normalizedMode,
+    injectedCount,
+    capturedCount: extracted.learnings.length,
+    addedCount: distillRes?.addedCount || 0,
+    mergedCount: distillRes?.mergedCount || 0,
+    usedCount: feedback.usedCount,
+    invalidatedCount: feedback.invalidatedCount,
+    archivedIds: feedback.archivedIds,
+    activeTotal: listed.counts.active,
+    pendingTotal: listed.counts.pending,
+    usedAiDistill: Boolean(distillRes?.usedAiDistill),
+    ...(distillRes?.learnedMdPath ? { learnedMdPath: distillRes.learnedMdPath } : {}),
+  };
+}
+
+async function handleKnowledge(parsed, deps) {
+  const fsImpl = deps.fs || fs;
+  const env = deps.env || process.env;
+  const homeDir = deps.homeDir || os.homedir();
+  const configPath = deps.configPath || '';
+  const playbooksDir = deps.playbooksDir || '';
+  const knowledgeDir = deps.knowledgeDir || '';
+  const execCmd = deps.execCmd || defaultExecCmd;
+  const stdoutWrite = deps.stdoutWrite || ((s) => process.stdout.write(s));
+  const stderrWrite = deps.stderrWrite || ((s) => process.stderr.write(s));
+  const sub = parsed.subcommand || 'list';
+  const commonOpts = { env, homeDir, configPath, playbooksDir, knowledgeDir, fs: fsImpl };
+
+  const { config } = readConfig(commonOpts);
+  const scope = resolveKnowledgeScope({
+    scope: parsed.flags.scope || '',
+    playbookId: parsed.flags.playbook || config.defaultPlaybook || '',
+    target: parsed.flags.target || '',
+  });
+
+  if (sub === 'scopes') {
+    const scopes = listKnowledgeScopes(commonOpts);
+    stdoutWrite(`${JSON.stringify({ dir: knowledgeDir || getKnowledgeDir(env, homeDir, configPath), scopes }, null, 2)}\n`);
+    return 0;
+  }
+
+  if (sub === 'list') {
+    const status = String(parsed.flags.status || 'all').trim().toLowerCase();
+    const res = listKnowledge(scope, { status, ...commonOpts });
+    if (parsed.flags.json || String(parsed.flags.format || '').toLowerCase() === 'json') {
+      stdoutWrite(`${JSON.stringify(res, null, 2)}\n`);
+      return 0;
+    }
+    stdoutWrite(
+      `领域知识库 "${res.scope}"（生效 ${res.counts.active} / 待审核 ${res.counts.pending} / 已归档 ${res.counts.archived} / inbox ${res.inboxCount}）\n`
+    );
+    if (res.items.length === 0) {
+      stdoutWrite('（当前无匹配条目）\n');
+      return 0;
+    }
+    for (const it of res.items) {
+      const catLabel = CATEGORY_LABELS[it.category] || it.category;
+      const platTag = it.platform && it.platform !== 'all' ? `[${it.platform}]` : '[all]';
+      stdoutWrite(
+        `- [${it.id}] (${it.status}) ${platTag} <${catLabel}> ${it.trigger} → ${it.workaround} (hits=${it.hits || 1}, fail=${it.failCount || 0})\n`
+      );
+    }
+    return 0;
+  }
+
+  if (sub === 'record') {
+    const trigger = pickNonEmptyString(parsed.flags.trigger, parsed.flags.symptom);
+    const workaround = pickNonEmptyString(parsed.flags.workaround, parsed.flags.solution);
+    if (!trigger || !workaround) {
+      stderrWrite('knowledge record 需要 --trigger <触发场景> 与 --workaround <已验证解法>\n');
+      return 1;
+    }
+    const appended = appendInboxRecords(
+      scope,
+      [
+        {
+          category: parsed.flags.category || 'general',
+          platform: parsed.flags.platform || 'all',
+          trigger,
+          workaround,
+          source: parsed.flags.source || 'manual',
+          verified: true,
+        },
+      ],
+      commonOpts
+    );
+    if (appended.appended === 0) {
+      stderrWrite('经验内容过短或不符合入库要求，未写入\n');
+      return 1;
+    }
+    let distillRes = null;
+    if (parsed.flags.distill || parsed.flags.mode) {
+      const mode = normalizeKnowledgeMode(parsed.flags.mode, config.knowledgeMode || 'auto');
+      distillRes = await distillKnowledge(scope, {
+        mode: mode === 'off' ? 'auto' : mode,
+        maxItems: config.knowledgeMaxItems,
+        useAi: !parsed.flags['no-ai'] && config.knowledgeAiDistill,
+        cwd: pickNonEmptyString(parsed.flags.cwd, process.cwd()),
+        execCmd,
+        ...commonOpts,
+      });
+    }
+    stdoutWrite(
+      `${JSON.stringify(
+        {
+          ok: true,
+          scope,
+          appended: appended.appended,
+          ...(distillRes ? { distill: distillRes } : {}),
+        },
+        null,
+        2
+      )}\n`
+    );
+    return 0;
+  }
+
+  if (sub === 'distill') {
+    const mode = normalizeKnowledgeMode(parsed.flags.mode, config.knowledgeMode || 'auto');
+    const res = await distillKnowledge(scope, {
+      mode: mode === 'off' ? 'auto' : mode,
+      maxItems: config.knowledgeMaxItems,
+      useAi: !parsed.flags['no-ai'] && config.knowledgeAiDistill,
+      cwd: pickNonEmptyString(parsed.flags.cwd, process.cwd()),
+      execCmd,
+      ...commonOpts,
+    });
+    stdoutWrite(`${JSON.stringify(res, null, 2)}\n`);
+    return 0;
+  }
+
+  const ids = [
+    ...parsed.positionals,
+    ...String(parsed.flags.id || parsed.flags.ids || '')
+      .split(/[,，\s]+/)
+      .filter(Boolean),
+  ];
+
+  if (sub === 'approve') {
+    const res = approveKnowledge(scope, { ids, all: Boolean(parsed.flags.all), ...commonOpts });
+    stdoutWrite(`${JSON.stringify(res, null, 2)}\n`);
+    return 0;
+  }
+
+  if (sub === 'reject') {
+    const res = rejectKnowledge(scope, { ids, all: Boolean(parsed.flags.all), ...commonOpts });
+    stdoutWrite(`${JSON.stringify(res, null, 2)}\n`);
+    return 0;
+  }
+
+  if (sub === 'promote') {
+    const res = promoteKnowledge(scope, {
+      ids,
+      all: Boolean(parsed.flags.all),
+      playbookId: parsed.flags.playbook || '',
+      ...commonOpts,
+    });
+    stdoutWrite(`${JSON.stringify(res, null, 2)}\n`);
+    return res.ok ? 0 : 1;
+  }
+
+  if (sub === 'prune' || sub === 'remove' || sub === 'delete') {
+    const res = pruneKnowledge(scope, {
+      ids,
+      archivedOnly: Boolean(parsed.flags.archived),
+      all: Boolean(parsed.flags.all),
+      ...commonOpts,
+    });
+    stdoutWrite(`${JSON.stringify(res, null, 2)}\n`);
+    return 0;
+  }
+
+  stderrWrite(`未知的 knowledge 子命令: "${sub}"\n`);
+  return 1;
+}
+
 async function handleConfig(parsed, deps) {
   const fsImpl = deps.fs || fs;
   const env = deps.env || process.env;
@@ -759,7 +1046,9 @@ async function handleConfig(parsed, deps) {
           path: loaded.path,
           exists: loaded.exists,
           playbooksDir: playbooksDir || getPlaybooksDir(env, homeDir, configPath),
+          knowledgeDir: deps.knowledgeDir || getKnowledgeDir(env, homeDir, configPath),
           registeredPlaybooks: Object.keys(playbooks),
+          knowledgeScopes: listKnowledgeScopes({ ...commonOpts, knowledgeDir: deps.knowledgeDir || '' }),
           config: loaded.config,
         },
         null,
@@ -770,10 +1059,26 @@ async function handleConfig(parsed, deps) {
   }
 
   if (sub === 'read-form') {
+    const formOpts = { ...commonOpts, knowledgeDir: deps.knowledgeDir || '' };
     const form = readConfigForm({
-      ...commonOpts,
+      ...formOpts,
       includeSchema: Boolean(parsed.flags.schema),
     });
+    const knowledgeTable = buildKnowledgeConfigTable({
+      ...formOpts,
+      defaultScope: form.values.defaultPlaybook || 'default',
+      defaultPlatform: form.values.defaultPlatform || 'all',
+    });
+    form.values.learnedKnowledge = knowledgeTable.values;
+    if (Array.isArray(form.params)) {
+      // Insert right after knowledgeMode so users immediately see learned experiences in the primary form
+      const kmIdx = form.params.findIndex((p) => p.key === 'knowledgeMode');
+      if (kmIdx >= 0) {
+        form.params.splice(kmIdx + 1, 0, knowledgeTable.field);
+      } else {
+        form.params.push(knowledgeTable.field);
+      }
+    }
     stdoutWrite(`${JSON.stringify(form, null, 2)}\n`);
     return 0;
   }
@@ -799,11 +1104,37 @@ async function handleConfig(parsed, deps) {
         payload.promptFiles = parsed.flags['prompt-files'];
       if (parsed.flags['orchestrate-cases'] !== undefined)
         payload.orchestrateCases = parsed.flags['orchestrate-cases'];
+      if (parsed.flags['knowledge-mode'] !== undefined)
+        payload.knowledgeMode = parsed.flags['knowledge-mode'];
+      if (parsed.flags['knowledge-ai-distill'] !== undefined)
+        payload.knowledgeAiDistill = parsed.flags['knowledge-ai-distill'];
+      if (parsed.flags['knowledge-max-items'] !== undefined)
+        payload.knowledgeMaxItems = parsed.flags['knowledge-max-items'];
       if (parsed.flags['default-timeout-minutes'] !== undefined)
         payload.defaultTimeoutMinutes = parsed.flags['default-timeout-minutes'];
     }
     const saved = writeConfigForm(payload, commonOpts);
-    stdoutWrite(`${JSON.stringify({ ok: true, path: saved.path, config: saved.config }, null, 2)}\n`);
+    let knowledgeUpdates = null;
+    if (payload && typeof payload.learnedKnowledge === 'object' && payload.learnedKnowledge !== null) {
+      knowledgeUpdates = applyKnowledgeConfigTableEdits(payload.learnedKnowledge, {
+        ...commonOpts,
+        knowledgeDir: deps.knowledgeDir || '',
+        defaultScope: saved.config.defaultPlaybook || 'default',
+        maxItems: saved.config.knowledgeMaxItems,
+      });
+    }
+    stdoutWrite(
+      `${JSON.stringify(
+        {
+          ok: true,
+          path: saved.path,
+          config: saved.config,
+          ...(knowledgeUpdates ? { knowledgeUpdates } : {}),
+        },
+        null,
+        2
+      )}\n`
+    );
     return 0;
   }
 
@@ -814,6 +1145,10 @@ async function handleConfig(parsed, deps) {
 async function handleFollowUp(parsed, deps) {
   const fsImpl = deps.fs || fs;
   const env = deps.env || process.env;
+  const homeDir = deps.homeDir || os.homedir();
+  const configPath = deps.configPath || '';
+  const knowledgeDir = deps.knowledgeDir || '';
+  const execCmd = deps.execCmd || defaultExecCmd;
   const stdoutWrite = deps.stdoutWrite || ((s) => process.stdout.write(s));
   const stderrWrite = deps.stderrWrite || ((s) => process.stderr.write(s));
 
@@ -831,7 +1166,24 @@ async function handleFollowUp(parsed, deps) {
     return 1;
   }
 
-  const prompt = buildFollowUpPrompt({ message, treeViewFile: treeFile });
+  const { config } = readConfig({ env, homeDir, configPath, fs: fsImpl });
+  const knowledgeMode = parsed.flags['no-learn']
+    ? 'off'
+    : normalizeKnowledgeMode(parsed.flags['knowledge-mode'], config.knowledgeMode || 'auto');
+  const knowledgeEnabled = knowledgeMode !== 'off';
+  const platform = normalizePlatform(parsed.flags.platform, config.defaultPlatform || 'auto');
+  const knowledgeScope = resolveKnowledgeScope({
+    scope: parsed.flags.scope || '',
+    playbookId: pickNonEmptyString(parsed.flags.playbook, config.defaultPlaybook),
+    target: pickNonEmptyString(parsed.flags.target),
+  });
+
+  const prompt = buildFollowUpPrompt({
+    message,
+    treeViewFile: treeFile,
+    platform,
+    knowledgeEnabled,
+  });
   const timeoutMinutes = Number(parsed.flags['timeout-minutes']);
   const timeoutMs =
     Number.isFinite(timeoutMinutes) && timeoutMinutes > 0
@@ -854,6 +1206,27 @@ async function handleFollowUp(parsed, deps) {
     applyCaseResultFallback(treeFile, res.reply, null, fsImpl);
   }
 
+  let knowledgeSummary = null;
+  if (knowledgeEnabled && res.ok && !res.waitingForInput && res.reply) {
+    knowledgeSummary = await processCapturedLearnings({
+      replies: [{ text: res.reply, platform, source: 'follow-up' }],
+      scope: knowledgeScope,
+      mode: knowledgeMode,
+      maxItems: config.knowledgeMaxItems,
+      useAi: !parsed.flags['no-ai'] && config.knowledgeAiDistill,
+      cwd,
+      platform,
+      source: 'follow-up',
+      execCmd,
+      env,
+      homeDir,
+      configPath,
+      knowledgeDir,
+      fsImpl,
+      stderrWrite,
+    });
+  }
+
   const treeStats = treeFile ? summarizeTree(treeFile, fsImpl) : null;
   writeTmindContext(
     {
@@ -871,6 +1244,7 @@ async function handleFollowUp(parsed, deps) {
     t3ThreadLink: res.threadLink,
     ...(treeFile ? { treeViewFile: treeFile } : {}),
     ...(treeStats?.found ? { treeStats } : {}),
+    ...(knowledgeSummary ? { knowledge: knowledgeSummary } : {}),
     reply: res.reply,
     ...(res.error ? { error: res.error } : {}),
   };
@@ -885,9 +1259,10 @@ async function handleRun(parsed, deps) {
   const homeDir = deps.homeDir || os.homedir();
   const configPath = deps.configPath || '';
   const playbooksDir = deps.playbooksDir || '';
+  const knowledgeDir = deps.knowledgeDir || '';
   const stdoutWrite = deps.stdoutWrite || ((s) => process.stdout.write(s));
   const stderrWrite = deps.stderrWrite || ((s) => process.stderr.write(s));
-  const commonOpts = { env, homeDir, configPath, playbooksDir, fs: fsImpl };
+  const commonOpts = { env, homeDir, configPath, playbooksDir, knowledgeDir, fs: fsImpl };
 
   const { config } = readConfig(commonOpts);
   const playbooks = loadRegisteredPlaybooks(commonOpts);
@@ -1115,6 +1490,19 @@ async function handleRun(parsed, deps) {
         ? primarySlot.key
         : rawDevice;
 
+  const knowledgeMode = parsed.flags['no-learn']
+    ? 'off'
+    : normalizeKnowledgeMode(parsed.flags['knowledge-mode'], config.knowledgeMode || 'auto');
+  const knowledgeEnabled = knowledgeMode !== 'off';
+  const knowledgeScope = resolveKnowledgeScope({
+    scope: parsed.flags.scope || '',
+    playbookId: playbookSelection.id,
+    target,
+  });
+  const loadedKnowledge = knowledgeEnabled
+    ? formatKnowledgeForPrompt(knowledgeScope, { platform, ...commonOpts })
+    : { text: '', count: 0, totalActive: 0, scope: knowledgeScope };
+
   const basePromptCtx = {
     cwd,
     platform,
@@ -1128,6 +1516,9 @@ async function handleRun(parsed, deps) {
     runDir,
     envNotes,
     playbook: playbookSelection.playbook,
+    learnedKnowledgeText: loadedKnowledge.text,
+    learnedKnowledgeScope: loadedKnowledge.scope,
+    knowledgeEnabled,
     globalSystemPrompt: config.systemPrompt,
     globalPromptFiles: config.promptFiles,
     extraPrompt,
@@ -1163,6 +1554,9 @@ async function handleRun(parsed, deps) {
       concurrency,
       target,
       playbook: playbookSelection.id,
+      knowledgeScope,
+      knowledgeMode,
+      knowledgeInjectedCount: loadedKnowledge.count,
       title,
       orchestrateCases: useOrchestratedTurns,
       caseCount: selectedCases.length,
@@ -1219,6 +1613,7 @@ async function handleRun(parsed, deps) {
     let waitingForInput = false;
     let workers = [];
     let externalLinks = [];
+    const collectedReplies = [];
 
     if (canRunParallel) {
       stderrWrite(
@@ -1237,6 +1632,7 @@ async function handleRun(parsed, deps) {
         activeTreeFile,
         retryFlaky,
         finalizeCloseDevice,
+        knowledgeEnabled,
         stderrWrite,
         fsImpl,
         onWorkersUpdated: (liveWorkers) => {
@@ -1255,6 +1651,9 @@ async function handleRun(parsed, deps) {
 
       workers = parallelRes.workers;
       externalLinks = parallelRes.externalLinks;
+      if (Array.isArray(parallelRes.collectedReplies)) {
+        collectedReplies.push(...parallelRes.collectedReplies);
+      }
       threadId = parallelRes.primaryThreadId;
       threadLink = parallelRes.primaryThreadLink;
       threadTitle = parallelRes.primaryThreadTitle;
@@ -1263,7 +1662,7 @@ async function handleRun(parsed, deps) {
       lastExitCode = parallelRes.anyHardError ? 1 : 0;
     } else {
       stderrWrite(
-        `[t3-autotest] 启动 T3 Code 自动化测试会话（platform=${platform}${deviceSummaryLabel ? `, device=${deviceSummaryLabel}` : ''}${playbookSelection.id ? `, playbook=${playbookSelection.id}` : ''}）...\n`
+        `[t3-autotest] 启动 T3 Code 自动化测试会话（platform=${platform}${deviceSummaryLabel ? `, device=${deviceSummaryLabel}` : ''}${playbookSelection.id ? `, playbook=${playbookSelection.id}` : ''}${loadedKnowledge.count > 0 ? `, learned=${loadedKnowledge.count}` : ''}）...\n`
       );
 
       const firstRes = await invokeAgentCliT3(
@@ -1286,6 +1685,9 @@ async function handleRun(parsed, deps) {
       threadLink = firstRes.threadLink;
       threadTitle = firstRes.threadTitle || title;
       lastReply = firstRes.reply;
+      if (firstRes.reply) {
+        collectedReplies.push({ text: firstRes.reply, platform });
+      }
       lastExitCode = firstRes.exitCode;
       lastError = firstRes.error;
       waitingForInput = firstRes.waitingForInput;
@@ -1338,7 +1740,10 @@ async function handleRun(parsed, deps) {
             deps
           );
           if (stepRes.threadLink) threadLink = stepRes.threadLink;
-          lastReply = stepRes.reply || lastReply;
+          if (stepRes.reply) {
+            lastReply = stepRes.reply;
+            collectedReplies.push({ text: stepRes.reply, platform });
+          }
           lastExitCode = stepRes.exitCode;
           lastError = stepRes.error;
           waitingForInput = stepRes.waitingForInput;
@@ -1361,13 +1766,18 @@ async function handleRun(parsed, deps) {
               prompt: buildFinalizePrompt({
                 treeViewFile: activeTreeFile,
                 progressStats,
+                platform,
+                knowledgeEnabled,
               }),
               timeoutMs,
             },
             deps
           );
           if (finalRes.threadLink) threadLink = finalRes.threadLink;
-          if (finalRes.reply) lastReply = finalRes.reply;
+          if (finalRes.reply) {
+            lastReply = finalRes.reply;
+            collectedReplies.push({ text: finalRes.reply, platform });
+          }
           if (finalRes.exitCode !== 0) {
             lastExitCode = finalRes.exitCode;
             lastError = finalRes.error;
@@ -1375,6 +1785,28 @@ async function handleRun(parsed, deps) {
           }
         }
       }
+    }
+
+    let knowledgeSummary = null;
+    if (knowledgeEnabled && !waitingForInput && collectedReplies.length > 0) {
+      knowledgeSummary = await processCapturedLearnings({
+        replies: collectedReplies,
+        scope: knowledgeScope,
+        mode: knowledgeMode,
+        maxItems: config.knowledgeMaxItems,
+        useAi: !parsed.flags['no-ai'] && config.knowledgeAiDistill,
+        cwd,
+        platform,
+        source: 'autotest',
+        injectedCount: loadedKnowledge.count,
+        execCmd,
+        env,
+        homeDir,
+        configPath,
+        knowledgeDir,
+        fsImpl,
+        stderrWrite,
+      });
     }
 
     const treeStats = activeTreeFile ? summarizeTree(activeTreeFile, fsImpl) : null;
@@ -1409,6 +1841,7 @@ async function handleRun(parsed, deps) {
       ...(externalLinks.length > 0 ? { externalLinks } : {}),
       ...(activeTreeFile ? { treeViewFile: activeTreeFile } : {}),
       ...(treeStats?.found ? { treeStats } : {}),
+      ...(knowledgeSummary ? { knowledge: knowledgeSummary } : {}),
       reply: lastReply,
       ...(lastError ? { error: lastError } : {}),
     };
@@ -1458,6 +1891,8 @@ export async function main(argv, deps = {}) {
       return handleDevices(parsed, deps);
     case 'playbooks':
       return handlePlaybooks(parsed, deps);
+    case 'knowledge':
+      return handleKnowledge(parsed, deps);
     case 'tree':
       return handleTree(parsed, deps);
     case 'config':

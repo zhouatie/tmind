@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 
 export const VALID_PLATFORMS = new Set(['auto', 'ios', 'android', 'web']);
+export const VALID_KNOWLEDGE_MODES = new Set(['auto', 'suggest', 'off']);
 const PLAYBOOK_ID_RE = /^[a-z0-9][a-z0-9-_]*$/i;
 
 export const DEFAULT_CONFIG = {
@@ -11,6 +12,9 @@ export const DEFAULT_CONFIG = {
   defaultPlatform: 'auto',
   defaultTimeoutMinutes: 60,
   orchestrateCases: true,
+  knowledgeMode: 'auto',
+  knowledgeAiDistill: true,
+  knowledgeMaxItems: 30,
   systemPrompt: '',
   promptFiles: [],
 };
@@ -58,6 +62,18 @@ export function getPlaybooksDir(env = process.env, homeDir = os.homedir(), confi
   return path.join(path.dirname(resolvedConfig), 'playbooks');
 }
 
+export function getKnowledgeDir(env = process.env, homeDir = os.homedir(), configPath = '') {
+  const explicit =
+    typeof env?.T3_AUTOTEST_KNOWLEDGE_DIR === 'string'
+      ? env.T3_AUTOTEST_KNOWLEDGE_DIR.trim()
+      : '';
+  if (explicit) {
+    return expandHome(explicit, homeDir);
+  }
+  const resolvedConfig = configPath || getConfigPath(env, homeDir);
+  return path.join(path.dirname(resolvedConfig), 'knowledge');
+}
+
 export function parseLineList(raw) {
   const items = Array.isArray(raw)
     ? raw
@@ -92,6 +108,18 @@ export function normalizeConfig(raw) {
       ? Math.round(timeoutRaw)
       : DEFAULT_CONFIG.defaultTimeoutMinutes;
 
+  const knowledgeModeRaw =
+    typeof src.knowledgeMode === 'string' ? src.knowledgeMode.trim().toLowerCase() : '';
+  const knowledgeMode = VALID_KNOWLEDGE_MODES.has(knowledgeModeRaw)
+    ? knowledgeModeRaw
+    : DEFAULT_CONFIG.knowledgeMode;
+
+  const maxItemsRaw = Number(src.knowledgeMaxItems);
+  const knowledgeMaxItems =
+    Number.isFinite(maxItemsRaw) && maxItemsRaw >= 5 && maxItemsRaw <= 100
+      ? Math.round(maxItemsRaw)
+      : DEFAULT_CONFIG.knowledgeMaxItems;
+
   return {
     version: 1,
     defaultPlaybook:
@@ -99,6 +127,9 @@ export function normalizeConfig(raw) {
     defaultPlatform: normalizePlatform(src.defaultPlatform, 'auto'),
     defaultTimeoutMinutes,
     orchestrateCases: toBool(src.orchestrateCases, true),
+    knowledgeMode,
+    knowledgeAiDistill: toBool(src.knowledgeAiDistill, true),
+    knowledgeMaxItems,
     systemPrompt:
       typeof src.systemPrompt === 'string'
         ? src.systemPrompt.replace(/\r\n/g, '\n').trim()
@@ -437,6 +468,42 @@ export function buildConfigFormSchema(playbooks = {}) {
       advanced: true,
     },
     {
+      key: 'knowledgeMode',
+      label: '实操经验自主沉淀模式',
+      type: 'select',
+      required: false,
+      default: 'auto',
+      options: [
+        { label: '自动提炼并生效（auto）', value: 'auto' },
+        { label: '沉淀至待审核区（suggest）', value: 'suggest' },
+        { label: '关闭自动沉淀（off）', value: 'off' },
+      ],
+    },
+    {
+      key: 'knowledgeAiDistill',
+      label: '使用轻量 AI 精炼去重（失败自动降级规则合并）',
+      type: 'boolean',
+      required: false,
+      default: true,
+      advanced: true,
+      visibleWhen: {
+        field: 'knowledgeMode',
+        notEquals: 'off',
+      },
+    },
+    {
+      key: 'knowledgeMaxItems',
+      label: '单领域生效经验上限（条）',
+      type: 'number',
+      required: false,
+      default: 30,
+      advanced: true,
+      visibleWhen: {
+        field: 'knowledgeMode',
+        notEquals: 'off',
+      },
+    },
+    {
       key: 'defaultTimeoutMinutes',
       label: '默认单次超时（分钟）',
       type: 'number',
@@ -459,6 +526,9 @@ export function readConfigForm(opts = {}) {
       systemPrompt: config.systemPrompt,
       promptFiles: config.promptFiles.join('\n'),
       orchestrateCases: config.orchestrateCases,
+      knowledgeMode: config.knowledgeMode,
+      knowledgeAiDistill: config.knowledgeAiDistill,
+      knowledgeMaxItems: config.knowledgeMaxItems,
       defaultTimeoutMinutes: config.defaultTimeoutMinutes,
     },
     optionsByKey: {
@@ -478,6 +548,9 @@ export function writeConfigForm(formValues, opts = {}) {
     ...(raw.systemPrompt !== undefined ? { systemPrompt: String(raw.systemPrompt || '') } : {}),
     ...(raw.promptFiles !== undefined ? { promptFiles: parseLineList(raw.promptFiles) } : {}),
     ...(raw.orchestrateCases !== undefined ? { orchestrateCases: toBool(raw.orchestrateCases, true) } : {}),
+    ...(raw.knowledgeMode !== undefined ? { knowledgeMode: String(raw.knowledgeMode || 'auto').trim().toLowerCase() } : {}),
+    ...(raw.knowledgeAiDistill !== undefined ? { knowledgeAiDistill: toBool(raw.knowledgeAiDistill, true) } : {}),
+    ...(raw.knowledgeMaxItems !== undefined ? { knowledgeMaxItems: Number(raw.knowledgeMaxItems) } : {}),
     ...(raw.defaultTimeoutMinutes !== undefined
       ? { defaultTimeoutMinutes: Number(raw.defaultTimeoutMinutes) }
       : {}),

@@ -82,6 +82,8 @@ export function buildTreeMarkGuide(treeFile, activeCase = null) {
 export function buildDomainKnowledgeSection(
   {
     playbook = null,
+    learnedKnowledgeText = '',
+    learnedKnowledgeScope = '',
     globalSystemPrompt = '',
     globalPromptFiles = [],
     extraPrompt = '',
@@ -113,6 +115,13 @@ export function buildDomainKnowledgeSection(
     }
   }
 
+  if (learnedKnowledgeText && learnedKnowledgeText.trim()) {
+    const scopeHint = learnedKnowledgeScope ? ` (${learnedKnowledgeScope})` : '';
+    parts.push(
+      `### 历史实操经验${scopeHint}（自动沉淀，按需参考；若 App 改版导致失效请以实时画面为准并在收尾通过 invalidatedIds 上报）\n${learnedKnowledgeText.trim()}`
+    );
+  }
+
   if (globalSystemPrompt && globalSystemPrompt.trim()) {
     parts.push(`### 全局底层提示词\n${globalSystemPrompt.trim()}`);
   }
@@ -139,6 +148,21 @@ export function buildDomainKnowledgeSection(
   return `## 领域底层知识与操作约定（请严格遵循）\n\n${parts.join('\n\n')}`;
 }
 
+export function buildKnowledgeCaptureGuide({ enabled = true, platform = 'auto', concise = false } = {}) {
+  if (!enabled) return '';
+  const plat = platform && platform !== 'auto' ? platform : 'ios|android|web|all';
+  if (concise) {
+    return `如本轮踩到了**可跨需求复用的 App 操作坑点且已亲测解决**（如弹窗关闭、深链入口、控件定位、等待时机、账号/调试开关），或某条历史经验 \`[K-xx]\` 生效/已失效，请在回复末尾附一行（无新经验或未用到历史经验可省略；严禁记录一次性业务 Bug、未验证猜测或密码/Token）：
+\`<!-- T3_AUTOTEST_LEARNINGS {"learnings":[{"category":"popup|navigation|locator|timing|env","platform":"${plat}","trigger":"触发画面或现象","workaround":"已验证有效的解法","verified":true}],"usedIds":[],"invalidatedIds":[]} -->\``;
+  }
+  return `## 操作经验自主沉淀（仅在有新收获或命中/发现失效经验时附带）
+- **只沉淀可复用的操作壁垒**：例如冷启动/促销/权限弹窗怎么关闭、深链/隐藏入口路径、控件定位坑点、动效/加载等待时机、调试开关/登录态切换技巧；且必须是**本轮已亲测验证有效**的解法。
+- **严禁沉淀**：本次需求的业务代码 Bug、未经验证的猜想、具体密码/Token/手机号或一次性测试数据。若一路顺利无新坑，可省略此标签或令 \`learnings\` 为空数组。
+- 若上方「历史实操经验」中某条 \`[K-xx]\` 帮到了你，列入 \`usedIds\`；若某条因 App 改版已失效，列入 \`invalidatedIds\` 以便自动淘汰。
+- 在回复末尾附单行标签：
+  \`<!-- T3_AUTOTEST_LEARNINGS {"learnings":[{"category":"popup|navigation|locator|timing|env","platform":"${plat}","trigger":"触发画面或现象","workaround":"已验证有效的解法","verified":true}],"usedIds":[],"invalidatedIds":[]} -->\``;
+}
+
 export function buildInitialTestPrompt(ctx, deps = {}) {
   const sections = [];
 
@@ -162,6 +186,8 @@ export function buildInitialTestPrompt(ctx, deps = {}) {
   const domainSection = buildDomainKnowledgeSection(
     {
       playbook: ctx.playbook,
+      learnedKnowledgeText: ctx.learnedKnowledgeText,
+      learnedKnowledgeScope: ctx.learnedKnowledgeScope,
       globalSystemPrompt: ctx.globalSystemPrompt,
       globalPromptFiles: ctx.globalPromptFiles,
       extraPrompt: ctx.extraPrompt,
@@ -252,11 +278,15 @@ export function buildInitialTestPrompt(ctx, deps = {}) {
 3. **不要提前关闭跨场景复用的设备会话或清理跨场景登录态**（全部场景完成后统一收尾）。
 4. 本轮回复结尾给出简短中文结论，并附 \`<!-- T3_AUTOTEST_CASE_RESULT {"caseId":"${activeCase.id}","status":"passed|failed|blocked","nodes":{...}} -->\`。`);
   } else {
+    const knowledgeGuide = buildKnowledgeCaptureGuide({
+      enabled: ctx.knowledgeEnabled !== false,
+      platform: ctx.platform,
+    });
     sections.push(`## 执行与交付要求
 1. 逐项执行验证，每条结论必须有当次真实证据（截图 / UI 树状态 / 观测现象）。
 2. 如发现缺陷，清晰说明：复现路径、预期结果、实际现象与证据截图路径；若仅做验证未获授权改代码，不要擅自修改业务源码。
 3. 如本轮临时改写了 mock / 开关 / 业务数据，测试完成后尽量恢复原状。
-4. 最终输出简洁清晰的中文测试总结：通过/失败/阻塞统计、缺陷明细与验证结论。`);
+4. 最终输出简洁清晰的中文测试总结：通过/失败/阻塞统计、缺陷明细与验证结论。${knowledgeGuide ? `\n\n${knowledgeGuide}` : ''}`);
   }
 
   return sections.join('\n\n');
@@ -290,38 +320,71 @@ ${buildTreeMarkGuide(treeViewFile, activeCase)}
    \`<!-- T3_AUTOTEST_CASE_RESULT {"caseId":"${activeCase.id}","status":"passed|failed|blocked","nodes":{...}} -->\``;
 }
 
-export function buildWorkerFinalizePrompt({ hostId = '', device = '', deviceLabel = '' }) {
+export function buildWorkerFinalizePrompt({
+  hostId = '',
+  device = '',
+  deviceLabel = '',
+  platform = 'auto',
+  knowledgeEnabled = true,
+}) {
   const closeCall =
     hostId && device
       ? `\`device_close({ hostId: "${hostId}", deviceId: "${device}", shutdown: false })\``
       : '`device_close({ shutdown: false })`';
+  const knowledgeGuide = buildKnowledgeCaptureGuide({
+    enabled: knowledgeEnabled,
+    platform,
+    concise: true,
+  });
   return `分配给本设备${deviceLabel ? `（${deviceLabel}）` : ''}的全部并行测试场景已执行完毕。
 
 请快速收尾：
 1. 如本轮有临时注入的 mock / 开关 / 状态改写，请恢复原状。
 2. 调用 ${closeCall} 释放本会话的设备面板占用（注意 \`shutdown: false\`，保持模拟器热备不关机）。
-3. 输出本设备的简短执行汇总。`;
+3. 输出本设备的简短执行汇总。${knowledgeGuide ? `\n\n${knowledgeGuide}` : ''}`;
 }
 
-export function buildFinalizePrompt({ treeViewFile, progressStats }) {
+export function buildFinalizePrompt({
+  treeViewFile,
+  progressStats,
+  platform = 'auto',
+  knowledgeEnabled = true,
+}) {
   const statsLine = progressStats?.found
     ? `当前导图实时统计：${progressStats.passed}/${progressStats.total} 通过，${progressStats.failed} 失败，${progressStats.blocked} 阻塞，${progressStats.pending} 未执行。`
     : '';
+  const knowledgeGuide = buildKnowledgeCaptureGuide({
+    enabled: knowledgeEnabled,
+    platform,
+  });
   return `全部已勾选场景已推进完成，现在进入统一收尾阶段。
 ${statsLine}
 
 请快速完成以下收尾：
 1. 核对导图 \`${treeViewFile}\` 中各节点状态是否完整准确，如有遗漏补调用 \`t3-autotest-cli tree mark\`。
 2. 如本轮有临时注入的 mock / 开关 / 状态改写，请恢复原状。
-3. 输出简洁的中文最终验收总结：总通过/失败/阻塞数、真实缺陷清单（含证据路径）与整体结论。`;
+3. 输出简洁的中文最终验收总结：总通过/失败/阻塞数、真实缺陷清单（含证据路径）与整体结论。${knowledgeGuide ? `\n\n${knowledgeGuide}` : ''}`;
 }
 
-export function buildFollowUpPrompt({ message, treeViewFile = '' }) {
+export function buildFollowUpPrompt({
+  message,
+  treeViewFile = '',
+  platform = 'auto',
+  knowledgeEnabled = true,
+}) {
   const parts = [String(message || '').trim()];
   if (treeViewFile) {
     parts.push(
       `（如本轮操作影响了用例结论，请同步执行 \`t3-autotest-cli tree mark --file "${treeViewFile}" --node "<nodeId>" --status <passed|failed|blocked>\` 更新导图。）`
     );
+  }
+  const knowledgeGuide = buildKnowledgeCaptureGuide({
+    enabled: knowledgeEnabled,
+    platform,
+    concise: true,
+  });
+  if (knowledgeGuide) {
+    parts.push(knowledgeGuide);
   }
   return parts.filter(Boolean).join('\n\n');
 }

@@ -11,6 +11,16 @@ import {
   readSupervisorConfigForm,
   writeSupervisorConfigForm,
 } from './config.mjs';
+import {
+  applyRunbookConfigTableEdits,
+  buildRunbookConfigTable,
+  formatRunbookForPrompt,
+  getSupervisorRunbookPath,
+  loadSupervisorRunbook,
+  persistSupervisorLearnings,
+  pruneRunbookEntries,
+  recordRunbookEntry,
+} from './runbook.mjs';
 
 const VALID_ACTIONS = new Set([
   'follow_up',
@@ -314,6 +324,15 @@ function mapSectionHeading(rawHeading) {
   ) {
     return 'reason';
   }
+  if (
+    normalized === '沉淀经验' ||
+    normalized === '经验沉淀' ||
+    normalized === '复盘经验' ||
+    normalized === 'learnings' ||
+    normalized === 'runbook'
+  ) {
+    return 'learnings';
+  }
   return '';
 }
 
@@ -487,6 +506,71 @@ function parseToolParamsSection(rawText) {
   return Object.keys(parsed).length > 0 ? parsed : undefined;
 }
 
+function parseLearningsSection(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text) return [];
+  const unwrapped = unwrapCodeFence(text);
+  try {
+    const parsed = JSON.parse(unwrapped);
+    if (Array.isArray(parsed)) {
+      return parsed.filter((item) => item && typeof item === 'object');
+    }
+    if (parsed && typeof parsed === 'object') {
+      if (Array.isArray(parsed.learnings)) {
+        return parsed.learnings.filter((item) => item && typeof item === 'object');
+      }
+      if (parsed.symptom || parsed.trigger || parsed.solution || parsed.workaround) {
+        return [parsed];
+      }
+    }
+  } catch {
+    // Parse Markdown bullet lines: - [类型] (节点: id) 场景 → 解法
+  }
+
+  const out = [];
+  for (const rawLine of text.split('\n')) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('```')) continue;
+    const cleaned = trimmed.replace(/^(?:[-*+]\s+|\d+[.)]\s+)/, '').trim();
+    const arrowParts = cleaned.split(/\s*(?:→|->)\s*/);
+    if (arrowParts.length < 2) continue;
+    let left = arrowParts[0].trim();
+    const solution = arrowParts.slice(1).join(' → ').replace(/^(?:解法|方案|处理)[:：]\s*/, '').trim();
+    let target = 'runbook';
+    let nodeId = '';
+    let playbook = '';
+    const tagMatch = left.match(/^\[([^\]]+)\]\s*/);
+    if (tagMatch) {
+      const tag = tagMatch[1].trim().toLowerCase();
+      if (/节点|测试|plugin|autotest|t3-autotest/.test(tag)) {
+        target = 'plugin';
+      }
+      left = left.slice(tagMatch[0].length).trim();
+    }
+    const nodeMatch = left.match(/(?:节点|nodeId|node)\s*[:=：]\s*`?([a-z0-9_-]+)`?\s*/i);
+    if (nodeMatch) {
+      nodeId = nodeMatch[1].trim();
+      left = left.replace(nodeMatch[0], '').trim();
+    }
+    const pbMatch = left.match(/(?:提示词包|playbook)\s*[:=：]\s*`?([a-z0-9_-]+)`?\s*/i);
+    if (pbMatch) {
+      playbook = pbMatch[1].trim();
+      left = left.replace(pbMatch[0], '').trim();
+    }
+    const symptom = left.replace(/^(?:场景|现象|触发|问题)[:：]\s*/, '').trim();
+    if (symptom.length >= 4 && solution.length >= 4) {
+      out.push({
+        target,
+        ...(nodeId ? { nodeId } : {}),
+        ...(playbook ? { playbook } : {}),
+        symptom,
+        solution,
+      });
+    }
+  }
+  return out;
+}
+
 export function parseMarkdownDecision(rawText) {
   const text = String(rawText || '').replace(/\r\n/g, '\n').trim();
   if (!text) return null;
@@ -500,6 +584,7 @@ export function parseMarkdownDecision(rawText) {
     toolParams: [],
     outputContext: [],
     reason: [],
+    learnings: [],
   };
   const preamble = [];
   let current = '';
@@ -529,7 +614,8 @@ export function parseMarkdownDecision(rawText) {
         current !== 'nextMessage' &&
         current !== 'command' &&
         current !== 'toolParams' &&
-        current !== 'outputContext';
+        current !== 'outputContext' &&
+        current !== 'learnings';
       if (allowBoldSectionSwitch) {
         const boldMatch = trimmed.match(/^\*\*([^*]+?)\*\*\s*[:：]?\s*(.*)$/);
         if (boldMatch) {
@@ -566,6 +652,7 @@ export function parseMarkdownDecision(rawText) {
   const toolParams = parseToolParamsSection(sections.toolParams.join('\n'));
   const outputContext = parseToolParamsSection(sections.outputContext.join('\n'));
   const reasonText = sections.reason.join('\n').trim();
+  const learnings = parseLearningsSection(sections.learnings.join('\n'));
 
   const decision = {
     diagnosis: diagnosisText || reasonText || fields.reason || '完成状态分析',
@@ -609,6 +696,9 @@ export function parseMarkdownDecision(rawText) {
   }
   if (reasonText || fields.reason) {
     decision.reason = reasonText || fields.reason;
+  }
+  if (learnings.length > 0) {
+    decision.learnings = learnings;
   }
 
   if (nextStep.action && nextStep.nodeId && VALID_NEXT_STEP_ACTIONS.has(nextStep.action)) {
@@ -1007,6 +1097,7 @@ export function buildDecisionPrompt({
   config,
   globalConfig,
   availableTools = [],
+  runbookText = '',
   isFollowUp = false,
   turnNumber = 1,
 }) {
@@ -1032,6 +1123,8 @@ export function buildDecisionPrompt({
   const globalPromptText = String(globalConfig?.systemPrompt || '').trim();
   const workflowPromptText = String(config?.systemPrompt || '').trim();
   const workflowNoteText = String(snapshot?.workflow?.note || '').trim();
+  const resolvedRunbookText =
+    globalConfig?.enableRunbook === false ? '' : String(runbookText || '').trim();
   const allowToolInvocation = config?.allowToolInvocation !== false;
   const toolsCatalogText = allowToolInvocation
     ? formatAvailableToolsCatalog(availableTools, config, globalConfig)
@@ -1057,6 +1150,9 @@ ${upstreamContextLines ? `### 上游祖先上下文（仅用于诊断与按需 f
     globalPromptText ? `## 全局系统提示词（用户显式配置）\n${globalPromptText}` : '',
     workflowPromptText ? `## 工作流/监工系统提示词（用户显式配置）\n${workflowPromptText}` : '',
     workflowNoteText ? `## 工作流备注与上下文\n${workflowNoteText}` : '',
+    resolvedRunbookText
+      ? `## 历史监工自愈经验（自动沉淀，按需参考）\n${resolvedRunbookText}`
+      : '',
   ]
     .filter(Boolean)
     .join('\n\n');
@@ -1103,6 +1199,7 @@ ${historyText ? `## 历史监工轨迹\n${historyText}` : ''}
    - 如果触发 \`node:added\`（在已完成节点后动态新增了待执行节点，且该节点处于 \`idle\`），且当前无未解决的失败/阻塞项，使用 \`run_node\`（\`级联下游: true\`）启动新增节点推进流水线。
 8. **目标达成**：如果所有必要节点均 \`success\` 或 \`ready\`，无失败/阻塞用例，无未完成的 \`waiting(supervisor)\` 移交节点，且满足系统提示词与 Goal 中的全部要求，返回 \`complete\`。
 9. **无法自动解决**：遇到需要人工凭证/权限、需求歧义、或连续无进展时，返回 \`escalate\` 并在 \`### 结论\` 中给出清晰排查结论与建议动作。
+10. **可选经验沉淀（仅在验证解决可复用卡点后）**：若本轮通过自愈或 \`follow_up\` 纠偏成功解决了**可跨需求复用的环境/流水线/测试操作卡点**（严禁沉淀一次性业务代码 Bug 或密码/Token），可在回复末尾附加可选段落 \`### 沉淀经验\`（例如 \`- [流水线环境] 现象 → 解法\` 或 \`- [节点经验] 节点:<nodeId> 现象 → 解法\`），系统会自动沉淀到监工 Runbook 或投递到对应插件的知识库。
 
 ## 输出格式（必须遵守，供人工阅读且便于程序解析）
 请使用清晰、简洁的中文 Markdown 回复，**不要输出裸 JSON**。固定包含 \`### 诊断\` 和 \`### 决策\` 两个段落，按动作需要附带 \`### 发送指令\`、\`### 插件参数\`、\`### 执行命令\`、\`### 产出上下文\` 或 \`### 结论\`：
@@ -1813,6 +1910,10 @@ export async function runWatchLoop(options) {
     }
 
     turnNumber += 1;
+    const runbookText =
+      globalConfig.enableRunbook === false
+        ? ''
+        : formatRunbookForPrompt({ workflowId: snapshot?.workflow?.id || workflowId });
     const initialPrompt = buildDecisionPrompt({
       snapshot,
       triggers,
@@ -1821,6 +1922,7 @@ export async function runWatchLoop(options) {
       config,
       globalConfig,
       availableTools,
+      runbookText,
       isFollowUp: false,
       turnNumber,
     });
@@ -1833,6 +1935,7 @@ export async function runWatchLoop(options) {
           config,
           globalConfig,
           availableTools,
+          runbookText,
           isFollowUp: true,
           turnNumber,
         })
@@ -1896,6 +1999,30 @@ export async function runWatchLoop(options) {
     }
 
     const diagnosis = String(decision.diagnosis || '').trim() || '完成状态分析';
+    if (
+      globalConfig.enableRunbook !== false &&
+      Array.isArray(decision.learnings) &&
+      decision.learnings.length > 0
+    ) {
+      try {
+        const persisted = await persistSupervisorLearnings(decision.learnings, { snapshot });
+        if (persisted.length > 0) {
+          const desc = persisted
+            .map((p) => (p.destination === 't3-autotest' ? `测试知识(${p.playbook})` : `监工经验(${p.id})`))
+            .join('、');
+          await client.report({
+            status: 'acting',
+            summary: `已沉淀 ${persisted.length} 条可复用经验（${desc}）`,
+            event: {
+              kind: 'diagnosis',
+              summary: `自动沉淀 ${persisted.length} 条经验：${desc}`,
+            },
+          });
+        }
+      } catch {
+        // Best-effort learning persistence should never disrupt pipeline execution
+      }
+    }
     const mergedContextPatch =
       sessionPatch?.context || fingerprintContextPatch
         ? {
@@ -2627,16 +2754,79 @@ Usage:
   supervisor-cli config read-form [--schema]
   supervisor-cli config write-form --stdin
   supervisor-cli config get
+  supervisor-cli runbook list [--json]
+  supervisor-cli runbook record --symptom <text> --solution <text> [--category <cat>] [--scope <global|workflowId>]
+  supervisor-cli runbook prune [--id <R-01> | --all]
 `);
     return 0;
+  }
+
+  if (subcommand === 'runbook') {
+    const action = argv[1] || 'list';
+    const runbookPath = getSupervisorRunbookPath();
+    if (action === 'list') {
+      const store = loadSupervisorRunbook(runbookPath);
+      if (flags.json) {
+        console.log(JSON.stringify({ path: runbookPath, ...store }, null, 2));
+        return 0;
+      }
+      console.log(`监工自愈经验库（${store.items.length} 条 · ${runbookPath}）`);
+      if (store.items.length === 0) {
+        console.log('（暂无沉淀条目）');
+        return 0;
+      }
+      for (const it of store.items) {
+        console.log(
+          `- [${it.id}] (${it.scope}/${it.category || 'env'}) ${it.symptom} → ${it.solution} (hits=${it.hits || 1})`
+        );
+      }
+      return 0;
+    }
+    if (action === 'record') {
+      const symptom = String(flags.symptom || flags.trigger || '').trim();
+      const solution = String(flags.solution || flags.workaround || '').trim();
+      if (!symptom || !solution) {
+        console.error('runbook record 需要 --symptom <现象> 与 --solution <解法>');
+        return 1;
+      }
+      const res = recordRunbookEntry(
+        {
+          symptom,
+          solution,
+          category: flags.category || 'env',
+          scope: flags.scope || 'global',
+        },
+        { runbookPath }
+      );
+      console.log(JSON.stringify(res, null, 2));
+      return res.ok ? 0 : 1;
+    }
+    if (action === 'prune' || action === 'remove') {
+      const res = pruneRunbookEntries({
+        id: flags.id || argv[2] || '',
+        all: Boolean(flags.all),
+        runbookPath,
+      });
+      console.log(JSON.stringify(res, null, 2));
+      return 0;
+    }
+    console.error(`Unknown runbook action: ${action}`);
+    return 1;
   }
 
   if (subcommand === 'config') {
     const action = argv[1] || 'get';
     const configPath = getSupervisorConfigPath();
+    const runbookPath = getSupervisorRunbookPath();
     if (action === 'read-form') {
       const includeSchema = Boolean(flags.schema);
-      console.log(JSON.stringify(readSupervisorConfigForm(configPath, includeSchema), null, 2));
+      const form = readSupervisorConfigForm(configPath, includeSchema);
+      const runbookTable = buildRunbookConfigTable({ runbookPath });
+      form.values.runbookEntries = runbookTable.values;
+      if (Array.isArray(form.params)) {
+        form.params.push(runbookTable.field);
+      }
+      console.log(JSON.stringify(form, null, 2));
       return 0;
     }
     if (action === 'write-form') {
@@ -2651,7 +2841,21 @@ Usage:
         }
       }
       const saved = writeSupervisorConfigForm(parsed, configPath);
-      console.log(JSON.stringify({ ok: true, config: saved }, null, 2));
+      const runbookUpdates =
+        parsed && typeof parsed.runbookEntries === 'object' && parsed.runbookEntries !== null
+          ? applyRunbookConfigTableEdits(parsed.runbookEntries, { runbookPath })
+          : undefined;
+      console.log(
+        JSON.stringify(
+          {
+            ok: true,
+            config: saved,
+            ...(runbookUpdates ? { runbookUpdates } : {}),
+          },
+          null,
+          2
+        )
+      );
       return 0;
     }
     if (action === 'get') {

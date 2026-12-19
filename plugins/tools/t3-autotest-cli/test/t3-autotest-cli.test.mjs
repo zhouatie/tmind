@@ -10,6 +10,10 @@ import {
   parseAdbDevicesOutput,
   parseSimctlDevicesJson,
 } from '../src/devices.mjs';
+import {
+  extractLearningsFromReply,
+  sanitizeSensitiveText,
+} from '../src/knowledge.mjs';
 
 function makeTmpDir(prefix = 't3-autotest-test-') {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -18,12 +22,14 @@ function makeTmpDir(prefix = 't3-autotest-test-') {
 function createRunner(tmpDir, extraDeps = {}) {
   const configPath = path.join(tmpDir, 'config', 'config.json');
   const playbooksDir = path.join(tmpDir, 'config', 'playbooks');
+  const knowledgeDir = path.join(tmpDir, 'config', 'knowledge');
   return async (argv, callDeps = {}) => {
     let stdout = '';
     let stderr = '';
     const code = await main(argv, {
       configPath,
       playbooksDir,
+      knowledgeDir,
       env: { ...process.env, ...(extraDeps.env || {}), ...(callDeps.env || {}) },
       stdoutWrite: (s) => {
         stdout += s;
@@ -34,7 +40,7 @@ function createRunner(tmpDir, extraDeps = {}) {
       ...extraDeps,
       ...callDeps,
     });
-    return { code, stdout, stderr, configPath, playbooksDir };
+    return { code, stdout, stderr, configPath, playbooksDir, knowledgeDir };
   };
 }
 
@@ -568,4 +574,241 @@ test('run executes decoupled case groups in parallel across MBP and Mac mini dev
   const ctx = JSON.parse(fs.readFileSync(contextFile, 'utf-8'));
   const ctxLinks = JSON.parse(ctx.externalLinks);
   assert.equal(ctxLinks.length, 2);
+});
+
+test('knowledge guardrails redact secrets and filter unverified or one-off business bugs', () => {
+  const redacted = sanitizeSensitiveText(
+    '使用密码: MySecret1234 和 Bearer abcdefghijklmnop 手机号 13812345678 登录'
+  );
+  assert.doesNotMatch(redacted, /MySecret1234/);
+  assert.doesNotMatch(redacted, /abcdefghijklmnop/);
+  assert.doesNotMatch(redacted, /13812345678/);
+  assert.match(redacted, /138\*\*\*\*5678/);
+
+  const extracted = extractLearningsFromReply(`测试完毕。
+<!-- T3_AUTOTEST_LEARNINGS {"learnings":[
+  {"category":"popup","platform":"ios","trigger":"冷启动进入首页弹出青少年模式提示","workaround":"优先点击弹窗底部的我知道了按钮再继续","verified":true},
+  {"category":"locator","platform":"ios","trigger":"猜测某个按钮不可点","workaround":"未验证猜测","verified":false},
+  {"category":"general","platform":"ios","trigger":"本次需求收藏按钮崩溃","workaround":"代码缺陷","verified":true,"isOneOffBug":true}
+],"usedIds":["K-01"],"invalidatedIds":["K-02"]} -->`);
+
+  assert.equal(extracted.learnings.length, 1);
+  assert.equal(extracted.learnings[0].category, 'popup');
+  assert.deepEqual(extracted.usedIds, ['K-01']);
+  assert.deepEqual(extracted.invalidatedIds, ['K-02']);
+});
+
+test('end-to-end knowledge capture, prompt injection, feedback invalidation, suggest/approve, and promote', async () => {
+  const tmp = makeTmpDir();
+  const pbFile = path.join(tmp, 'cloudmusic.json');
+  fs.writeFileSync(
+    pbFile,
+    JSON.stringify({
+      id: 'cloudmusic',
+      name: '云音乐 App',
+      platforms: ['ios', 'android'],
+      defaultTargets: { ios: 'com.netease.cloudmusic' },
+      prompt: '基础规则：优先用 schema 跳转页面。',
+    }),
+    'utf-8'
+  );
+
+  let runTurn = 0;
+  const mockExecCmd = async (cmd, args) => {
+    if (cmd === 'agent-cli' && args[0] === 'start') {
+      runTurn += 1;
+      if (runTurn === 1) {
+        return {
+          code: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            exitCode: 0,
+            threadId: 'th-k1',
+            threadLink: 't3://thread/k1',
+            reply:
+              '全部通过。\n<!-- T3_AUTOTEST_LEARNINGS {"learnings":[{"category":"popup","platform":"ios","trigger":"冷启动首页出现黑胶VIP促销全屏浮层","workaround":"查找 snapshot 中关闭图标或点击右上角跳过按钮关闭浮层","verified":true}],"usedIds":[],"invalidatedIds":[]} -->',
+          }),
+          stderr: '',
+        };
+      }
+      // Second run reports K-01 invalidated once
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          ok: true,
+          exitCode: 0,
+          threadId: 'th-k2',
+          threadLink: 't3://thread/k2',
+          reply:
+            '通过。\n<!-- T3_AUTOTEST_LEARNINGS {"learnings":[],"usedIds":[],"invalidatedIds":["K-01"]} -->',
+        }),
+        stderr: '',
+      };
+    }
+    if (cmd === 'agent-cli' && args[0] === 'send') {
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          ok: true,
+          exitCode: 0,
+          threadId: 'th-k1',
+          reply:
+            '按纠偏切到深链成功。\n<!-- T3_AUTOTEST_LEARNINGS {"learnings":[{"category":"navigation","platform":"ios","trigger":"从首页直接点搜索Tab容易被推荐流遮挡","workaround":"直接调用 orpheus://search 深链进入搜索页","verified":true}],"usedIds":["K-01"],"invalidatedIds":[]} -->',
+        }),
+        stderr: '',
+      };
+    }
+    // Simulate agent-cli distill fallback (non-zero -> deterministic distill)
+    return { code: 1, stdout: '', stderr: 'no ai in unit test' };
+  };
+
+  const run = createRunner(tmp, { execCmd: mockExecCmd });
+  assert.equal((await run(['playbooks', 'register', '--file', pbFile])).code, 0);
+
+  // 1. First run captures K-01 automatically
+  const r1 = await run(['run', '--cwd', tmp, '--platform', 'ios', '--playbook', 'cloudmusic', '--no-ai']);
+  assert.equal(r1.code, 0, r1.stderr);
+  const out1 = JSON.parse(r1.stdout);
+  assert.equal(out1.knowledge.scope, 'cloudmusic');
+  assert.equal(out1.knowledge.addedCount, 1);
+  assert.equal(out1.knowledge.activeTotal, 1);
+
+  // 2. Dry-run of next test automatically injects [K-01] into prompt
+  const dry = await run(['run', '--cwd', tmp, '--platform', 'ios', '--playbook', 'cloudmusic', '--dry-run']);
+  assert.equal(dry.code, 0);
+  const dryOut = JSON.parse(dry.stdout);
+  assert.equal(dryOut.knowledgeInjectedCount, 1);
+  assert.match(dryOut.prompt, /历史实操经验 \(cloudmusic\)/);
+  assert.match(dryOut.prompt, /\[K-01\]/);
+  assert.match(dryOut.prompt, /黑胶VIP促销全屏浮层/);
+
+  // 3. Follow-up in suggest mode records pending K-02 and increments K-01 hits
+  const fu = await run([
+    'follow-up',
+    '--cwd',
+    tmp,
+    '--thread',
+    'th-k1',
+    '--message',
+    '直接用 orpheus://search 深链打开搜索页',
+    '--playbook',
+    'cloudmusic',
+    '--platform',
+    'ios',
+    '--knowledge-mode',
+    'suggest',
+    '--no-ai',
+  ]);
+  assert.equal(fu.code, 0, fu.stderr);
+  const fuOut = JSON.parse(fu.stdout);
+  assert.equal(fuOut.knowledge.usedCount, 1);
+  assert.equal(fuOut.knowledge.pendingTotal, 1);
+
+  // 4. Approve K-02 and promote K-01 into static playbook
+  const app = await run(['knowledge', 'approve', '--playbook', 'cloudmusic', '--all']);
+  assert.equal(app.code, 0);
+  assert.deepEqual(JSON.parse(app.stdout).approvedIds, ['K-02']);
+
+  const prom = await run(['knowledge', 'promote', '--playbook', 'cloudmusic', '--id', 'K-01']);
+  assert.equal(prom.code, 0, prom.stderr);
+  const promOut = JSON.parse(prom.stdout);
+  assert.equal(promOut.playbookUpdated, true);
+  const showPb = JSON.parse((await run(['playbooks', 'show', 'cloudmusic'])).stdout);
+  assert.match(showPb.prompt, /沉淀操作经验（Promoted）/);
+  assert.match(showPb.prompt, /黑胶VIP促销全屏浮层/);
+
+  // 5. Two invalidation feedbacks auto-archive K-01
+  assert.equal((await run(['run', '--cwd', tmp, '--platform', 'ios', '--playbook', 'cloudmusic', '--no-ai'])).code, 0);
+  assert.equal((await run(['run', '--cwd', tmp, '--platform', 'ios', '--playbook', 'cloudmusic', '--no-ai'])).code, 0);
+  const listed = JSON.parse((await run(['knowledge', 'list', '--playbook', 'cloudmusic', '--json'])).stdout);
+  const k1 = listed.items.find((i) => i.id === 'K-01');
+  assert.equal(k1.status, 'archived');
+  assert.equal(k1.failCount, 2);
+});
+
+test('config read-form and write-form visualize, add, edit, promote, and delete learned knowledge table rows', async () => {
+  const tmp = makeTmpDir();
+  const pbFile = path.join(tmp, 'cloudmusic.json');
+  fs.writeFileSync(
+    pbFile,
+    JSON.stringify({
+      id: 'cloudmusic',
+      name: '云音乐 App',
+      prompt: '基础提示词',
+    }),
+    'utf-8'
+  );
+  const run = createRunner(tmp);
+  assert.equal((await run(['playbooks', 'register', '--file', pbFile])).code, 0);
+
+  // 1. Add a new knowledge entry via write-form __new__ row
+  const writeAdd = await run(['config', 'write-form', '--stdin'], {
+    stdinText: JSON.stringify({
+      defaultPlaybook: 'cloudmusic',
+      defaultPlatform: 'ios',
+      knowledgeMode: 'auto',
+      learnedKnowledge: {
+        __new__: {
+          platform: 'ios',
+          trigger: '进入发现页弹出年度歌单全屏活动页',
+          workaround: '点击右上角关闭按钮退出活动页再继续',
+          status: 'active',
+        },
+      },
+    }),
+  });
+  assert.equal(writeAdd.code, 0, writeAdd.stderr);
+  assert.equal(JSON.parse(writeAdd.stdout).knowledgeUpdates.added, 1);
+
+  // 2. read-form --schema exposes learnedKnowledge table with the newly created row
+  const read1 = await run(['config', 'read-form', '--schema']);
+  assert.equal(read1.code, 0);
+  const form1 = JSON.parse(read1.stdout);
+  const tableField = form1.params.find((p) => p.key === 'learnedKnowledge');
+  assert.ok(tableField && tableField.type === 'table');
+  assert.ok(tableField.rows.some((r) => r.id === 'cloudmusic::K-01'));
+  assert.equal(
+    form1.values.learnedKnowledge['cloudmusic::K-01'].trigger,
+    '进入发现页弹出年度歌单全屏活动页'
+  );
+
+  // 3. Edit + promote row via write-form
+  const writeProm = await run(['config', 'write-form', '--stdin'], {
+    stdinText: JSON.stringify({
+      defaultPlaybook: 'cloudmusic',
+      knowledgeMode: 'auto',
+      learnedKnowledge: {
+        'cloudmusic::K-01': {
+          platform: 'ios',
+          trigger: '进入发现页弹出年度歌单全屏活动页',
+          workaround: '先点击右上角跳过或关闭图标再执行用例',
+          status: 'promote',
+        },
+      },
+    }),
+  });
+  assert.equal(writeProm.code, 0, writeProm.stderr);
+  assert.equal(JSON.parse(writeProm.stdout).knowledgeUpdates.promoted, 1);
+
+  // 4. Delete row via write-form
+  const writeDel = await run(['config', 'write-form', '--stdin'], {
+    stdinText: JSON.stringify({
+      defaultPlaybook: 'cloudmusic',
+      knowledgeMode: 'auto',
+      learnedKnowledge: {
+        'cloudmusic::K-01': {
+          platform: 'ios',
+          trigger: '进入发现页弹出年度歌单全屏活动页',
+          workaround: '先点击右上角跳过或关闭图标再执行用例',
+          status: 'delete',
+        },
+      },
+    }),
+  });
+  assert.equal(writeDel.code, 0);
+  assert.equal(JSON.parse(writeDel.stdout).knowledgeUpdates.deleted, 1);
+
+  const read2 = JSON.parse((await run(['config', 'read-form', '--schema'])).stdout);
+  const tableField2 = read2.params.find((p) => p.key === 'learnedKnowledge');
+  assert.equal(tableField2.rows.some((r) => r.id === 'cloudmusic::K-01'), false);
 });

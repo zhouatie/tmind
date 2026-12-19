@@ -1,6 +1,7 @@
 import React from 'react';
 import {
   Add,
+  ArrowLeft,
   ArrowUpRight,
   Bolt,
   BookmarkAdd,
@@ -10,6 +11,7 @@ import {
   Check,
   CheckListNotes,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   ChevronUp,
   Clipboard,
@@ -59,6 +61,7 @@ import {
 
 const ICON_MAP: Record<string, IconComponent> = {
   add: Add,
+  'arrow-left': ArrowLeft,
   bolt: Bolt,
   'bookmark-add': BookmarkAdd,
   box: Box,
@@ -67,6 +70,7 @@ const ICON_MAP: Record<string, IconComponent> = {
   check: Check,
   checklist: CheckListNotes,
   'chevron-down': ChevronDown,
+  'chevron-left': ChevronLeft,
   'chevron-right': ChevronRight,
   'chevron-up': ChevronUp,
   code: Code,

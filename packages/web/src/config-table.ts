@@ -3,8 +3,90 @@ import type {
   ToolConfigTableRowMeta,
   ToolParamField,
   ToolParamOption,
+  ToolParamOptionBadgeTone,
   ToolParamVisibilityCondition,
 } from './types';
+
+export interface ClassifiedListTableColumns {
+  primaryColumn: ToolConfigTableColumn | null;
+  secondaryColumns: ToolConfigTableColumn[];
+  textColumns: ToolConfigTableColumn[];
+  metaColumns: ToolConfigTableColumn[];
+}
+
+export function classifyListTableColumns(
+  columns: ToolConfigTableColumn[]
+): ClassifiedListTableColumns {
+  const textColumns: ToolConfigTableColumn[] = [];
+  const metaColumns: ToolConfigTableColumn[] = [];
+
+  for (const col of columns) {
+    const isTextLike = col.type === 'text' || col.type === 'textarea';
+    if (isTextLike && col.role !== 'meta') {
+      textColumns.push(col);
+    } else {
+      metaColumns.push(col);
+    }
+  }
+
+  const primaryColumn =
+    textColumns.find((col) => col.role === 'primary') ?? textColumns[0] ?? null;
+  const secondaryColumns = primaryColumn
+    ? textColumns.filter((col) => col.key !== primaryColumn.key)
+    : [];
+
+  return {
+    primaryColumn,
+    secondaryColumns,
+    textColumns,
+    metaColumns,
+  };
+}
+
+export function hasListRowTextContent(
+  columns: ToolConfigTableColumn[],
+  rowValue: Record<string, unknown>
+): boolean {
+  for (const col of columns) {
+    if (col.type !== 'text' && col.type !== 'textarea') continue;
+    const raw = rowValue[col.key];
+    if (typeof raw === 'string' && raw.trim().length > 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+const TONE_PRIORITY: Record<ToolParamOptionBadgeTone, number> = {
+  neutral: 0,
+  success: 1,
+  accent: 2,
+  warning: 3,
+  danger: 4,
+};
+
+export function resolveListRowTone(
+  metaColumns: ToolConfigTableColumn[],
+  rowMeta: ToolConfigTableRowMeta,
+  rowValue: Record<string, unknown>
+): ToolParamOptionBadgeTone | null {
+  let best: ToolParamOptionBadgeTone | null = null;
+  let bestScore = 0;
+
+  for (const col of metaColumns) {
+    if (col.type !== 'select') continue;
+    const opts = resolveTableCellOptions(col, rowMeta, rowValue);
+    const val = String(rowValue[col.key] ?? '');
+    const selected = opts.find((o) => o.value === val);
+    const tone = selected?.badgeTone;
+    if (tone && TONE_PRIORITY[tone] > bestScore) {
+      best = tone;
+      bestScore = TONE_PRIORITY[tone];
+    }
+  }
+
+  return best;
+}
 
 type TableValueMap = Record<string, Record<string, unknown>>;
 

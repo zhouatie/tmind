@@ -9,12 +9,16 @@ import {
 } from '../param-visibility';
 import {
   applyTableCellChange,
+  classifyListTableColumns,
+  hasListRowTextContent,
   isTableCellEditable,
   resolveInheritedCellDisplay,
+  resolveListRowTone,
   resolveTableCellOptions,
 } from '../config-table';
 import type {
   InstalledTool,
+  ToolConfigTableColumn,
   ToolConfigTableRowMeta,
   ToolParamField,
   ToolParamOption,
@@ -25,6 +29,8 @@ import { Icon } from './Icon';
 export interface ToolConfigFormProps {
   tool: InstalledTool;
   embedded?: boolean;
+  heading?: string;
+  externalError?: string | null;
   onCancel?: () => void;
   onSaved?: () => Promise<void> | void;
   onSavingChange?: (saving: boolean) => void;
@@ -125,6 +131,8 @@ const TreeCheckbox: React.FC<{
 export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
   tool,
   embedded = false,
+  heading,
+  externalError,
   onCancel,
   onSaved,
   onSavingChange,
@@ -142,6 +150,7 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
   const [savedNotice, setSavedNotice] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
   const [pickingKey, setPickingKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -156,6 +165,7 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
     setValues(buildInitialParamValues(initialStatic));
     setOptionsByKey({});
     setAdvancedOpen(false);
+    setExpandedRows({});
     setSavedNotice(false);
     setLoading(true);
     setError(null);
@@ -284,6 +294,20 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
       await api.saveToolConfig(tool.manifest.id, submitted);
       await onSaved?.();
       if (embedded) {
+        try {
+          const refreshed = await api.getToolConfig(tool.manifest.id);
+          const effectiveFields =
+            Array.isArray(refreshed.params) && refreshed.params.length > 0
+              ? refreshed.params
+              : staticFields;
+          setFields(effectiveFields);
+          onSchemaChange?.(effectiveFields);
+          setOptionsByKey(refreshed.optionsByKey || {});
+          setValues(buildInitialParamValues(effectiveFields, refreshed.values));
+          setExpandedRows({});
+        } catch {
+          // ignore best-effort post-save refresh error
+        }
         setSaving(false);
         setSavedNotice(true);
       } else {
@@ -520,9 +544,433 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
     );
   };
 
+  const clearTableRowTextFields = (
+    field: ToolParamField,
+    rowMeta: ToolConfigTableRowMeta
+  ) => {
+    setSavedNotice(false);
+    const columns = field.columns || [];
+    setValues((prev) => {
+      const prevTable =
+        prev[field.key] && typeof prev[field.key] === 'object' && !Array.isArray(prev[field.key])
+          ? (prev[field.key] as TableValueMap)
+          : {};
+      const currentRow =
+        prevTable[rowMeta.id] && typeof prevTable[rowMeta.id] === 'object'
+          ? prevTable[rowMeta.id]
+          : {};
+      const nextRow: Record<string, unknown> = { ...currentRow };
+      for (const col of columns) {
+        if (col.type === 'text' || col.type === 'textarea') {
+          nextRow[col.key] = '';
+        }
+      }
+      return {
+        ...prev,
+        [field.key]: {
+          ...prevTable,
+          [rowMeta.id]: nextRow,
+        },
+      };
+    });
+  };
+
+  const renderListTableField = (field: ToolParamField) => {
+    const columns = field.columns || [];
+    const rows = field.rows || [];
+    const tableVal =
+      values[field.key] && typeof values[field.key] === 'object' && !Array.isArray(values[field.key])
+        ? (values[field.key] as TableValueMap)
+        : {};
+
+    const { primaryColumn, secondaryColumns, textColumns, metaColumns } =
+      classifyListTableColumns(columns);
+
+    const itemRows = rows.filter((r) => r.kind !== 'create');
+    const createRows = rows.filter((r) => r.kind === 'create');
+
+    const hasGroups = itemRows.some((r) => Boolean(r.group));
+    const groupedRows: Array<{ group: string; items: ToolConfigTableRowMeta[] }> = [];
+    if (hasGroups) {
+      const byGroup = new Map<string, ToolConfigTableRowMeta[]>();
+      for (const r of itemRows) {
+        const g = r.group || '其他';
+        if (!byGroup.has(g)) {
+          const bucket: ToolConfigTableRowMeta[] = [];
+          byGroup.set(g, bucket);
+          groupedRows.push({ group: g, items: bucket });
+        }
+        byGroup.get(g)!.push(r);
+      }
+    } else if (itemRows.length > 0) {
+      groupedRows.push({ group: '', items: itemRows });
+    }
+
+    const toggleExpanded = (expandKey: string) => {
+      setExpandedRows((prev) => ({
+        ...prev,
+        [expandKey]: !prev[expandKey],
+      }));
+    };
+
+    const renderMetaControl = (
+      col: ToolConfigTableColumn,
+      rowMeta: ToolConfigTableRowMeta,
+      rowVal: Record<string, unknown>
+    ) => {
+      const locked = rowMeta.lockedColumns?.[col.key];
+      const editable = isTableCellEditable(col, rowVal);
+
+      if (!editable) {
+        const inheritedText = resolveInheritedCellDisplay(col, rowMeta, rowVal, fields, values);
+        return (
+          <span key={col.key} className="config-list-meta-readonly" title={inheritedText}>
+            {inheritedText}
+          </span>
+        );
+      }
+
+      if (locked !== undefined && locked !== false) {
+        const lockedText =
+          typeof locked === 'string' && locked.trim() ? locked : String(rowVal[col.key] ?? '');
+        return (
+          <span key={col.key} className="config-list-meta-readonly">
+            {lockedText}
+          </span>
+        );
+      }
+
+      if (col.type === 'readonly') {
+        return (
+          <span key={col.key} className="config-list-meta-readonly">
+            {String(rowVal[col.key] ?? '')}
+          </span>
+        );
+      }
+
+      if (col.type === 'select') {
+        const opts = resolveTableCellOptions(col, rowMeta, rowVal);
+        return (
+          <div
+            key={col.key}
+            className="config-list-editor-select"
+            style={col.width ? { width: col.width } : undefined}
+          >
+            <Dropdown
+              value={String(rowVal[col.key] ?? '')}
+              options={opts}
+              onChange={(val) => setTableCell(field, rowMeta, col.key, val)}
+              placeholder={col.placeholder || col.label}
+              ariaLabel={`${rowMeta.label} ${col.label}`}
+              variant="compact"
+              disabled={loading || saving}
+            />
+          </div>
+        );
+      }
+
+      if (col.type === 'boolean') {
+        return (
+          <label key={col.key} className="config-list-editor-toggle">
+            <span>{col.label}</span>
+            <span className="toggle-control">
+              <input
+                type="checkbox"
+                className="toggle-input"
+                checked={Boolean(rowVal[col.key])}
+                disabled={loading || saving}
+                aria-label={`${rowMeta.label} ${col.label}`}
+                onChange={(e) => setTableCell(field, rowMeta, col.key, e.target.checked)}
+              />
+              <span className="toggle-track" aria-hidden="true" />
+            </span>
+          </label>
+        );
+      }
+
+      return (
+        <input
+          key={col.key}
+          type="text"
+          className="text-input config-list-input"
+          style={col.width ? { width: col.width } : undefined}
+          value={String(rowVal[col.key] ?? '')}
+          placeholder={col.placeholder || col.label}
+          aria-label={`${rowMeta.label} ${col.label}`}
+          disabled={loading || saving}
+          onChange={(e) => setTableCell(field, rowMeta, col.key, e.target.value)}
+        />
+      );
+    };
+
+    const renderExpandedEditor = (
+      rowMeta: ToolConfigTableRowMeta,
+      rowVal: Record<string, unknown>,
+      expandKey: string,
+      isCreate: boolean
+    ) => {
+      const cleanCreateLabel = rowMeta.label.replace(/^\+\s*/, '');
+      return (
+        <div key={rowMeta.id} className="config-list-editor">
+          <div className="config-list-editor-head">
+            <div className="config-list-editor-lead" title={rowMeta.meta || rowMeta.label}>
+              {rowMeta.code ? (
+                <span className="config-list-code">{rowMeta.code}</span>
+              ) : (
+                <span className="config-list-editor-title">
+                  {isCreate ? cleanCreateLabel : rowMeta.label}
+                </span>
+              )}
+              {rowMeta.badge && <span className="config-list-badge">{rowMeta.badge}</span>}
+            </div>
+
+            <div className="config-list-editor-controls">
+              {metaColumns.map((col) => renderMetaControl(col, rowMeta, rowVal))}
+              <button
+                type="button"
+                className="config-list-collapse-btn"
+                onClick={() => {
+                  if (isCreate) {
+                    clearTableRowTextFields(field, rowMeta);
+                  }
+                  toggleExpanded(expandKey);
+                }}
+              >
+                {isCreate ? '取消' : '收起'}
+              </button>
+            </div>
+          </div>
+
+          <div className="config-list-editor-fields">
+            {textColumns.map((col) => {
+              const editable = isTableCellEditable(col, rowVal);
+              const locked = rowMeta.lockedColumns?.[col.key];
+              const isDisabled = loading || saving || !editable || (locked !== undefined && locked !== false);
+              const val = String(rowVal[col.key] ?? '');
+              const inputId = `cfg-list-${field.key}-${rowMeta.id}-${col.key}`;
+
+              return (
+                <div key={col.key} className="config-list-field">
+                  <label className="config-list-field-label" htmlFor={inputId}>
+                    {col.label}
+                  </label>
+                  {col.type === 'textarea' ? (
+                    <textarea
+                      id={inputId}
+                      className="text-input config-list-textarea"
+                      rows={Math.min(5, Math.max(2, Math.ceil(val.length / 64)))}
+                      value={val}
+                      placeholder={col.placeholder || ''}
+                      disabled={isDisabled}
+                      onChange={(e) => setTableCell(field, rowMeta, col.key, e.target.value)}
+                    />
+                  ) : (
+                    <input
+                      id={inputId}
+                      type="text"
+                      className="text-input config-list-input"
+                      value={val}
+                      placeholder={col.placeholder || ''}
+                      disabled={isDisabled}
+                      onChange={(e) => setTableCell(field, rowMeta, col.key, e.target.value)}
+                    />
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      );
+    };
+
+    const renderItemRow = (rowMeta: ToolConfigTableRowMeta) => {
+      const rowVal =
+        tableVal[rowMeta.id] && typeof tableVal[rowMeta.id] === 'object'
+          ? tableVal[rowMeta.id]
+          : {};
+      const expandKey = `${field.key}:${rowMeta.id}`;
+      const isExpanded = Boolean(expandedRows[expandKey]);
+
+      if (isExpanded) {
+        return renderExpandedEditor(rowMeta, rowVal, expandKey, false);
+      }
+
+      const primaryText = primaryColumn
+        ? String(rowVal[primaryColumn.key] ?? '').trim()
+        : rowMeta.label;
+      const secondaryText = secondaryColumns
+        .map((col) => String(rowVal[col.key] ?? '').trim())
+        .filter(Boolean)
+        .join(' · ');
+      const rowTone = resolveListRowTone(metaColumns, rowMeta, rowVal);
+
+      return (
+        <div
+          key={rowMeta.id}
+          role="button"
+          tabIndex={0}
+          className={`config-list-item${rowTone ? ` is-tone-${rowTone}` : ''}`}
+          title={rowMeta.meta || primaryText || rowMeta.label}
+          onClick={() => toggleExpanded(expandKey)}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              toggleExpanded(expandKey);
+            }
+          }}
+        >
+          <div className="config-list-item-top">
+            {rowMeta.code && <span className="config-list-code">{rowMeta.code}</span>}
+            <span className="config-list-primary">
+              {primaryText || primaryColumn?.placeholder || rowMeta.label}
+            </span>
+            <div className="config-list-meta-group">
+              {metaColumns.map((col) => {
+                if (col.type === 'select') {
+                  const opts = resolveTableCellOptions(col, rowMeta, rowVal);
+                  const currentVal = String(rowVal[col.key] ?? '');
+                  const selected = opts.find((o) => o.value === currentVal);
+                  const display = selected?.label || currentVal;
+                  if (!display) return null;
+                  const tone = selected?.badgeTone;
+                  return (
+                    <span
+                      key={col.key}
+                      className={`config-list-meta-token${tone ? ` is-${tone}` : ''}`}
+                    >
+                      {tone && tone !== 'neutral' && (
+                        <span className={`config-list-dot is-${tone}`} aria-hidden="true" />
+                      )}
+                      <span>{display}</span>
+                    </span>
+                  );
+                }
+                if (col.type === 'boolean') {
+                  return rowVal[col.key] ? (
+                    <span key={col.key} className="config-list-meta-token">
+                      {col.label}
+                    </span>
+                  ) : null;
+                }
+                const txt = String(rowVal[col.key] ?? '').trim();
+                return txt ? (
+                  <span key={col.key} className="config-list-meta-token">
+                    {txt}
+                  </span>
+                ) : null;
+              })}
+              <span className="config-list-edit-hint" aria-hidden="true">
+                <Icon name="edit" color="#6A6A6A" />
+              </span>
+            </div>
+          </div>
+
+          {(secondaryText || rowMeta.badge) && (
+            <div className={`config-list-item-sub${rowMeta.code ? ' has-code-indent' : ''}`}>
+              <span className="config-list-secondary">{secondaryText}</span>
+              {rowMeta.badge && <span className="config-list-badge">{rowMeta.badge}</span>}
+            </div>
+          )}
+        </div>
+      );
+    };
+
+    const renderCreateRow = (rowMeta: ToolConfigTableRowMeta) => {
+      const rowVal =
+        tableVal[rowMeta.id] && typeof tableVal[rowMeta.id] === 'object'
+          ? tableVal[rowMeta.id]
+          : {};
+      const expandKey = `${field.key}:${rowMeta.id}`;
+      const isExpanded = Boolean(expandedRows[expandKey]);
+
+      if (isExpanded) {
+        return renderExpandedEditor(rowMeta, rowVal, expandKey, true);
+      }
+
+      const hasDraft = hasListRowTextContent(columns, rowVal);
+      const cleanLabel = rowMeta.label.replace(/^\+\s*/, '');
+
+      return (
+        <button
+          key={rowMeta.id}
+          type="button"
+          className="config-list-add-btn"
+          disabled={loading || saving}
+          title={rowMeta.meta || cleanLabel}
+          onClick={() => toggleExpanded(expandKey)}
+        >
+          <span className="config-list-add-lead">
+            <Icon name="add" color="currentColor" />
+            <span>{cleanLabel}</span>
+            {hasDraft && <span className="config-list-draft-pill">待保存</span>}
+          </span>
+          {rowMeta.badge && <span className="config-list-add-meta">{rowMeta.badge}</span>}
+        </button>
+      );
+    };
+
+    return (
+      <section key={field.key} className="config-table-section">
+        <div className="config-table-title-row">
+          <span className="config-table-title">{field.label}</span>
+          {(field.summary || itemRows.length > 0) && (
+            <span className="config-table-group-count">
+              {field.summary || `${itemRows.length} 条`}
+            </span>
+          )}
+        </div>
+
+        <div className="config-list">
+          {groupedRows.map(({ group, items }) => {
+            if (!group) {
+              return (
+                <div key="__ungrouped__" className="config-list-group">
+                  {items.map(renderItemRow)}
+                </div>
+              );
+            }
+            const groupKey = `${field.key}:${group}`;
+            const isCollapsed = Boolean(collapsedGroups[groupKey]);
+            return (
+              <div key={groupKey} className="config-list-group">
+                <button
+                  type="button"
+                  className="config-table-group-header"
+                  aria-expanded={!isCollapsed}
+                  onClick={() =>
+                    setCollapsedGroups((prev) => ({
+                      ...prev,
+                      [groupKey]: !prev[groupKey],
+                    }))
+                  }
+                >
+                  <span className="config-table-group-lead">
+                    <Icon name={isCollapsed ? 'chevron-right' : 'chevron-down'} color="#6A6A6A" />
+                    <span className="config-table-group-title">{group}</span>
+                  </span>
+                  <span className="config-table-group-count">{items.length}</span>
+                </button>
+                {!isCollapsed && items.map(renderItemRow)}
+              </div>
+            );
+          })}
+
+          {createRows.length > 0 && (
+            <div className="config-list-create-wrap">
+              {createRows.map(renderCreateRow)}
+            </div>
+          )}
+        </div>
+      </section>
+    );
+  };
+
   const renderTableField = (field: ToolParamField) => {
     if (field.treeCheckColumn) {
       return renderTreeTableField(field);
+    }
+    if (field.layout === 'list') {
+      return renderListTableField(field);
     }
     const columns = field.columns || [];
     const rows = field.rows || [];
@@ -668,47 +1116,52 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
 
     return (
       <section key={field.key} className="config-table-section">
-        <div className="config-table-title">{field.label}</div>
+        <div className="config-table-title-row">
+          <span className="config-table-title">{field.label}</span>
+          {field.summary && <span className="config-table-group-count">{field.summary}</span>}
+        </div>
         <div className="config-table">
-          <div className="config-table-head" style={{ gridTemplateColumns }}>
-            <div className="config-table-th">名称</div>
-            {columns.map((col) => (
-              <div key={col.key} className="config-table-th">
-                {col.label}
-              </div>
-            ))}
-          </div>
-
-          <div className="config-table-body">
-            {groupedRows.map(({ group, items }) => {
-              if (!group) {
-                return items.map(renderRow);
-              }
-              const groupKey = `${field.key}:${group}`;
-              const isCollapsed = Boolean(collapsedGroups[groupKey]);
-              return (
-                <div key={groupKey} className="config-table-group">
-                  <button
-                    type="button"
-                    className="config-table-group-header"
-                    aria-expanded={!isCollapsed}
-                    onClick={() =>
-                      setCollapsedGroups((prev) => ({
-                        ...prev,
-                        [groupKey]: !prev[groupKey],
-                      }))
-                    }
-                  >
-                    <span className="config-table-group-lead">
-                      <Icon name={isCollapsed ? 'chevron-right' : 'chevron-down'} color="#6A6A6A" />
-                      <span className="config-table-group-title">{group}</span>
-                    </span>
-                    <span className="config-table-group-count">{items.length}</span>
-                  </button>
-                  {!isCollapsed && items.map(renderRow)}
+          <div className="config-table-inner">
+            <div className="config-table-head" style={{ gridTemplateColumns }}>
+              <div className="config-table-th">名称</div>
+              {columns.map((col) => (
+                <div key={col.key} className="config-table-th">
+                  {col.label}
                 </div>
-              );
-            })}
+              ))}
+            </div>
+
+            <div className="config-table-body">
+              {groupedRows.map(({ group, items }) => {
+                if (!group) {
+                  return items.map(renderRow);
+                }
+                const groupKey = `${field.key}:${group}`;
+                const isCollapsed = Boolean(collapsedGroups[groupKey]);
+                return (
+                  <div key={groupKey} className="config-table-group">
+                    <button
+                      type="button"
+                      className="config-table-group-header"
+                      aria-expanded={!isCollapsed}
+                      onClick={() =>
+                        setCollapsedGroups((prev) => ({
+                          ...prev,
+                          [groupKey]: !prev[groupKey],
+                        }))
+                      }
+                    >
+                      <span className="config-table-group-lead">
+                        <Icon name={isCollapsed ? 'chevron-right' : 'chevron-down'} color="#6A6A6A" />
+                        <span className="config-table-group-title">{group}</span>
+                      </span>
+                      <span className="config-table-group-count">{items.length}</span>
+                    </button>
+                    {!isCollapsed && items.map(renderRow)}
+                  </div>
+                );
+              })}
+            </div>
           </div>
         </div>
       </section>
@@ -806,60 +1259,82 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
     );
   };
 
+  const formBody = (
+    <>
+      {embedded && heading && (
+        <div className="settings-content-header">
+          <h1 className="settings-content-title">{heading}</h1>
+        </div>
+      )}
+      {externalError && <p className="error-text">{externalError}</p>}
+      {loading && fields.length === 0 ? (
+        <div className="settings-loading">加载中…</div>
+      ) : (
+        <>
+          <div className="form-stack">
+            {primaryFields.map((field) => renderField(field))}
+          </div>
+
+          {advancedFields.length > 0 && (
+            <div className="modal-disclosure-bar">
+              <button
+                type="button"
+                className={`disclosure-btn ${advancedOpen ? 'is-open' : ''}`}
+                aria-expanded={advancedOpen}
+                onClick={() => setAdvancedOpen((prev) => !prev)}
+              >
+                <span className={`disclosure-chevron ${advancedOpen ? 'is-open' : ''}`}>
+                  <Icon name="chevron-right" />
+                </span>
+                <span>高级选项</span>
+                {!advancedOpen && modifiedAdvancedCount > 0 && (
+                  <span className="disclosure-dot" aria-hidden="true" />
+                )}
+              </button>
+            </div>
+          )}
+
+          {advancedOpen && advancedFields.length > 0 && (
+            <div className="form-stack modal-advanced-stack">
+              {advancedFields.map((field) => renderField(field))}
+            </div>
+          )}
+        </>
+      )}
+
+      {error && <p className="error-text">{error}</p>}
+    </>
+  );
+
   return (
     <form
       onSubmit={handleSubmit}
       className={embedded ? 'settings-form' : undefined}
     >
       <div className={embedded ? 'settings-form-scroll' : undefined}>
-        {loading && fields.length === 0 ? (
-          <div className="settings-loading">加载中…</div>
-        ) : (
-          <>
-            <div className="form-stack">
-              {primaryFields.map((field) => renderField(field))}
-            </div>
-
-            {advancedFields.length > 0 && (
-              <div className="modal-disclosure-bar">
-                <button
-                  type="button"
-                  className={`disclosure-btn ${advancedOpen ? 'is-open' : ''}`}
-                  aria-expanded={advancedOpen}
-                  onClick={() => setAdvancedOpen((prev) => !prev)}
-                >
-                  <span className={`disclosure-chevron ${advancedOpen ? 'is-open' : ''}`}>
-                    <Icon name="chevron-right" />
-                  </span>
-                  <span>高级选项</span>
-                  {!advancedOpen && modifiedAdvancedCount > 0 && (
-                    <span className="disclosure-dot" aria-hidden="true" />
-                  )}
-                </button>
-              </div>
-            )}
-
-            {advancedOpen && advancedFields.length > 0 && (
-              <div className="form-stack modal-advanced-stack">
-                {advancedFields.map((field) => renderField(field))}
-              </div>
-            )}
-          </>
-        )}
-
-        {error && <p className="error-text">{error}</p>}
+        {embedded ? <div className="settings-page-container">{formBody}</div> : formBody}
       </div>
 
       <div className={embedded ? 'settings-form-footer' : 'modal-footer'}>
-        {embedded && savedNotice && <span className="settings-saved-notice">已保存</span>}
-        {!embedded && onCancel && (
-          <button type="button" className="icon-btn" onClick={onCancel} disabled={saving}>
-            取消
-          </button>
+        {embedded ? (
+          <div className="settings-page-footer-inner">
+            {savedNotice && <span className="settings-saved-notice">已保存</span>}
+            <button type="submit" className="primary-btn" disabled={loading || saving}>
+              {saving ? '保存中…' : '保存'}
+            </button>
+          </div>
+        ) : (
+          <>
+            {onCancel && (
+              <button type="button" className="icon-btn" onClick={onCancel} disabled={saving}>
+                取消
+              </button>
+            )}
+            <button type="submit" className="primary-btn" disabled={loading || saving}>
+              {saving ? '保存中…' : '保存'}
+            </button>
+          </>
         )}
-        <button type="submit" className="primary-btn" disabled={loading || saving}>
-          {saving ? '保存中…' : '保存'}
-        </button>
       </div>
     </form>
   );

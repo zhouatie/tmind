@@ -159,13 +159,79 @@ export function parseIosPhysicalDevicesOutput(rawOutput) {
   return out;
 }
 
-function mergeHostDevices(host, { simctlRaw = '', xctraceRaw = '', adbRaw = '', avdRaw = '' }) {
+export function parseExternalDeviceClaimsJson(rawOutput) {
+  const claimsByDeviceId = new Map();
+  if (typeof rawOutput !== 'string' || !rawOutput.trim()) {
+    return claimsByDeviceId;
+  }
+  const trimmed = rawOutput.trim();
+  const start = trimmed.indexOf('{');
+  const end = trimmed.lastIndexOf('}');
+  if (start < 0 || end <= start) return claimsByDeviceId;
+
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed.slice(start, end + 1));
+  } catch {
+    return claimsByDeviceId;
+  }
+
+  const data = parsed?.data && typeof parsed.data === 'object' ? parsed.data : parsed;
+  const claims = Array.isArray(data?.claims) ? data.claims : [];
+  for (const claim of claims) {
+    if (!claim || typeof claim !== 'object') continue;
+    if (claim.classification && claim.classification !== 'live') continue;
+    const deviceId = String(claim.device?.id || '').trim();
+    if (!deviceId) continue;
+    const session = String(claim.owner?.session || '').trim();
+    const workspace = String(claim.owner?.workspace || '').trim();
+    const wsName = workspace ? workspace.split('/').filter(Boolean).pop() || '' : '';
+    const ownerLabel = session
+      ? `外部会话 ${session}${wsName ? ` (${wsName})` : ''}`
+      : '外部会话占用';
+    claimsByDeviceId.set(deviceId, {
+      session,
+      workspace,
+      pid: claim.owner?.pid || null,
+      ownerLabel,
+    });
+  }
+
+  const devices = Array.isArray(data?.devices) ? data.devices : [];
+  for (const dev of devices) {
+    if (!dev || typeof dev !== 'object') continue;
+    if (dev.acquirable !== false) continue;
+    const deviceId = String(dev.device?.id || '').trim();
+    if (!deviceId || claimsByDeviceId.has(deviceId)) continue;
+    const session = String(dev.owner?.session || '').trim();
+    const workspace = String(dev.owner?.workspace || '').trim();
+    const wsName = workspace ? workspace.split('/').filter(Boolean).pop() || '' : '';
+    const ownerLabel = session
+      ? `外部会话 ${session}${wsName ? ` (${wsName})` : ''}`
+      : dev.blockedBy || '外部会话占用';
+    claimsByDeviceId.set(deviceId, {
+      session,
+      workspace,
+      pid: dev.owner?.pid || null,
+      ownerLabel,
+    });
+  }
+
+  return claimsByDeviceId;
+}
+
+function mergeHostDevices(
+  host,
+  { simctlRaw = '', xctraceRaw = '', adbRaw = '', avdRaw = '', claimsRaw = '' }
+) {
   const list = [];
   const seenIds = new Set();
+  const externalClaims = parseExternalDeviceClaimsJson(claimsRaw);
 
   const pushDev = (dev) => {
     if (!dev || !dev.deviceId || seenIds.has(dev.deviceId)) return;
     seenIds.add(dev.deviceId);
+    const ext = externalClaims.get(dev.deviceId) || null;
     list.push({
       ...dev,
       key: makeDeviceKey(host.id, dev.deviceId),
@@ -174,6 +240,13 @@ function mergeHostDevices(host, { simctlRaw = '', xctraceRaw = '', adbRaw = '', 
       hostLabel: host.label || host.id,
       hostKind: host.kind || 'local',
       sshTarget: host.sshTarget || '',
+      ...(ext
+        ? {
+            externalBusy: true,
+            externalSession: ext.session,
+            externalOwnerLabel: ext.ownerLabel,
+          }
+        : {}),
     });
   };
 
@@ -196,7 +269,7 @@ function mergeHostDevices(host, { simctlRaw = '', xctraceRaw = '', adbRaw = '', 
 }
 
 const EXTRA_PATH_PREFIX =
-  'export PATH="$HOME/Library/Android/sdk/platform-tools:$HOME/Library/Android/sdk/emulator:$HOME/Android/Sdk/platform-tools:$HOME/Android/Sdk/emulator:/opt/homebrew/bin:/usr/local/bin:$PATH"';
+  'export PATH="$HOME/.local/bin:$HOME/Library/Android/sdk/platform-tools:$HOME/Library/Android/sdk/emulator:$HOME/Android/Sdk/platform-tools:$HOME/Android/Sdk/emulator:/opt/homebrew/bin:/usr/local/bin:$PATH"';
 
 const REMOTE_SCAN_SCRIPT = [
   EXTRA_PATH_PREFIX,
@@ -208,29 +281,38 @@ const REMOTE_SCAN_SCRIPT = [
   '(adb devices -l 2>/dev/null || true)',
   'printf "\\n___AVD___\\n"',
   '(emulator -list-avds 2>/dev/null || true)',
+  'printf "\\n___CLAIMS___\\n"',
+  '((raven device device status --json 2>/dev/null || agent-device device status --json 2>/dev/null) || true)',
   'printf "\\n___END___\\n"',
 ].join('; ');
 
 export function parseBatchedScanOutput(rawOutput) {
   const text = String(rawOutput || '');
-  const extract = (startMarker, endMarker) => {
+  const extract = (startMarker, endMarkers) => {
     const startIdx = text.indexOf(startMarker);
     if (startIdx < 0) return '';
     const from = startIdx + startMarker.length;
-    const endIdx = endMarker ? text.indexOf(endMarker, from) : text.length;
-    return (endIdx >= 0 ? text.slice(from, endIdx) : text.slice(from)).trim();
+    const markers = Array.isArray(endMarkers) ? endMarkers : endMarkers ? [endMarkers] : [];
+    let endIdx = text.length;
+    for (const marker of markers) {
+      const idx = text.indexOf(marker, from);
+      if (idx >= 0 && idx < endIdx) endIdx = idx;
+    }
+    return text.slice(from, endIdx).trim();
   };
   return {
     simctlRaw: extract('___SIMCTL___', '___XCTRACE___'),
     xctraceRaw: extract('___XCTRACE___', '___ADB___'),
     adbRaw: extract('___ADB___', '___AVD___'),
-    avdRaw: extract('___AVD___', '___END___'),
+    avdRaw: extract('___AVD___', ['___CLAIMS___', '___END___']),
+    claimsRaw: extract('___CLAIMS___', '___END___'),
   };
 }
 
 function buildLocalEnvWithSdk(baseEnv = process.env) {
   const home = baseEnv.HOME || process.env.HOME || '';
   const extras = [
+    home ? `${home}/.local/bin` : '',
     home ? `${home}/Library/Android/sdk/platform-tools` : '',
     home ? `${home}/Library/Android/sdk/emulator` : '',
     home ? `${home}/Android/Sdk/platform-tools` : '',
@@ -252,6 +334,7 @@ async function discoverLocalHost(host, { platform = 'auto', execCmd }) {
   let xctraceRaw = '';
   let adbRaw = '';
   let avdRaw = '';
+  let claimsRaw = '';
 
   const tasks = [];
   if (norm === 'auto' || norm === 'ios') {
@@ -295,11 +378,31 @@ async function discoverLocalHost(host, { platform = 'auto', execCmd }) {
         .catch(() => {})
     );
   }
+  tasks.push(
+    execCmd('raven', ['device', 'device', 'status', '--json'], {
+      env: localEnv,
+      timeoutMs: 4000,
+    })
+      .then(async (r) => {
+        if (r.code === 0 && r.stdout.trim()) {
+          claimsRaw = r.stdout;
+          return;
+        }
+        const fallback = await execCmd('agent-device', ['device', 'status', '--json'], {
+          env: localEnv,
+          timeoutMs: 4000,
+        });
+        if (fallback.code === 0 && fallback.stdout.trim()) {
+          claimsRaw = fallback.stdout;
+        }
+      })
+      .catch(() => {})
+  );
   await Promise.all(tasks);
 
   return {
     host: { ...host, status: 'ready' },
-    devices: mergeHostDevices(host, { simctlRaw, xctraceRaw, adbRaw, avdRaw }),
+    devices: mergeHostDevices(host, { simctlRaw, xctraceRaw, adbRaw, avdRaw, claimsRaw }),
   };
 }
 

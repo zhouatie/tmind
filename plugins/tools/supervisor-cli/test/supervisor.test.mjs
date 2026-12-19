@@ -24,6 +24,15 @@ import {
   readSupervisorConfigForm,
   writeSupervisorConfigForm,
 } from '../src/config.mjs';
+import {
+  applyRunbookConfigTableEdits,
+  buildRunbookConfigTable,
+  formatRunbookForPrompt,
+  loadSupervisorRunbook,
+  persistSupervisorLearnings,
+  pruneRunbookEntries,
+  recordRunbookEntry,
+} from '../src/runbook.mjs';
 
 test('isDangerousShellCommand blocks destructive commands and allows lightweight repairs', () => {
   assert.ok(isDangerousShellCommand('rm -rf /'));
@@ -593,7 +602,8 @@ test('supervisor-cli global config form round-trips and evaluates global auto-ap
     const initial = readSupervisorConfigForm(cfgPath, true);
     assert.equal(initial.values.systemPrompt, '');
     assert.equal(initial.values.autoApproveTools, false);
-    assert.ok(Array.isArray(initial.params) && initial.params.length === 3);
+    assert.equal(initial.values.enableRunbook, true);
+    assert.ok(Array.isArray(initial.params) && initial.params.length === 4);
 
     writeSupervisorConfigForm(
       {
@@ -697,4 +707,124 @@ test('buildDecisionPrompt renders pending supervisor handoff instructions and to
   assert.match(followUpPrompt, /先提交代码，再调用 febase-pretest-deploy 部署到 131 环境/);
   assert.match(followUpPrompt, /可调用的已安装插件/);
   assert.match(followUpPrompt, /id=febase-pretest-deploy/);
+});
+
+test('supervisor parses learnings section, persists runbook and routes autotest learnings via CLI', async () => {
+  const decision = parseMarkdownDecision(`### 诊断
+通过清理端口并指导测试节点关闭引导浮层，全流程已通过验收。
+
+### 决策
+- 动作：complete
+- 原因：全部场景已通过
+
+### 沉淀经验
+- [流水线环境] Metro 8081 端口被残留 node 进程占用导致启动失败 → 先 lsof -ti:8081 | xargs kill -9 再重启服务节点
+- [节点经验] 节点:n_test 首次进入云音乐播放页出现歌词引导蒙层 → 点击屏幕空白区域关闭蒙层后再校验控件`);
+
+  assert.equal(decision?.action, 'complete');
+  assert.equal(decision?.learnings?.length, 2);
+  assert.equal(decision.learnings[0].target, 'runbook');
+  assert.equal(decision.learnings[1].target, 'plugin');
+  assert.equal(decision.learnings[1].nodeId, 'n_test');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmind-sup-runbook-'));
+  const runbookPath = path.join(tmpDir, 'supervisor-runbook.json');
+  const cliCalls = [];
+  try {
+    const res = await persistSupervisorLearnings(decision.learnings, {
+      runbookPath,
+      snapshot: {
+        workflow: { id: 'wf_cm', name: '云音乐回归' },
+        nodes: [
+          {
+            id: 'n_test',
+            toolId: 't3-autotest',
+            context: { t3AutotestPlaybook: 'cloudmusic', platform: 'ios' },
+          },
+        ],
+      },
+      runCli: async (cmd, args) => {
+        cliCalls.push({ cmd, args });
+        return { code: 0, stdout: '{"ok":true}', stderr: '' };
+      },
+    });
+
+    assert.equal(res.length, 2);
+    assert.equal(res[0].destination, 'supervisor-runbook');
+    assert.equal(res[1].destination, 't3-autotest');
+    assert.equal(res[1].playbook, 'cloudmusic');
+    assert.equal(cliCalls.length, 1);
+    assert.equal(cliCalls[0].cmd, 't3-autotest-cli');
+    assert.ok(cliCalls[0].args.includes('--playbook'));
+    assert.ok(cliCalls[0].args.includes('cloudmusic'));
+    assert.ok(cliCalls[0].args.includes('--source'));
+    assert.ok(cliCalls[0].args.includes('supervisor'));
+
+    const stored = loadSupervisorRunbook(runbookPath);
+    assert.equal(stored.items.length, 1);
+    const runbookText = formatRunbookForPrompt({ workflowId: 'wf_cm', runbookPath });
+    assert.match(runbookText, /R-01/);
+    assert.match(runbookText, /Metro 8081/);
+
+    const prompt = buildDecisionPrompt({
+      snapshot: {
+        workflow: { id: 'wf_cm', name: '云音乐回归' },
+        run: { id: 'r1', name: '#1', status: 'running', supervisor: { interventions: 0 } },
+        nodes: [],
+      },
+      triggers: [],
+      config: { maxInterventions: 5, maxNodeRetries: 2, allowShell: true },
+      globalConfig: { enableRunbook: true },
+      runbookText,
+    });
+    assert.match(prompt, /历史监工自愈经验/);
+    assert.match(prompt, /Metro 8081/);
+
+    // Verify dedup and prune
+    const dup = recordRunbookEntry(
+      {
+        symptom: 'Metro 8081 端口被残留 node 进程占用导致启动失败',
+        solution: '先 kill 8081 残留进程再重启',
+      },
+      { runbookPath }
+    );
+    assert.equal(dup.action, 'merged');
+
+    // Verify visual config table build + edit + add + delete
+    const table1 = buildRunbookConfigTable({ runbookPath });
+    assert.equal(table1.field.type, 'table');
+    assert.ok(table1.field.rows.some((r) => r.id === 'R-01'));
+    assert.ok(table1.field.rows.some((r) => r.id === '__new__'));
+
+    const editRes = applyRunbookConfigTableEdits(
+      {
+        'R-01': {
+          symptom: 'Metro 8081 端口冲突',
+          solution: '释放 8081 端口后重试',
+          action: 'keep',
+        },
+        __new__: {
+          symptom: 'iOS 模拟器卡在黑屏无响应',
+          solution: '重启对应模拟器再重新执行测试节点',
+          action: 'keep',
+        },
+      },
+      { runbookPath }
+    );
+    assert.equal(editRes.updated, 1);
+    assert.equal(editRes.added, 1);
+    assert.equal(loadSupervisorRunbook(runbookPath).items.length, 2);
+
+    const delRes = applyRunbookConfigTableEdits(
+      { 'R-01': { action: 'delete' }, 'R-02': { action: 'delete' } },
+      { runbookPath }
+    );
+    assert.equal(delRes.deleted, 2);
+    assert.equal(loadSupervisorRunbook(runbookPath).items.length, 0);
+
+    const pruned = pruneRunbookEntries({ id: 'R-01', runbookPath });
+    assert.equal(pruned.remaining, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

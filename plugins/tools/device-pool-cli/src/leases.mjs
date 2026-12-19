@@ -346,6 +346,17 @@ export function acquireDevicesAtomic(
             });
             continue;
           }
+          if (hit.externalBusy) {
+            conflicts.push({
+              key: hit.key,
+              name: hit.alias || hit.name,
+              hostLabel: hit.hostLabel,
+              ownerLabel: hit.externalOwnerLabel || '外部会话占用',
+              leaseId: '',
+              externalSession: hit.externalSession || '',
+            });
+            continue;
+          }
           chosen.push(hit);
         }
 
@@ -383,6 +394,7 @@ export function acquireDevicesAtomic(
         const freeCandidates = discoveredDevices.filter((d) => {
           if (d.availability && d.availability !== 'enabled') return false;
           if (platform && platform !== 'auto' && d.platform !== platform) return false;
+          if (d.externalBusy) return false;
           return !busyByDeviceKey.has(d.key);
         });
         chosen = selectAutoDevices(freeCandidates, count, {
@@ -408,7 +420,7 @@ export function acquireDevicesAtomic(
       const freeAccounts = enabledAccounts.filter((a) => !busyByAccountId.has(a.id));
       const mode = String(accountMode || 'auto').trim().toLowerCase();
       const shouldIsolateAccounts =
-        mode === 'isolated' || (mode === 'auto' && freeAccounts.length >= chosen.length && chosen.length > 1);
+        mode === 'isolated' || (mode === 'auto' && freeAccounts.length >= chosen.length && chosen.length > 0);
 
       const assignedAccountIds = [];
       const leasedDevices = chosen.map((dev, idx) => {

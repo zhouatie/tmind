@@ -227,6 +227,32 @@
       ]
     },
     {
+      "key": "knowledgeMode",
+      "label": "实操经验自主沉淀",
+      "type": "select",
+      "required": false,
+      "default": "",
+      "advanced": true,
+      "options": [
+        {
+          "label": "跟随全局配置",
+          "value": ""
+        },
+        {
+          "label": "自动提炼并生效（auto）",
+          "value": "auto"
+        },
+        {
+          "label": "沉淀至待审核区（suggest）",
+          "value": "suggest"
+        },
+        {
+          "label": "本次关闭（off）",
+          "value": "off"
+        }
+      ]
+    },
+    {
       "key": "target",
       "label": "目标应用 / URL（可选）",
       "type": "text",
@@ -378,7 +404,7 @@
       "advanced": true
     }
   ],
-  "command": "WORK_DIR={{shell:params.cwd || shell:context.cwd}}; [ -n \"$WORK_DIR\" ] || WORK_DIR=\"$PWD\"; set -- run --cwd \"$WORK_DIR\"; PLAT={{shell:params.platform}}; DEV_MODE={{shell:params.deviceMode}}; DEV={{shell:params.device || shell:context.device}}; DEVS={{shell:params.devices}}; if [ -z \"$PLAT\" ] || [ \"$PLAT\" = \"auto\" ]; then if [ -n {{shell:context.platform}} ]; then PLAT={{shell:context.platform}}; fi; fi; if [ -n \"$PLAT\" ]; then set -- \"$@\" --platform \"$PLAT\"; fi; if [ -n \"$DEV_MODE\" ]; then set -- \"$@\" --device-mode \"$DEV_MODE\"; fi; if [ -n \"$DEVS\" ]; then set -- \"$@\" --devices \"$DEVS\"; fi; if [ -n {{shell:params.concurrency}} ]; then set -- \"$@\" --concurrency {{shell:params.concurrency}}; fi; if [ {{shell:params.allowPhysical}} = \"true\" ]; then set -- \"$@\" --allow-physical; fi; if [ -n {{shell:params.accountMode}} ]; then set -- \"$@\" --account-mode {{shell:params.accountMode}}; fi; if [ {{shell:params.retryFlaky}} = \"false\" ]; then set -- \"$@\" --no-retry-flaky; fi; if [ -n {{shell:context.deviceLeaseId}} ]; then set -- \"$@\" --lease-id {{shell:context.deviceLeaseId}}; fi; if [ -n {{shell:context.leasedDevicesJson}} ]; then set -- \"$@\" --leased-devices-json {{shell:context.leasedDevicesJson}}; fi; if [ -n \"$DEV\" ]; then set -- \"$@\" --device \"$DEV\"; fi; if [ -n {{shell:params.playbook}} ]; then set -- \"$@\" --playbook {{shell:params.playbook}}; fi; if [ -n {{shell:params.target}} ]; then set -- \"$@\" --target {{shell:params.target}}; fi; if [ -n {{shell:context.metroPort}} ]; then set -- \"$@\" --metro-port {{shell:context.metroPort}}; fi; if [ -n {{shell:context.h5Url}} ]; then set -- \"$@\" --h5-url {{shell:context.h5Url}}; fi; if [ -n {{shell:context.treeViewFile}} ]; then set -- \"$@\" --tree-file {{shell:context.treeViewFile}}; fi; if [ -n {{shell:params.cases}} ]; then set -- \"$@\" --cases {{shell:params.cases}}; fi; if [ -n {{shell:params.casesFile}} ]; then set -- \"$@\" --cases-file {{shell:params.casesFile}}; fi; ENV_NOTES={{shell:params.envNotes}}; UPSTREAM_NOTES={{shell:context.testEnvNotes || shell:context.rnDebugEnvNotes}}; if [ -n \"$UPSTREAM_NOTES\" ] && [ -n \"$ENV_NOTES\" ]; then ENV_NOTES=$(printf '%s\\n%s' \"$UPSTREAM_NOTES\" \"$ENV_NOTES\"); elif [ -n \"$UPSTREAM_NOTES\" ]; then ENV_NOTES=\"$UPSTREAM_NOTES\"; fi; if [ -n \"$ENV_NOTES\" ]; then set -- \"$@\" --env-notes \"$ENV_NOTES\"; fi; if [ -n {{shell:params.extraPrompt}} ]; then set -- \"$@\" --extra-prompt {{shell:params.extraPrompt}}; fi; if [ -n {{shell:params.promptFile}} ]; then set -- \"$@\" --prompt-file {{shell:params.promptFile}}; fi; if [ -s {{shell:parent.outputFile}} ]; then set -- \"$@\" --parent-output-file {{shell:parent.outputFile}}; fi; if [ -n {{shell:params.title}} ]; then set -- \"$@\" --title {{shell:params.title}}; fi; if [ -n {{shell:params.threadId}} ]; then set -- \"$@\" --thread {{shell:params.threadId}}; fi; if [ {{shell:params.pauseForChat}} = \"true\" ]; then set -- \"$@\" --pause-for-chat; fi; if [ {{shell:params.autoOpen}} = \"true\" ]; then set -- \"$@\" --auto-open; fi; if [ {{shell:params.orchestrateCases}} = \"false\" ]; then set -- \"$@\" --no-orchestrate-cases; fi; if [ -n {{shell:params.aiProfile}} ]; then set -- \"$@\" --ai-profile {{shell:params.aiProfile}}; fi; if [ -n {{shell:params.aiModel}} ]; then set -- \"$@\" --ai-model {{shell:params.aiModel}}; fi; if [ -n {{shell:params.timeoutMinutes}} ]; then set -- \"$@\" --timeout-minutes {{shell:params.timeoutMinutes}}; fi; if [ {{shell:params.dryRun}} = \"true\" ]; then set -- \"$@\" --dry-run; fi; t3-autotest-cli \"$@\"",
+  "command": "WORK_DIR={{shell:params.cwd || shell:context.cwd}}; [ -n \"$WORK_DIR\" ] || WORK_DIR=\"$PWD\"; set -- run --cwd \"$WORK_DIR\"; PLAT={{shell:params.platform}}; DEV_MODE={{shell:params.deviceMode}}; DEV={{shell:params.device || shell:context.device}}; DEVS={{shell:params.devices}}; if [ -z \"$PLAT\" ] || [ \"$PLAT\" = \"auto\" ]; then if [ -n {{shell:context.platform}} ]; then PLAT={{shell:context.platform}}; fi; fi; if [ -n \"$PLAT\" ]; then set -- \"$@\" --platform \"$PLAT\"; fi; if [ -n \"$DEV_MODE\" ]; then set -- \"$@\" --device-mode \"$DEV_MODE\"; fi; if [ -n \"$DEVS\" ]; then set -- \"$@\" --devices \"$DEVS\"; fi; if [ -n {{shell:params.concurrency}} ]; then set -- \"$@\" --concurrency {{shell:params.concurrency}}; fi; if [ {{shell:params.allowPhysical}} = \"true\" ]; then set -- \"$@\" --allow-physical; fi; if [ -n {{shell:params.accountMode}} ]; then set -- \"$@\" --account-mode {{shell:params.accountMode}}; fi; if [ {{shell:params.retryFlaky}} = \"false\" ]; then set -- \"$@\" --no-retry-flaky; fi; if [ -n {{shell:context.deviceLeaseId}} ]; then set -- \"$@\" --lease-id {{shell:context.deviceLeaseId}}; fi; if [ -n {{shell:context.leasedDevicesJson}} ]; then set -- \"$@\" --leased-devices-json {{shell:context.leasedDevicesJson}}; fi; if [ -n \"$DEV\" ]; then set -- \"$@\" --device \"$DEV\"; fi; if [ -n {{shell:params.playbook}} ]; then set -- \"$@\" --playbook {{shell:params.playbook}}; fi; if [ -n {{shell:params.knowledgeMode}} ]; then set -- \"$@\" --knowledge-mode {{shell:params.knowledgeMode}}; fi; if [ -n {{shell:params.target}} ]; then set -- \"$@\" --target {{shell:params.target}}; fi; if [ -n {{shell:context.metroPort}} ]; then set -- \"$@\" --metro-port {{shell:context.metroPort}}; fi; if [ -n {{shell:context.h5Url}} ]; then set -- \"$@\" --h5-url {{shell:context.h5Url}}; fi; if [ -n {{shell:context.treeViewFile}} ]; then set -- \"$@\" --tree-file {{shell:context.treeViewFile}}; fi; if [ -n {{shell:params.cases}} ]; then set -- \"$@\" --cases {{shell:params.cases}}; fi; if [ -n {{shell:params.casesFile}} ]; then set -- \"$@\" --cases-file {{shell:params.casesFile}}; fi; ENV_NOTES={{shell:params.envNotes}}; UPSTREAM_NOTES={{shell:context.testEnvNotes || shell:context.rnDebugEnvNotes}}; if [ -n \"$UPSTREAM_NOTES\" ] && [ -n \"$ENV_NOTES\" ]; then ENV_NOTES=$(printf '%s\\n%s' \"$UPSTREAM_NOTES\" \"$ENV_NOTES\"); elif [ -n \"$UPSTREAM_NOTES\" ]; then ENV_NOTES=\"$UPSTREAM_NOTES\"; fi; if [ -n \"$ENV_NOTES\" ]; then set -- \"$@\" --env-notes \"$ENV_NOTES\"; fi; if [ -n {{shell:params.extraPrompt}} ]; then set -- \"$@\" --extra-prompt {{shell:params.extraPrompt}}; fi; if [ -n {{shell:params.promptFile}} ]; then set -- \"$@\" --prompt-file {{shell:params.promptFile}}; fi; if [ -s {{shell:parent.outputFile}} ]; then set -- \"$@\" --parent-output-file {{shell:parent.outputFile}}; fi; if [ -n {{shell:params.title}} ]; then set -- \"$@\" --title {{shell:params.title}}; fi; if [ -n {{shell:params.threadId}} ]; then set -- \"$@\" --thread {{shell:params.threadId}}; fi; if [ {{shell:params.pauseForChat}} = \"true\" ]; then set -- \"$@\" --pause-for-chat; fi; if [ {{shell:params.autoOpen}} = \"true\" ]; then set -- \"$@\" --auto-open; fi; if [ {{shell:params.orchestrateCases}} = \"false\" ]; then set -- \"$@\" --no-orchestrate-cases; fi; if [ -n {{shell:params.aiProfile}} ]; then set -- \"$@\" --ai-profile {{shell:params.aiProfile}}; fi; if [ -n {{shell:params.aiModel}} ]; then set -- \"$@\" --ai-model {{shell:params.aiModel}}; fi; if [ -n {{shell:params.timeoutMinutes}} ]; then set -- \"$@\" --timeout-minutes {{shell:params.timeoutMinutes}}; fi; if [ {{shell:params.dryRun}} = \"true\" ]; then set -- \"$@\" --dry-run; fi; t3-autotest-cli \"$@\"",
   "awaitInputExitCodes": [
     2
   ],
@@ -387,7 +413,7 @@
     "requiresContext": [
       "t3ThreadId"
     ],
-    "command": "WORK_DIR={{shell:params.cwd || shell:context.cwd}}; [ -n \"$WORK_DIR\" ] || WORK_DIR=\"$PWD\"; set -- follow-up --cwd \"$WORK_DIR\" --thread {{shell:context.t3ThreadId}} --message {{shell:input}}; if [ -n {{shell:context.treeViewFile}} ]; then set -- \"$@\" --tree-file {{shell:context.treeViewFile}}; fi; t3-autotest-cli \"$@\""
+    "command": "WORK_DIR={{shell:params.cwd || shell:context.cwd}}; [ -n \"$WORK_DIR\" ] || WORK_DIR=\"$PWD\"; set -- follow-up --cwd \"$WORK_DIR\" --thread {{shell:context.t3ThreadId}} --message {{shell:input}}; if [ -n {{shell:context.treeViewFile}} ]; then set -- \"$@\" --tree-file {{shell:context.treeViewFile}}; fi; if [ -n {{shell:context.t3AutotestPlaybook}} ]; then set -- \"$@\" --playbook {{shell:context.t3AutotestPlaybook}}; fi; if [ -n {{shell:context.platform}} ]; then set -- \"$@\" --platform {{shell:context.platform}}; fi; if [ -n {{shell:params.knowledgeMode}} ]; then set -- \"$@\" --knowledge-mode {{shell:params.knowledgeMode}}; fi; t3-autotest-cli \"$@\""
   },
   "configure": {
     "title": "T3 自动化测试与领域提示词包",

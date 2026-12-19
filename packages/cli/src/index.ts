@@ -12,23 +12,36 @@ import {
   TemplateStore,
   ToolRegistry,
   WorkflowStore,
+  isToolRunnableStandalone,
+  planStandaloneToolRun,
   resolveSelectionExecutionScope,
+  resolveToolReference,
+  resolveToolSupervisorInvocation,
   resolveWorkflowReference,
+  type InstalledTool,
   type NodeLogEvent,
   type NodeRuntimeState,
+  type ToolParamOption,
+  type ToolRun,
+  type ToolRunSummary,
   type WorkflowCwdMode,
   type WorkflowDocument,
   type WorkflowRunPlan,
 } from '@tmind/core';
 import { startServer } from '@tmind/server';
 import {
+  buildStandaloneToolRunResult,
   buildSupervisorReportPayload,
   buildWebRunUrl,
+  buildWebToolRunUrl,
   ctlFetchJson,
   detectExternalClientMetadata,
   ensureServerReady,
+  formatStandaloneToolResultMarkdown,
   formatWaitResultMarkdown,
   resolveControlServerUrl,
+  tailTextLines,
+  waitForStandaloneToolRun,
   waitForSupervisorEvent,
 } from './ctl-helpers.js';
 
@@ -71,6 +84,37 @@ function parseInputArgs(entries: string[]): Record<string, unknown> {
     if (key) {
       result[key] = val;
     }
+  }
+  return result;
+}
+
+function parseToolParamsInput(
+  rawJson?: string,
+  entries: string[] = []
+): Record<string, unknown> {
+  let result: Record<string, unknown> = {};
+  if (rawJson?.trim()) {
+    const parsed = JSON.parse(rawJson);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('--params must be a JSON object');
+    }
+    result = { ...(parsed as Record<string, unknown>) };
+  }
+  const kv = parseInputArgs(entries);
+  return { ...result, ...kv };
+}
+
+function parseToolContextJson(rawJson?: string): Record<string, string> {
+  if (!rawJson?.trim()) return {};
+  const parsed = JSON.parse(rawJson);
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('--context must be a JSON object');
+  }
+  const result: Record<string, string> = {};
+  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+    if (v === undefined || v === null) continue;
+    const s = typeof v === 'string' ? v.trim() : String(v).trim();
+    if (s) result[k] = s;
   }
   return result;
 }
@@ -537,6 +581,84 @@ async function resolveRemoteWorkflow(
       ? `未找到工作流 "${workflowRef}"。可用工作流：\n${available}`
       : `未找到工作流 "${workflowRef}"（当前暂无已保存工作流）`
   );
+}
+
+async function resolveRemoteTool(
+  serverUrl: string,
+  toolRef: string,
+  options: { check?: boolean } = {}
+): Promise<InstalledTool> {
+  const qs = options.check ? '?check=1' : '';
+  const res = (await ctlRequest(serverUrl, `/api/tools${qs}`)) as {
+    tools?: InstalledTool[];
+  };
+  const tools = Array.isArray(res.tools) ? res.tools : [];
+  const matched = resolveToolReference(tools, toolRef);
+  if (matched.tool) {
+    return matched.tool;
+  }
+  if (matched.ambiguous && matched.ambiguous.length > 0) {
+    const list = matched.ambiguous
+      .map((t) => `  ${t.id}\t${t.category}\t${t.name}\t[${t.mode}]`)
+      .join('\n');
+    throw new Error(`CLI 插件名称不唯一 "${toolRef}"，请指定精确 ID 或名称：\n${list}`);
+  }
+  const available = tools
+    .map((t) => `  ${t.manifest.id}\t${t.manifest.category}\t${t.manifest.name}\t[${t.manifest.mode}]`)
+    .join('\n');
+  throw new Error(
+    tools.length > 0
+      ? `未找到 CLI 插件 "${toolRef}"。已安装插件：\n${available}`
+      : `未找到 CLI 插件 "${toolRef}"（当前暂无已安装插件，可运行 tmind tool install <path> 安装）`
+  );
+}
+
+async function resolveChainedToolContext(
+  serverUrl: string,
+  options: {
+    fromRuns?: string[];
+    rawContextJson?: string;
+    explicitCwd?: string;
+  }
+): Promise<{ cwd: string; baseContext: Record<string, string> }> {
+  const merged: Record<string, string> = {};
+  for (const rawRunId of options.fromRuns || []) {
+    const runId = rawRunId.trim();
+    if (!runId) continue;
+    const res = (await ctlRequest(
+      serverUrl,
+      `/api/tool-runs/${encodeURIComponent(runId)}`
+    )) as { toolRun: ToolRun };
+    const tr = res.toolRun;
+    if (tr.baseContext) {
+      for (const [k, v] of Object.entries(tr.baseContext)) {
+        if (typeof v === 'string' && v.trim()) merged[k] = v.trim();
+      }
+    }
+    if (tr.cwd?.trim()) {
+      merged.cwd = tr.cwd.trim();
+    }
+    if (tr.state?.resolvedContext) {
+      for (const [k, v] of Object.entries(tr.state.resolvedContext)) {
+        if (typeof v === 'string' && v.trim()) merged[k] = v.trim();
+      }
+    }
+    if (tr.state?.treeViewFile?.trim() && !merged.treeViewFile) {
+      merged.treeViewFile = tr.state.treeViewFile.trim();
+    }
+  }
+
+  const explicitCtx = parseToolContextJson(options.rawContextJson);
+  Object.assign(merged, explicitCtx);
+
+  const cwd = options.explicitCwd?.trim()
+    ? path.resolve(options.explicitCwd.trim())
+    : merged.cwd
+      ? path.resolve(merged.cwd)
+      : process.cwd();
+  merged.cwd = cwd;
+
+  return { cwd, baseContext: merged };
 }
 
 const ctlCmd = program
@@ -1534,6 +1656,672 @@ ctlCmd
     }
   );
 
+const ctlToolCmd = ctlCmd
+  .command('tool')
+  .description('Discover, preflight, run, and control standalone CLI plugins via tmind server');
+
+ctlToolCmd
+  .command('list')
+  .description('List installed CLI plugins from tmind server')
+  .option('--check', 'Verify whether underlying CLIs are installed', false)
+  .option('--runnable', 'Only list plugins that can be executed standalone (oneshot / daemon)', false)
+  .option('--no-auto-start', 'Do not auto-start tmind server if offline')
+  .option('--json', 'Output JSON payload', false)
+  .action(
+    async (opts: { check: boolean; runnable: boolean; autoStart: boolean; json: boolean }) => {
+      try {
+        const { serverUrl } = await ensureServerReady({
+          explicitUrl: ctlCmd.opts<{ server?: string }>().server,
+          autoStart: opts.autoStart,
+          cliEntryPath: __filename,
+        });
+        const qs = opts.check ? '?check=1' : '';
+        const res = (await ctlRequest(serverUrl, `/api/tools${qs}`)) as {
+          tools?: InstalledTool[];
+        };
+        const rawTools = Array.isArray(res.tools) ? res.tools : [];
+        const tools = opts.runnable
+          ? rawTools.filter((t) => isToolRunnableStandalone(t.manifest))
+          : rawTools;
+
+        if (opts.json) {
+          console.log(
+            JSON.stringify(
+              {
+                serverUrl,
+                tools: tools.map((t) => {
+                  const m = t.manifest;
+                  const runnable = isToolRunnableStandalone(m);
+                  const requiresConfirmation =
+                    m.supervisorInvocation === 'confirm' || m.allowSupervisorContinue === false;
+                  return {
+                    id: m.id,
+                    name: m.name,
+                    ...(m.description ? { description: m.description } : {}),
+                    category: m.category,
+                    mode: m.mode,
+                    scope: t.scope,
+                    runnable,
+                    requiresConfirmation,
+                    supervisorInvocation: resolveToolSupervisorInvocation(m),
+                    ...(t.available !== undefined ? { available: t.available } : {}),
+                    ...(m.capabilities?.length ? { capabilities: m.capabilities } : {}),
+                    hasFollowUp: Boolean(m.followUp),
+                    hasCleanup: Boolean(m.cleanup),
+                    hasConfigure: Boolean(m.configure),
+                    paramCount: m.params?.length || 0,
+                    requiredParams: (m.params || [])
+                      .filter((p) => p.required)
+                      .map((p) => p.key),
+                  };
+                }),
+              },
+              null,
+              2
+            )
+          );
+          return;
+        }
+
+        if (tools.length === 0) {
+          console.log('No CLI plugins installed. Run: tmind tool install <manifest-path-or-dir>');
+          return;
+        }
+        for (const item of tools) {
+          const status = opts.check
+            ? item.available
+              ? `${item.manifest.mode}/ready`
+              : `${item.manifest.mode}/missing`
+            : item.manifest.mode;
+          const desc = item.manifest.description ? `\t${item.manifest.description}` : '';
+          console.log(
+            `${item.manifest.id}\t${item.manifest.category}\t${item.manifest.name}\t[${status}]${desc}`
+          );
+        }
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+    }
+  );
+
+ctlToolCmd
+  .command('plan <tool>')
+  .description('Resolve a CLI plugin, check availability, evaluate parameter defaults/visibility, and report missing required params')
+  .option('--cwd <dir>', 'Working directory passed as context.cwd (defaults to inherited --from-run cwd or current directory)')
+  .option(
+    '--from-run <runId>',
+    'Inherit resolvedContext and cwd from a previous standalone tool run (repeatable)',
+    (v, prev: string[]) => [...prev, v],
+    [] as string[]
+  )
+  .option('--context <json>', 'JSON object of extra baseContext key-value pairs')
+  .option(
+    '--param <key=value>',
+    'Provide a tool parameter value (repeatable)',
+    (v, prev: string[]) => [...prev, v],
+    [] as string[]
+  )
+  .option('--params <json>', 'JSON object of tool parameters')
+  .option('--no-check', 'Skip checking underlying CLI availability')
+  .option('--options', 'Resolve dynamic optionsCommand choices for select/multiselect params', false)
+  .option('--no-auto-start', 'Do not auto-start tmind server if offline')
+  .option('--json', 'Output JSON payload', true)
+  .action(
+    async (
+      toolRef: string,
+      opts: {
+        cwd?: string;
+        fromRun: string[];
+        context?: string;
+        param: string[];
+        params?: string;
+        check: boolean;
+        options: boolean;
+        autoStart: boolean;
+        json: boolean;
+      }
+    ) => {
+      try {
+        const { serverUrl } = await ensureServerReady({
+          explicitUrl: ctlCmd.opts<{ server?: string }>().server,
+          autoStart: opts.autoStart,
+          cliEntryPath: __filename,
+        });
+        const tool = await resolveRemoteTool(serverUrl, toolRef, { check: opts.check });
+        const { cwd, baseContext } = await resolveChainedToolContext(serverUrl, {
+          fromRuns: opts.fromRun,
+          rawContextJson: opts.context,
+          explicitCwd: opts.cwd,
+        });
+        const rawParams = parseToolParamsInput(opts.params, opts.param);
+
+        let optionsByKey: Record<string, ToolParamOption[]> | undefined;
+        if (opts.options) {
+          const optRes = (await ctlRequest(
+            serverUrl,
+            `/api/tools/${encodeURIComponent(tool.manifest.id)}/options`,
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                scope: 'params',
+                context: baseContext,
+              }),
+            }
+          )) as { optionsByKey?: Record<string, ToolParamOption[]> };
+          optionsByKey = optRes.optionsByKey;
+        }
+
+        const plan = planStandaloneToolRun(tool, {
+          cwd,
+          baseContext,
+          params: rawParams,
+          ...(optionsByKey ? { optionsByKey } : {}),
+        });
+        console.log(JSON.stringify({ serverUrl, ...plan }, null, 2));
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+    }
+  );
+
+ctlToolCmd
+  .command('run <tool>')
+  .description('Run an installed CLI plugin standalone via tmind server (visible in Web UI)')
+  .option('--cwd <dir>', 'Working directory passed as context.cwd (defaults to inherited --from-run cwd or current directory)')
+  .option(
+    '--from-run <runId>',
+    'Inherit resolvedContext and cwd from a previous standalone tool run (repeatable)',
+    (v, prev: string[]) => [...prev, v],
+    [] as string[]
+  )
+  .option('--context <json>', 'JSON object of extra baseContext key-value pairs')
+  .option('--name <label>', 'Optional display label for this tool run')
+  .option(
+    '--param <key=value>',
+    'Provide a tool parameter value (repeatable)',
+    (v, prev: string[]) => [...prev, v],
+    [] as string[]
+  )
+  .option('--params <json>', 'JSON object of tool parameters')
+  .option('--force', 'Start even if required parameters appear missing in preflight', false)
+  .option('--no-wait', 'Return immediately after starting without waiting for completion')
+  .option('--timeout <seconds>', 'Max seconds to wait for completion / ready / waiting', '300')
+  .option('--tail <lines>', 'Output tail lines included in result', '120')
+  .option('--format <format>', 'Output format when waiting: json | markdown', 'json')
+  .option('--no-auto-start', 'Do not auto-start tmind server if offline')
+  .action(
+    async (
+      toolRef: string,
+      opts: {
+        cwd?: string;
+        fromRun: string[];
+        context?: string;
+        name?: string;
+        param: string[];
+        params?: string;
+        force: boolean;
+        wait: boolean;
+        timeout: string;
+        tail: string;
+        format: string;
+        autoStart: boolean;
+      }
+    ) => {
+      try {
+        const serverInfo = await ensureServerReady({
+          explicitUrl: ctlCmd.opts<{ server?: string }>().server,
+          autoStart: opts.autoStart,
+          cliEntryPath: __filename,
+        });
+        const { serverUrl } = serverInfo;
+        const tool = await resolveRemoteTool(serverUrl, toolRef, { check: false });
+        const { cwd, baseContext } = await resolveChainedToolContext(serverUrl, {
+          fromRuns: opts.fromRun,
+          rawContextJson: opts.context,
+          explicitCwd: opts.cwd,
+        });
+        const rawParams = parseToolParamsInput(opts.params, opts.param);
+        const plan = planStandaloneToolRun(tool, { cwd, baseContext, params: rawParams });
+
+        if (!plan.runnable) {
+          console.error(plan.unrunnableReason || `Tool "${tool.manifest.id}" cannot be run standalone.`);
+          process.exit(1);
+        }
+
+        if (plan.missingParams.length > 0 && !opts.force) {
+          console.error(
+            JSON.stringify(
+              {
+                ok: false,
+                error: 'Missing required tool parameters',
+                toolId: tool.manifest.id,
+                toolName: tool.manifest.name,
+                missingParams: plan.missingParams,
+              },
+              null,
+              2
+            )
+          );
+          process.exit(2);
+        }
+
+        const startRes = (await ctlRequest(
+          serverUrl,
+          `/api/tools/${encodeURIComponent(tool.manifest.id)}/runs`,
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              params: plan.resolvedParams,
+              cwd,
+              baseContext: plan.baseContext,
+              ...(opts.name?.trim() ? { name: opts.name.trim() } : {}),
+            }),
+          }
+        )) as { toolRun: ToolRun };
+
+        const toolRun = startRes.toolRun;
+        const webUrl = buildWebToolRunUrl(serverUrl, toolRun.id);
+
+        if (!opts.wait) {
+          console.log(
+            JSON.stringify(
+              {
+                ok: true,
+                started: true,
+                serverUrl,
+                serverAutoStarted: serverInfo.started,
+                webUrl,
+                runId: toolRun.id,
+                toolId: toolRun.toolId,
+                toolName: toolRun.toolName,
+                name: toolRun.name,
+                cwd: toolRun.cwd,
+                status: toolRun.status,
+              },
+              null,
+              2
+            )
+          );
+          return;
+        }
+
+        const timeoutSeconds = Number.parseInt(opts.timeout, 10) || 300;
+        const tailLines = Number.parseInt(opts.tail, 10) || 120;
+        const result = await waitForStandaloneToolRun({
+          serverUrl,
+          runId: toolRun.id,
+          timeoutSeconds,
+          tailLines,
+          manifest: tool.manifest,
+        });
+
+        if (opts.format === 'markdown') {
+          console.log(formatStandaloneToolResultMarkdown(result));
+        } else {
+          console.log(JSON.stringify(result, null, 2));
+        }
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+    }
+  );
+
+ctlToolCmd
+  .command('wait <runId>')
+  .description('Wait until a running standalone CLI plugin reaches success, ready, waiting, failed, stopped, or timeout')
+  .option('--timeout <seconds>', 'Max seconds to wait before returning a snapshot', '180')
+  .option('--tail <lines>', 'Output tail lines included in result', '120')
+  .option('--format <format>', 'Output format: json | markdown', 'json')
+  .option('--no-auto-start', 'Do not auto-start tmind server if offline')
+  .action(
+    async (
+      runId: string,
+      opts: { timeout: string; tail: string; format: string; autoStart: boolean }
+    ) => {
+      try {
+        const { serverUrl } = await ensureServerReady({
+          explicitUrl: ctlCmd.opts<{ server?: string }>().server,
+          autoStart: opts.autoStart,
+          cliEntryPath: __filename,
+        });
+        const initial = (await ctlRequest(
+          serverUrl,
+          `/api/tool-runs/${encodeURIComponent(runId)}`
+        )) as { toolRun: ToolRun };
+        const toolsRes = (await ctlRequest(serverUrl, '/api/tools')) as {
+          tools?: InstalledTool[];
+        };
+        const manifest = (toolsRes.tools || []).find(
+          (t) => t.manifest.id === initial.toolRun.toolId
+        )?.manifest;
+
+        const timeoutSeconds = Number.parseInt(opts.timeout, 10) || 180;
+        const tailLines = Number.parseInt(opts.tail, 10) || 120;
+        const result = await waitForStandaloneToolRun({
+          serverUrl,
+          runId,
+          timeoutSeconds,
+          tailLines,
+          manifest,
+        });
+
+        if (opts.format === 'markdown') {
+          console.log(formatStandaloneToolResultMarkdown(result));
+        } else {
+          console.log(JSON.stringify(result, null, 2));
+        }
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+    }
+  );
+
+ctlToolCmd
+  .command('status <runId>')
+  .description('Inspect the current state, resolved context, links, and output tail of a standalone tool run')
+  .option('--tail <lines>', 'Output tail lines included in result', '120')
+  .option('--format <format>', 'Output format: json | markdown', 'json')
+  .option('--no-auto-start', 'Do not auto-start tmind server if offline')
+  .action(
+    async (runId: string, opts: { tail: string; format: string; autoStart: boolean }) => {
+      try {
+        const { serverUrl } = await ensureServerReady({
+          explicitUrl: ctlCmd.opts<{ server?: string }>().server,
+          autoStart: opts.autoStart,
+          cliEntryPath: __filename,
+        });
+        const data = (await ctlRequest(
+          serverUrl,
+          `/api/tool-runs/${encodeURIComponent(runId)}`
+        )) as { toolRun: ToolRun };
+        const toolsRes = (await ctlRequest(serverUrl, '/api/tools')) as {
+          tools?: InstalledTool[];
+        };
+        const manifest = (toolsRes.tools || []).find(
+          (t) => t.manifest.id === data.toolRun.toolId
+        )?.manifest;
+
+        const tailLines = Number.parseInt(opts.tail, 10) || 120;
+        const result = buildStandaloneToolRunResult({
+          serverUrl,
+          toolRun: data.toolRun,
+          tailLines,
+          manifest,
+        });
+
+        if (opts.format === 'markdown') {
+          console.log(formatStandaloneToolResultMarkdown(result));
+        } else {
+          console.log(JSON.stringify(result, null, 2));
+        }
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+    }
+  );
+
+ctlToolCmd
+  .command('logs <runId>')
+  .description('Read tailed output logs of a standalone tool run')
+  .option('--tail <lines>', 'Number of tail lines', '200')
+  .option('--json', 'Output JSON payload', false)
+  .option('--no-auto-start', 'Do not auto-start tmind server if offline')
+  .action(async (runId: string, opts: { tail: string; json: boolean; autoStart: boolean }) => {
+    try {
+      const { serverUrl } = await ensureServerReady({
+        explicitUrl: ctlCmd.opts<{ server?: string }>().server,
+        autoStart: opts.autoStart,
+        cliEntryPath: __filename,
+      });
+      const data = (await ctlRequest(
+        serverUrl,
+        `/api/tool-runs/${encodeURIComponent(runId)}`
+      )) as { toolRun: ToolRun };
+      const maxLines = Number.parseInt(opts.tail, 10) || 200;
+      const logs = tailTextLines(data.toolRun.state?.output, maxLines, 200_000);
+      if (opts.json) {
+        console.log(
+          JSON.stringify(
+            {
+              runId: data.toolRun.id,
+              toolId: data.toolRun.toolId,
+              status: data.toolRun.status,
+              webUrl: buildWebToolRunUrl(serverUrl, data.toolRun.id),
+              ...(data.toolRun.state?.logFile ? { logFile: data.toolRun.state.logFile } : {}),
+              logs,
+            },
+            null,
+            2
+          )
+        );
+      } else {
+        process.stdout.write(logs);
+        if (logs && !logs.endsWith('\n')) process.stdout.write('\n');
+      }
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+  });
+
+ctlToolCmd
+  .command('follow-up <runId>')
+  .description('Send follow-up input to a stateful or waiting standalone tool run')
+  .requiredOption('--message <text>', 'Follow-up input to send')
+  .option('--no-wait', 'Return immediately after sending follow-up without waiting')
+  .option('--timeout <seconds>', 'Max seconds to wait for follow-up completion', '180')
+  .option('--tail <lines>', 'Output tail lines included in result', '120')
+  .option('--format <format>', 'Output format when waiting: json | markdown', 'json')
+  .option('--no-auto-start', 'Do not auto-start tmind server if offline')
+  .action(
+    async (
+      runId: string,
+      opts: {
+        message: string;
+        wait: boolean;
+        timeout: string;
+        tail: string;
+        format: string;
+        autoStart: boolean;
+      }
+    ) => {
+      try {
+        const { serverUrl } = await ensureServerReady({
+          explicitUrl: ctlCmd.opts<{ server?: string }>().server,
+          autoStart: opts.autoStart,
+          cliEntryPath: __filename,
+        });
+        const before = (await ctlRequest(
+          serverUrl,
+          `/api/tool-runs/${encodeURIComponent(runId)}`
+        )) as { toolRun: ToolRun };
+        const prevUpdatedAt = before.toolRun.updatedAt;
+        const prevOutputLen = (before.toolRun.state?.output || '').length;
+
+        const res = await ctlRequest(
+          serverUrl,
+          `/api/tool-runs/${encodeURIComponent(runId)}/follow-up`,
+          {
+            method: 'POST',
+            body: JSON.stringify({ input: opts.message }),
+          }
+        );
+
+        if (!opts.wait) {
+          console.log(
+            JSON.stringify(
+              {
+                ...(res as Record<string, unknown>),
+                runId,
+                webUrl: buildWebToolRunUrl(serverUrl, runId),
+              },
+              null,
+              2
+            )
+          );
+          return;
+        }
+
+        // Wait briefly for the async follow-up command to transition to running or update state
+        const startDeadline = Date.now() + 2000;
+        while (Date.now() < startDeadline) {
+          const check = (await ctlRequest(
+            serverUrl,
+            `/api/tool-runs/${encodeURIComponent(runId)}`
+          )) as { toolRun: ToolRun };
+          const st = check.toolRun.state?.status || check.toolRun.status;
+          const outLen = (check.toolRun.state?.output || '').length;
+          if (
+            st === 'running' ||
+            check.toolRun.updatedAt !== prevUpdatedAt ||
+            outLen !== prevOutputLen
+          ) {
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 80));
+        }
+
+        const toolsRes = (await ctlRequest(serverUrl, '/api/tools')) as {
+          tools?: InstalledTool[];
+        };
+        const manifest = (toolsRes.tools || []).find(
+          (t) => t.manifest.id === before.toolRun.toolId
+        )?.manifest;
+
+        const timeoutSeconds = Number.parseInt(opts.timeout, 10) || 180;
+        const tailLines = Number.parseInt(opts.tail, 10) || 120;
+        const result = await waitForStandaloneToolRun({
+          serverUrl,
+          runId,
+          timeoutSeconds,
+          tailLines,
+          manifest,
+        });
+
+        if (opts.format === 'markdown') {
+          console.log(formatStandaloneToolResultMarkdown(result));
+        } else {
+          console.log(JSON.stringify(result, null, 2));
+        }
+      } catch (err) {
+        console.error(err instanceof Error ? err.message : String(err));
+        process.exit(1);
+      }
+    }
+  );
+
+ctlToolCmd
+  .command('stop <runId>')
+  .description('Stop an active or daemon standalone tool run')
+  .option('--no-auto-start', 'Do not auto-start tmind server if offline')
+  .action(async (runId: string, opts: { autoStart: boolean }) => {
+    try {
+      const { serverUrl } = await ensureServerReady({
+        explicitUrl: ctlCmd.opts<{ server?: string }>().server,
+        autoStart: opts.autoStart,
+        cliEntryPath: __filename,
+      });
+      const data = (await ctlRequest(
+        serverUrl,
+        `/api/tool-runs/${encodeURIComponent(runId)}/stop`,
+        { method: 'POST' }
+      )) as { ok: boolean; toolRun: ToolRun };
+      console.log(
+        JSON.stringify(
+          {
+            ok: data.ok,
+            runId: data.toolRun.id,
+            toolId: data.toolRun.toolId,
+            status: data.toolRun.status,
+            webUrl: buildWebToolRunUrl(serverUrl, data.toolRun.id),
+          },
+          null,
+          2
+        )
+      );
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+  });
+
+ctlToolCmd
+  .command('cleanup <runId>')
+  .description('Run the cleanup command declared by a standalone tool run')
+  .option('--force', 'Force cleanup when normal cleanup requires confirmation', false)
+  .option('--no-auto-start', 'Do not auto-start tmind server if offline')
+  .action(async (runId: string, opts: { force: boolean; autoStart: boolean }) => {
+    try {
+      const { serverUrl } = await ensureServerReady({
+        explicitUrl: ctlCmd.opts<{ server?: string }>().server,
+        autoStart: opts.autoStart,
+        cliEntryPath: __filename,
+      });
+      const data = await ctlRequest(
+        serverUrl,
+        `/api/tool-runs/${encodeURIComponent(runId)}/cleanup`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ force: opts.force }),
+        }
+      );
+      console.log(JSON.stringify(data, null, 2));
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+  });
+
+ctlToolCmd
+  .command('runs')
+  .description('List recent standalone tool runs on tmind server')
+  .option('--json', 'Output JSON payload', false)
+  .option('--no-auto-start', 'Do not auto-start tmind server if offline')
+  .action(async (opts: { json: boolean; autoStart: boolean }) => {
+    try {
+      const { serverUrl } = await ensureServerReady({
+        explicitUrl: ctlCmd.opts<{ server?: string }>().server,
+        autoStart: opts.autoStart,
+        cliEntryPath: __filename,
+      });
+      const res = (await ctlRequest(serverUrl, '/api/tool-runs')) as {
+        toolRuns?: ToolRunSummary[];
+      };
+      const runs = Array.isArray(res.toolRuns) ? res.toolRuns : [];
+      if (opts.json) {
+        console.log(
+          JSON.stringify(
+            {
+              serverUrl,
+              toolRuns: runs.map((r) => ({
+                ...r,
+                webUrl: buildWebToolRunUrl(serverUrl, r.id),
+              })),
+            },
+            null,
+            2
+          )
+        );
+        return;
+      }
+      if (runs.length === 0) {
+        console.log('No standalone tool runs found.');
+        return;
+      }
+      for (const r of runs) {
+        console.log(`${r.id}\t${r.toolId}\t[${r.status}]\t${r.name}`);
+      }
+    } catch (err) {
+      console.error(err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    }
+  });
+
 const skillCmd = program
   .command('skill')
   .description('Install or locate universal Agent Skills for driving tmind from any coding agent');
@@ -1552,7 +2340,7 @@ skillCmd
 
 skillCmd
   .command('install')
-  .description('Install built-in tmind skills (e.g. tmind-pipeline) into an Agent skills directory')
+  .description('Install built-in tmind skills (e.g. tmind-pipeline, tmind-tool) into an Agent skills directory')
   .option(
     '--dir <path>',
     'Target skills directory (defaults to ~/.agents/skills; e.g. ~/.claude/skills or ~/.pi/agent/skills)'
