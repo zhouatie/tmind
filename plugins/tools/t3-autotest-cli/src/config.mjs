@@ -426,6 +426,7 @@ export function buildConfigFormSchema(playbooks = {}) {
       key: 'defaultPlaybook',
       label: '默认领域提示词包',
       type: 'select',
+      tab: 'config',
       required: false,
       default: '',
       options: playbookOptions,
@@ -434,6 +435,7 @@ export function buildConfigFormSchema(playbooks = {}) {
       key: 'defaultPlatform',
       label: '默认测试平台',
       type: 'select',
+      tab: 'config',
       required: false,
       default: 'auto',
       options: [
@@ -447,6 +449,7 @@ export function buildConfigFormSchema(playbooks = {}) {
       key: 'systemPrompt',
       label: '全局底层提示词',
       type: 'textarea',
+      tab: 'config',
       required: false,
       placeholder:
         '可选：填写适用于每次 T3 自动化测试的底层操作约定（如常用路由规范、账号说明、弹窗处理、验收口径等）',
@@ -455,6 +458,7 @@ export function buildConfigFormSchema(playbooks = {}) {
       key: 'promptFiles',
       label: '附加提示词文件（每行一个绝对路径）',
       type: 'textarea',
+      tab: 'config',
       required: false,
       placeholder: '可选：每行一个 .md/.txt 文件路径，执行时自动读取并注入底层提示词',
       advanced: true,
@@ -463,6 +467,7 @@ export function buildConfigFormSchema(playbooks = {}) {
       key: 'orchestrateCases',
       label: '导图多场景自动逐条推进（同会话复用）',
       type: 'boolean',
+      tab: 'config',
       required: false,
       default: true,
       advanced: true,
@@ -471,6 +476,7 @@ export function buildConfigFormSchema(playbooks = {}) {
       key: 'knowledgeMode',
       label: '实操经验自主沉淀模式',
       type: 'select',
+      tab: 'knowledge',
       required: false,
       default: 'auto',
       options: [
@@ -483,6 +489,7 @@ export function buildConfigFormSchema(playbooks = {}) {
       key: 'knowledgeAiDistill',
       label: '使用轻量 AI 精炼去重（失败自动降级规则合并）',
       type: 'boolean',
+      tab: 'knowledge',
       required: false,
       default: true,
       advanced: true,
@@ -495,6 +502,7 @@ export function buildConfigFormSchema(playbooks = {}) {
       key: 'knowledgeMaxItems',
       label: '单领域生效经验上限（条）',
       type: 'number',
+      tab: 'knowledge',
       required: false,
       default: 30,
       advanced: true,
@@ -507,9 +515,21 @@ export function buildConfigFormSchema(playbooks = {}) {
       key: 'defaultTimeoutMinutes',
       label: '默认单次超时（分钟）',
       type: 'number',
+      tab: 'config',
       required: false,
       default: 60,
       advanced: true,
+    },
+  ];
+}
+
+export function buildConfigFormTabs({ knowledgeCount = 0 } = {}) {
+  return [
+    { id: 'config', label: '配置' },
+    {
+      id: 'knowledge',
+      label: '知识库',
+      ...(knowledgeCount > 0 ? { badge: String(knowledgeCount) } : {}),
     },
   ];
 }
@@ -534,7 +554,7 @@ export function readConfigForm(opts = {}) {
     optionsByKey: {
       defaultPlaybook: playbookOptions,
     },
-    ...(opts.includeSchema ? { params: schema } : {}),
+    ...(opts.includeSchema ? { tabs: buildConfigFormTabs(), params: schema } : {}),
   };
 }
 

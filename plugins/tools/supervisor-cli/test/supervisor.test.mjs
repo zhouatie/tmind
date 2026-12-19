@@ -604,6 +604,12 @@ test('supervisor-cli global config form round-trips and evaluates global auto-ap
     assert.equal(initial.values.autoApproveTools, false);
     assert.equal(initial.values.enableRunbook, true);
     assert.ok(Array.isArray(initial.params) && initial.params.length === 4);
+    assert.deepEqual(initial.tabs, [
+      { id: 'config', label: '配置' },
+      { id: 'knowledge', label: '知识库' },
+    ]);
+    assert.equal(initial.params.find((p) => p.key === 'systemPrompt')?.tab, 'config');
+    assert.equal(initial.params.find((p) => p.key === 'enableRunbook')?.tab, 'knowledge');
 
     writeSupervisorConfigForm(
       {
@@ -792,7 +798,9 @@ test('supervisor parses learnings section, persists runbook and routes autotest 
 
     // Verify visual config table build + edit + add + delete
     const table1 = buildRunbookConfigTable({ runbookPath });
+    assert.equal(table1.totalCount, 1);
     assert.equal(table1.field.type, 'table');
+    assert.equal(table1.field.tab, 'knowledge');
     assert.ok(table1.field.rows.some((r) => r.id === 'R-01'));
     assert.ok(table1.field.rows.some((r) => r.id === '__new__'));
 

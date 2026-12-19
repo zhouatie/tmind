@@ -16,8 +16,15 @@ import {
   resolveListRowTone,
   resolveTableCellOptions,
 } from '../config-table';
+import {
+  filterFieldsForTab,
+  resolveActiveConfigTabId,
+  resolveConfigTabs,
+  resolveFieldTabId,
+} from '../config-tabs';
 import type {
   InstalledTool,
+  ToolConfigTab,
   ToolConfigTableColumn,
   ToolConfigTableRowMeta,
   ToolParamField,
@@ -139,8 +146,11 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
   onSchemaChange,
 }) => {
   const staticFields = tool.manifest.configure?.params || [];
+  const staticTabs = tool.manifest.configure?.tabs;
 
   const [fields, setFields] = useState<ToolParamField[]>(staticFields);
+  const [declaredTabs, setDeclaredTabs] = useState<ToolConfigTab[] | undefined>(staticTabs);
+  const [activeTabId, setActiveTabId] = useState<string>('');
   const [values, setValues] = useState<Record<string, unknown>>(() =>
     buildInitialParamValues(staticFields)
   );
@@ -148,7 +158,7 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState(false);
-  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [advancedOpenByTab, setAdvancedOpenByTab] = useState<Record<string, boolean>>({});
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
   const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
   const [pickingKey, setPickingKey] = useState<string | null>(null);
@@ -161,10 +171,13 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
   useEffect(() => {
     let active = true;
     const initialStatic = tool.manifest.configure?.params || [];
+    const initialStaticTabs = tool.manifest.configure?.tabs;
     setFields(initialStatic);
+    setDeclaredTabs(initialStaticTabs);
+    setActiveTabId('');
     setValues(buildInitialParamValues(initialStatic));
     setOptionsByKey({});
-    setAdvancedOpen(false);
+    setAdvancedOpenByTab({});
     setExpandedRows({});
     setSavedNotice(false);
     setLoading(true);
@@ -176,7 +189,12 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
         if (!active) return;
         const effectiveFields =
           Array.isArray(res.params) && res.params.length > 0 ? res.params : initialStatic;
+        const effectiveDeclaredTabs =
+          Array.isArray(res.tabs) && res.tabs.length > 0 ? res.tabs : initialStaticTabs;
+        const resolvedTabs = resolveConfigTabs(effectiveDeclaredTabs, effectiveFields);
         setFields(effectiveFields);
+        setDeclaredTabs(effectiveDeclaredTabs);
+        setActiveTabId((prev) => resolveActiveConfigTabId(resolvedTabs, prev));
         onSchemaChange?.(effectiveFields);
         setOptionsByKey(res.optionsByKey || {});
         setValues(buildInitialParamValues(effectiveFields, res.values));
@@ -194,19 +212,37 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
     };
   }, [tool.manifest.id]);
 
+  const tabs = useMemo(
+    () => resolveConfigTabs(declaredTabs, fields),
+    [declaredTabs, fields]
+  );
+
+  const effectiveTabId = useMemo(
+    () => resolveActiveConfigTabId(tabs, activeTabId),
+    [tabs, activeTabId]
+  );
+
+  const advancedTabKey = effectiveTabId || '__default__';
+  const advancedOpen = Boolean(advancedOpenByTab[advancedTabKey]);
+
   const visibleFields = useMemo(
     () => fields.filter((f) => isParamFieldVisible(f, values, fields)),
     [fields, values]
   );
 
+  const tabVisibleFields = useMemo(
+    () => filterFieldsForTab(visibleFields, tabs, effectiveTabId),
+    [visibleFields, tabs, effectiveTabId]
+  );
+
   const primaryFields = useMemo(
-    () => visibleFields.filter((f) => !f.advanced),
-    [visibleFields]
+    () => tabVisibleFields.filter((f) => !f.advanced),
+    [tabVisibleFields]
   );
 
   const advancedFields = useMemo(
-    () => visibleFields.filter((f) => Boolean(f.advanced)),
-    [visibleFields]
+    () => tabVisibleFields.filter((f) => Boolean(f.advanced)),
+    [tabVisibleFields]
   );
 
   const modifiedAdvancedCount = useMemo(
@@ -279,7 +315,14 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
       if (f.required && f.type !== 'table') {
         const val = values[f.key];
         if (val === undefined || val === null || String(val).trim() === '') {
-          if (f.advanced) setAdvancedOpen(true);
+          const targetTabId = resolveFieldTabId(f, tabs);
+          if (targetTabId) {
+            setActiveTabId(targetTabId);
+          }
+          if (f.advanced) {
+            const key = targetTabId || '__default__';
+            setAdvancedOpenByTab((prev) => ({ ...prev, [key]: true }));
+          }
           setError(`请填写 ${f.label}`);
           return;
         }
@@ -300,7 +343,14 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
             Array.isArray(refreshed.params) && refreshed.params.length > 0
               ? refreshed.params
               : staticFields;
+          const effectiveDeclaredTabs =
+            Array.isArray(refreshed.tabs) && refreshed.tabs.length > 0
+              ? refreshed.tabs
+              : staticTabs;
+          const resolvedTabs = resolveConfigTabs(effectiveDeclaredTabs, effectiveFields);
           setFields(effectiveFields);
+          setDeclaredTabs(effectiveDeclaredTabs);
+          setActiveTabId((prev) => resolveActiveConfigTabId(resolvedTabs, prev));
           onSchemaChange?.(effectiveFields);
           setOptionsByKey(refreshed.optionsByKey || {});
           setValues(buildInitialParamValues(effectiveFields, refreshed.values));
@@ -1262,7 +1312,7 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
   const formBody = (
     <>
       {embedded && heading && (
-        <div className="settings-content-header">
+        <div className={`settings-content-header${tabs.length >= 2 ? ' has-subtabs' : ''}`}>
           <h1 className="settings-content-title">{heading}</h1>
         </div>
       )}
@@ -1271,6 +1321,27 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
         <div className="settings-loading">加载中…</div>
       ) : (
         <>
+          {tabs.length >= 2 && (
+            <div className="config-subtabs" role="tablist" aria-label={heading || tool.manifest.name}>
+              {tabs.map((tab) => {
+                const isActive = tab.id === effectiveTabId;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={isActive}
+                    className={`config-subtab ${isActive ? 'is-active' : ''}`}
+                    onClick={() => setActiveTabId(tab.id)}
+                  >
+                    <span>{tab.label}</span>
+                    {tab.badge && <span className="config-subtab-badge">{tab.badge}</span>}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           <div className="form-stack">
             {primaryFields.map((field) => renderField(field))}
           </div>
@@ -1281,7 +1352,12 @@ export const ToolConfigForm: React.FC<ToolConfigFormProps> = ({
                 type="button"
                 className={`disclosure-btn ${advancedOpen ? 'is-open' : ''}`}
                 aria-expanded={advancedOpen}
-                onClick={() => setAdvancedOpen((prev) => !prev)}
+                onClick={() =>
+                  setAdvancedOpenByTab((prev) => ({
+                    ...prev,
+                    [advancedTabKey]: !prev[advancedTabKey],
+                  }))
+                }
               >
                 <span className={`disclosure-chevron ${advancedOpen ? 'is-open' : ''}`}>
                   <Icon name="chevron-right" />

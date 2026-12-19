@@ -223,3 +223,63 @@ test('readToolConfig supports dynamic schema, TMIND_TOOLS_FILE injection, and js
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('readToolConfig preserves static and dynamic configure sub-tabs', async () => {
+  const prevHome = process.env.TMIND_HOME;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tmind-tabs-cfg-test-'));
+  process.env.TMIND_HOME = tmpDir;
+
+  try {
+    const registry = new ToolRegistry(tmpDir);
+
+    const staticTool = validateToolManifest({
+      id: 'tabbed-static',
+      name: 'Tabbed Static',
+      category: 'Test',
+      mode: 'config',
+      configure: {
+        tabs: [
+          { id: 'config', label: '配置' },
+          { id: 'knowledge', label: '知识库', badge: '2' },
+          { id: 'config', label: '重复应被忽略' },
+        ],
+        params: [
+          { key: 'a', label: 'A', type: 'text', tab: 'config' },
+          { key: 'b', label: 'B', type: 'text', tab: 'knowledge' },
+        ],
+        saveCommand: 'echo ok',
+      },
+    });
+    assert.deepEqual(staticTool.configure?.tabs, [
+      { id: 'config', label: '配置' },
+      { id: 'knowledge', label: '知识库', badge: '2' },
+    ]);
+    const staticRead = await registry.readToolConfig(staticTool);
+    assert.deepEqual(staticRead.tabs, [
+      { id: 'config', label: '配置' },
+      { id: 'knowledge', label: '知识库', badge: '2' },
+    ]);
+
+    const dynamicTool = validateToolManifest({
+      id: 'tabbed-dynamic',
+      name: 'Tabbed Dynamic',
+      category: 'Test',
+      mode: 'config',
+      configure: {
+        readCommand: `node -e 'console.log(JSON.stringify({ tabs: [{ id: "config", label: "配置" }, { id: "knowledge", label: "知识库", badge: "4" }], params: [{ key: "mode", label: "Mode", type: "text", tab: "config" }, { key: "kb", label: "KB", type: "text", tab: "knowledge" }], values: { mode: "auto", kb: "x" } }))'`,
+        saveCommand: 'echo ok',
+      },
+    });
+    const dynamicRead = await registry.readToolConfig(dynamicTool);
+    assert.deepEqual(dynamicRead.tabs, [
+      { id: 'config', label: '配置' },
+      { id: 'knowledge', label: '知识库', badge: '4' },
+    ]);
+    assert.equal(dynamicRead.params?.[0]?.tab, 'config');
+    assert.equal(dynamicRead.params?.[1]?.tab, 'knowledge');
+  } finally {
+    if (prevHome === undefined) delete process.env.TMIND_HOME;
+    else process.env.TMIND_HOME = prevHome;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

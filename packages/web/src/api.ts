@@ -9,6 +9,7 @@ import type {
   SupervisorEvent,
   SupervisorRuntimeState,
   TemplateDocument,
+  ToolConfigTab,
   ToolParamField,
   ToolParamOption,
   ToolRun,
@@ -95,6 +96,7 @@ export const api = {
     values: Record<string, unknown>;
     optionsByKey: Record<string, ToolParamOption[]>;
     params?: ToolParamField[];
+    tabs?: ToolConfigTab[];
   }> {
     return request(`/api/tools/${encodeURIComponent(id)}/config`);
   },

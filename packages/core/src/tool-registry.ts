@@ -9,6 +9,7 @@ import { parseOutputJson, renderTemplate } from './template.js';
 import type {
   InstalledTool,
   ToolConfigData,
+  ToolConfigTab,
   ToolConfigureConfig,
   ToolManifest,
   ToolParamField,
@@ -16,6 +17,30 @@ import type {
   ToolSupervisorInvocationPolicy,
   WorkflowNode,
 } from './types.js';
+
+function normalizeConfigTabs(raw: unknown): ToolConfigTab[] | undefined {
+  if (!Array.isArray(raw)) {
+    return undefined;
+  }
+  const seen = new Set<string>();
+  const tabs: ToolConfigTab[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const obj = item as Record<string, unknown>;
+    const id = typeof obj.id === 'string' ? obj.id.trim() : '';
+    const label = typeof obj.label === 'string' ? obj.label.trim() : '';
+    if (!id || !label || seen.has(id)) continue;
+    seen.add(id);
+    const badge =
+      typeof obj.badge === 'string' && obj.badge.trim() ? obj.badge.trim() : undefined;
+    tabs.push({
+      id,
+      label,
+      ...(badge ? { badge } : {}),
+    });
+  }
+  return tabs.length > 0 ? tabs : undefined;
+}
 
 const execAsync = promisify(exec);
 
@@ -200,11 +225,13 @@ export function validateToolManifest(raw: unknown): ToolManifest {
         : rawCfg.saveInput === 'template'
           ? 'template'
           : undefined;
+    const tabs = normalizeConfigTabs(rawCfg.tabs);
     configure = {
       title:
         typeof rawCfg.title === 'string' && rawCfg.title.trim()
           ? rawCfg.title.trim()
           : undefined,
+      ...(tabs ? { tabs } : {}),
       params,
       readCommand,
       saveCommand: rawCfg.saveCommand,
@@ -679,6 +706,7 @@ export class ToolRegistry {
       const readRaw = async (): Promise<{
         values: Record<string, unknown>;
         dynamicParams?: ToolParamField[];
+        dynamicTabs?: ToolConfigTab[];
         dynamicOptionsByKey?: Record<string, ToolParamOption[]>;
       }> => {
         if (!configure.readCommand?.trim()) {
@@ -706,6 +734,7 @@ export class ToolRegistry {
               const dynamicParams = Array.isArray(obj.params)
                 ? (obj.params as ToolParamField[])
                 : undefined;
+              const dynamicTabs = normalizeConfigTabs(obj.tabs);
               const dynamicValues =
                 obj.values && typeof obj.values === 'object' && !Array.isArray(obj.values)
                   ? (obj.values as Record<string, unknown>)
@@ -719,6 +748,7 @@ export class ToolRegistry {
               return {
                 values: dynamicValues,
                 dynamicParams,
+                dynamicTabs,
                 dynamicOptionsByKey,
               };
             }
@@ -735,6 +765,7 @@ export class ToolRegistry {
         readResult.dynamicParams && readResult.dynamicParams.length > 0
           ? readResult.dynamicParams
           : configure.params || [];
+      const effectiveTabs = readResult.dynamicTabs ?? configure.tabs;
 
       const resolvedOptions = await this.resolveParamOptions(manifest, {
         scope: 'configure',
@@ -751,6 +782,7 @@ export class ToolRegistry {
         values: readResult.values,
         optionsByKey,
         ...(readResult.dynamicParams ? { params: readResult.dynamicParams } : {}),
+        ...(effectiveTabs ? { tabs: effectiveTabs } : {}),
       };
     });
   }

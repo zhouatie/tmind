@@ -399,12 +399,14 @@ export function buildRunbookConfigTable({
   const summary = store.items.length > 0 ? `共 ${store.items.length} 条` : '暂无沉淀';
 
   return {
+    totalCount: store.items.length,
     field: {
       key: 'runbookEntries',
       label: '已沉淀监工自愈经验',
       summary,
       type: 'table',
       layout: 'list',
+      tab: 'knowledge',
       visibleWhen: {
         field: 'enableRunbook',
         equals: true,

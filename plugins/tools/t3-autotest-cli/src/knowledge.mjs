@@ -1262,12 +1262,14 @@ export function buildKnowledgeConfigTable({
       : '暂无沉淀';
 
   return {
+    totalCount,
     field: {
       key: 'learnedKnowledge',
       label: '已沉淀实操经验',
       summary,
       type: 'table',
       layout: 'list',
+      tab: 'knowledge',
       visibleWhen: {
         field: 'knowledgeMode',
         notEquals: 'off',

@@ -90,12 +90,19 @@ export interface ToolParamField {
   options?: ToolParamOption[];
   optionsCommand?: string;
   advanced?: boolean;
+  tab?: string;
   visibleWhen?: ToolParamVisibilityCondition | ToolParamVisibilityCondition[];
   columns?: ToolConfigTableColumn[];
   rows?: ToolConfigTableRowMeta[];
   layout?: 'grid' | 'list';
   summary?: string;
   treeCheckColumn?: string;
+}
+
+export interface ToolConfigTab {
+  id: string;
+  label: string;
+  badge?: string;
 }
 
 export interface ToolFollowUpConfig {
@@ -121,6 +128,7 @@ export interface ToolCleanupConfig {
 
 export interface ToolConfigureConfig {
   title?: string;
+  tabs?: ToolConfigTab[];
   params?: ToolParamField[];
   readCommand?: string;
   saveCommand: string;

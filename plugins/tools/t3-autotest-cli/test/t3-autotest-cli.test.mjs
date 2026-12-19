@@ -764,8 +764,15 @@ test('config read-form and write-form visualize, add, edit, promote, and delete 
   const read1 = await run(['config', 'read-form', '--schema']);
   assert.equal(read1.code, 0);
   const form1 = JSON.parse(read1.stdout);
+  assert.deepEqual(form1.tabs, [
+    { id: 'config', label: '配置' },
+    { id: 'knowledge', label: '知识库', badge: '1' },
+  ]);
+  assert.equal(form1.params.find((p) => p.key === 'defaultPlaybook')?.tab, 'config');
+  assert.equal(form1.params.find((p) => p.key === 'knowledgeMode')?.tab, 'knowledge');
   const tableField = form1.params.find((p) => p.key === 'learnedKnowledge');
   assert.ok(tableField && tableField.type === 'table');
+  assert.equal(tableField.tab, 'knowledge');
   assert.ok(tableField.rows.some((r) => r.id === 'cloudmusic::K-01'));
   assert.equal(
     form1.values.learnedKnowledge['cloudmusic::K-01'].trigger,

@@ -90,12 +90,19 @@ export interface ToolParamField {
   options?: ToolParamOption[];
   optionsCommand?: string;
   advanced?: boolean;
+  tab?: string;
   visibleWhen?: ToolParamVisibilityCondition | ToolParamVisibilityCondition[];
   columns?: ToolConfigTableColumn[];
   rows?: ToolConfigTableRowMeta[];
   layout?: 'grid' | 'list';
   summary?: string;
   treeCheckColumn?: string;
+}
+
+export interface ToolConfigTab {
+  id: string;
+  label: string;
+  badge?: string;
 }
 
 export type ToolExecutionMode = 'oneshot' | 'daemon' | 'config' | 'supervisor';
@@ -136,6 +143,7 @@ export interface ToolCleanupConfig {
 
 export interface ToolConfigureConfig {
   title?: string;
+  tabs?: ToolConfigTab[];
   params?: ToolParamField[];
   readCommand?: string;
   saveCommand: string;
@@ -146,6 +154,7 @@ export interface ToolConfigData {
   values: Record<string, unknown>;
   optionsByKey: Record<string, ToolParamOption[]>;
   params?: ToolParamField[];
+  tabs?: ToolConfigTab[];
 }
 
 export interface ToolManifest {

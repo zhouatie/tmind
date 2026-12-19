@@ -1070,8 +1070,14 @@ async function handleConfig(parsed, deps) {
       defaultPlatform: form.values.defaultPlatform || 'all',
     });
     form.values.learnedKnowledge = knowledgeTable.values;
+    if (Array.isArray(form.tabs)) {
+      const knowledgeTab = form.tabs.find((t) => t.id === 'knowledge');
+      if (knowledgeTab && knowledgeTable.totalCount > 0) {
+        knowledgeTab.badge = String(knowledgeTable.totalCount);
+      }
+    }
     if (Array.isArray(form.params)) {
-      // Insert right after knowledgeMode so users immediately see learned experiences in the primary form
+      // Insert right after knowledgeMode so users immediately see learned experiences in the knowledge tab
       const kmIdx = form.params.findIndex((p) => p.key === 'knowledgeMode');
       if (kmIdx >= 0) {
         form.params.splice(kmIdx + 1, 0, knowledgeTable.field);

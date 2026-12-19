@@ -65,12 +65,24 @@ export function saveSupervisorGlobalConfig(nextRaw, configPath = getSupervisorCo
   return normalized;
 }
 
+export function buildSupervisorConfigFormTabs({ runbookCount = 0 } = {}) {
+  return [
+    { id: 'config', label: '配置' },
+    {
+      id: 'knowledge',
+      label: '知识库',
+      ...(runbookCount > 0 ? { badge: String(runbookCount) } : {}),
+    },
+  ];
+}
+
 export function buildSupervisorConfigFormSchema() {
   return [
     {
       key: 'systemPrompt',
       label: '系统提示词',
       type: 'textarea',
+      tab: 'config',
       required: false,
       placeholder: '全局监工规则与交付约定（仅显式配置生效，不自动读取工作区 AGENTS.md）',
     },
@@ -78,6 +90,7 @@ export function buildSupervisorConfigFormSchema() {
       key: 'autoApproveTools',
       label: '高风险插件免确认自动执行',
       type: 'boolean',
+      tab: 'config',
       required: false,
       default: false,
     },
@@ -85,6 +98,7 @@ export function buildSupervisorConfigFormSchema() {
       key: 'autoApproveToolIds',
       label: '免确认插件 ID',
       type: 'text',
+      tab: 'config',
       required: false,
       placeholder: '逗号分隔，如 git-push,git-merge',
       visibleWhen: {
@@ -96,6 +110,7 @@ export function buildSupervisorConfigFormSchema() {
       key: 'enableRunbook',
       label: '自主沉淀跨节点自愈与纠偏经验',
       type: 'boolean',
+      tab: 'knowledge',
       required: false,
       default: true,
     },
@@ -112,7 +127,9 @@ export function readSupervisorConfigForm(configPath = getSupervisorConfigPath(),
       enableRunbook: cfg.enableRunbook,
     },
     optionsByKey: {},
-    ...(includeSchema ? { params: buildSupervisorConfigFormSchema() } : {}),
+    ...(includeSchema
+      ? { tabs: buildSupervisorConfigFormTabs(), params: buildSupervisorConfigFormSchema() }
+      : {}),
   };
 }
 

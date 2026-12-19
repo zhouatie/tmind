@@ -5430,6 +5430,56 @@ button {
   flex-shrink: 0;
 }
 
+.settings-content-header.has-subtabs {
+  padding-bottom: 16px;
+}
+
+.config-subtabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  margin-bottom: 16px;
+}
+
+.settings-page .config-subtabs {
+  margin-bottom: 20px;
+}
+
+.config-subtab {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.config-subtab:hover {
+  color: var(--text-primary);
+}
+
+.config-subtab.is-active {
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+.config-subtab-badge {
+  font-size: 12px;
+  font-weight: 400;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
 .settings-content-title {
   margin: 0;
   font-size: 16px;

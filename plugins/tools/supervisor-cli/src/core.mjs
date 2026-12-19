@@ -2823,6 +2823,12 @@ Usage:
       const form = readSupervisorConfigForm(configPath, includeSchema);
       const runbookTable = buildRunbookConfigTable({ runbookPath });
       form.values.runbookEntries = runbookTable.values;
+      if (Array.isArray(form.tabs)) {
+        const knowledgeTab = form.tabs.find((t) => t.id === 'knowledge');
+        if (knowledgeTab && runbookTable.totalCount > 0) {
+          knowledgeTab.badge = String(runbookTable.totalCount);
+        }
+      }
       if (Array.isArray(form.params)) {
         form.params.push(runbookTable.field);
       }
